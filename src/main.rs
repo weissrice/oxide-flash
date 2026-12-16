@@ -1,0 +1,201 @@
+mod bench;
+mod cache;
+mod engine;
+mod gguf;
+mod io;
+mod profile;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(name = "oxide-flash", version, about = "GGUF inspection and io_uring MoE streaming benchmark")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Inspect GGUF metadata and MoE tensor layout
+    Inspect {
+        /// Path to the GGUF model file
+        model: PathBuf,
+    },
+    /// Benchmark NVMe streaming of routed MoE experts
+    Bench {
+        /// Path to the GGUF model file
+        model: PathBuf,
+        /// Number of trailing layers to stream
+        #[arg(long, default_value_t = 21)]
+        layers: usize,
+        /// Expert cache size in MiB
+        #[arg(long, default_value_t = 256)]
+        cache_mb: usize,
+        /// Number of simulated tokens
+        #[arg(long, default_value_t = 20)]
+        steps: usize,
+        /// Cache-aware router logit nudge
+        #[arg(long, default_value_t = 0.15)]
+        beta: f32,
+    },
+    /// Run real MoE inference through the ik_llama.cpp bridge
+    Run {
+        /// Path to the GGUF model file
+        model: PathBuf,
+        /// Prompt to evaluate
+        #[arg(
+            long,
+            default_value = "Explain how an NVMe SSD works in 3 concise bullet points."
+        )]
+        prompt: String,
+        /// Maximum number of tokens to generate
+        #[arg(long, default_value_t = 64)]
+        max_tokens: i32,
+        /// Number of trailing layers whose experts stay on CPU
+        #[arg(long, default_value_t = 21)]
+        cpu_layers: u32,
+        /// Expert cache size in MiB
+        #[arg(long, default_value_t = 256)]
+        cache_mb: usize,
+        /// Cache-aware router logit nudge
+        #[arg(long, default_value_t = 0.0)]
+        beta: f32,
+        /// Number of CPU threads
+        #[arg(long, default_value_t = 6)]
+        threads: i32,
+        /// Context size
+        #[arg(long, default_value_t = 1024)]
+        n_ctx: i32,
+        /// Stream experts from SSD via mmap (use_mmap + defer_experts)
+        #[arg(long, default_value_t = false)]
+        ssd_stream: bool,
+        /// Explicitly MADV_DONTNEED LRU-evicted expert pages (requires --ssd-stream)
+        #[arg(long, default_value_t = false)]
+        madvise_evict: bool,
+        /// Prefetch layer L+1 experts with MADV_WILLNEED (requires --ssd-stream)
+        #[arg(long, default_value_t = false)]
+        prefetch: bool,
+        /// Print expert co-activation profile summary
+        #[arg(long, default_value_t = false)]
+        profile: bool,
+    },
+}
+
+fn inspect(path: &PathBuf) -> Result<()> {
+    let model = gguf::load(path).with_context(|| format!("failed to load {}", path.display()))?;
+    let info = &model.info;
+    const MIB: f64 = 1024.0 * 1024.0;
+
+    println!("GGUF file: {}", path.display());
+    println!("  version: {}", info.version);
+    println!("  architecture: {}", info.arch);
+    println!("  metadata entries: {}", info.metadata_count);
+    println!(
+        "  file size: {} bytes ({:.2} MiB)",
+        info.file_size,
+        info.file_size as f64 / MIB
+    );
+    println!(
+        "  data offset: {} bytes (alignment {})",
+        info.data_offset, info.alignment
+    );
+    println!("  layer count (block_count): {}", info.block_count);
+    println!("  embedding length: {}", info.embedding_length);
+    println!(
+        "  expert count: {}, experts used per token: {}",
+        info.expert_count, info.expert_used_count
+    );
+    println!("  tensor count: {}", info.tensor_count);
+    if let Some(value) = model.metadata.get("general.name") {
+        if let Some(name) = value.as_str_for_display() {
+            println!("  general.name: {name}");
+        }
+    }
+    if let Some(t) = model.tensors.first() {
+        println!(
+            "  first tensor: {} ({:?}, ttype {}, {} bytes)",
+            t.name, t.dims, t.ttype, t.byte_size
+        );
+    }
+    println!(
+        "  embed bytes: {} ({:.2} MiB)",
+        info.embed_bytes,
+        info.embed_bytes as f64 / MIB
+    );
+    println!(
+        "  shared bytes: {} ({:.2} MiB)",
+        info.shared_bytes,
+        info.shared_bytes as f64 / MIB
+    );
+    println!(
+        "  routed expert bytes: {} ({:.2} MiB)",
+        info.routed_expert_bytes,
+        info.routed_expert_bytes as f64 / MIB
+    );
+    println!("  expert-indexed layers: {}", model.experts.layer_count());
+
+    match model.experts.expert_slices(0, 0) {
+        Some(s) => {
+            println!("  sample layer 0 expert 0 slices:");
+            println!("    gate: offset {}, len {} bytes", s.gate.offset, s.gate.len);
+            println!("    up:   offset {}, len {} bytes", s.up.offset, s.up.len);
+            println!(
+                "    down: offset {}, len {} bytes",
+                s.down.offset, s.down.len
+            );
+            println!("    total: {} bytes", s.total_len());
+        }
+        None => println!("  sample layer 0 expert 0 slices: not available"),
+    }
+
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Inspect { model } => inspect(&model),
+        Commands::Bench {
+            model,
+            layers,
+            cache_mb,
+            steps,
+            beta,
+        } => {
+            let gguf_model = gguf::load(&model)
+                .with_context(|| format!("failed to load {}", model.display()))?;
+            bench::run_bench(&gguf_model, &model, layers, cache_mb, steps, beta)
+        }
+        Commands::Run {
+            model,
+            prompt,
+            max_tokens,
+            cpu_layers,
+            cache_mb,
+            beta,
+            threads,
+            n_ctx,
+            ssd_stream,
+            madvise_evict,
+            prefetch,
+            profile,
+        } => {
+            let params = engine::InferenceParams {
+                prompt,
+                max_tokens,
+                cpu_layers,
+                cache_mb,
+                beta,
+                threads,
+                n_ctx,
+                ssd_stream,
+                madvise_evict,
+                prefetch,
+                profile,
+            };
+            engine::run_inference(&model, &params)
+        }
+    }
+}

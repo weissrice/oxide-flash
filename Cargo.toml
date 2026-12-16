@@ -1,0 +1,13 @@
+[package]
+name = "oxide-flash"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+io-uring = "0.7"
+libc = "0.2"
+
+[build-dependencies]
+cc = "1.2"

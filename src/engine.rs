@@ -1,0 +1,817 @@
+use crate::cache::{nudge_router_logits, select_top_k, ExpertCache, ExpertKey};
+use crate::gguf::GgufModel;
+use crate::profile::CoActivationProfiler;
+use anyhow::{bail, Context, Result};
+use std::collections::HashMap;
+use std::ffi::CString;
+use std::io::{self, Write};
+use std::os::raw::{c_char, c_void};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::ptr;
+
+/// Callbacks exposed by the C++ bridge.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OxideMoeCallbacks {
+    pub user_data: *mut c_void,
+    pub on_probs: Option<extern "C" fn(*mut c_void, i32, *const f32, i32, i32)>,
+    pub on_topk: Option<extern "C" fn(*mut c_void, i32, *mut i32, i32, i32) -> bool>,
+    /// Called once per host-resident routed expert weight tensor.
+    /// `kind`: 0 = gate, 1 = up, 2 = down.
+    pub on_expert_tensor:
+        Option<extern "C" fn(*mut c_void, i32, i32, *mut c_void, u64, u64)>,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct OxideGenStats {
+    pub n_prompt: i32,
+    pub n_gen: i32,
+    pub pp_ms: f64,
+    pub tg_ms: f64,
+}
+
+#[repr(C)]
+pub struct OxideEngine {
+    _private: [u8; 0],
+}
+
+extern "C" {
+    fn oxide_engine_create(
+        model_path: *const c_char,
+        cpu_moe_regex: *const c_char,
+        n_gpu_layers: i32,
+        n_ctx: i32,
+        n_threads: i32,
+        use_mmap: bool,
+        defer_experts: bool,
+        cbs: OxideMoeCallbacks,
+    ) -> *mut OxideEngine;
+
+    fn oxide_engine_generate(
+        eng: *mut OxideEngine,
+        prompt: *const c_char,
+        max_tokens: i32,
+        on_piece: Option<extern "C" fn(*mut c_void, *const c_char, i32)>,
+        ud: *mut c_void,
+        stats: *mut OxideGenStats,
+    ) -> i32;
+
+    fn oxide_engine_destroy(eng: *mut OxideEngine);
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MoeStats {
+    pub total_routes: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub evictions: u64,
+    pub experts_changed_by_nudge: u64,
+    pub total_expert_slots: u64,
+    pub miss_bytes: u64,
+    pub madvise_evictions: u64,
+    pub madvise_prefetches: u64,
+}
+
+/// Address and layout of one host-mapped routed expert weight tensor.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExpertTensor {
+    pub base: usize,
+    pub stride: usize,
+    pub total: usize,
+}
+
+pub struct LiveMoeController {
+    pub cache: ExpertCache,
+    pub first_cpu_layer: u32,
+    pub beta: f32,
+    pub expert_bytes: Vec<usize>,
+    pub fallback_expert_bytes: usize,
+    pub last_probs: Vec<f32>,
+    pub last_probs_layer: i32,
+    pub stats: MoeStats,
+    pub expert_tensors: HashMap<(u32, u8), ExpertTensor>,
+    pub last_token_experts: HashMap<u32, Vec<u32>>,
+    pub profiler: CoActivationProfiler,
+    pub madvise_evict: bool,
+    pub prefetch: bool,
+    pub profile: bool,
+    nudged: Vec<f32>,
+}
+
+impl LiveMoeController {
+    pub fn new(
+        expert_bytes: Vec<usize>,
+        cache_bytes: usize,
+        first_cpu_layer: u32,
+        beta: f32,
+    ) -> Self {
+        let mut sum = 0usize;
+        let mut count = 0usize;
+        for &bytes in &expert_bytes {
+            if bytes > 0 {
+                sum = sum.saturating_add(bytes);
+                count += 1;
+            }
+        }
+        let fallback_expert_bytes = if count > 0 {
+            (sum / count).max(1)
+        } else {
+            1
+        };
+
+        Self {
+            cache: ExpertCache::new(cache_bytes),
+            first_cpu_layer,
+            beta,
+            expert_bytes,
+            fallback_expert_bytes,
+            last_probs: Vec::new(),
+            last_probs_layer: -1,
+            stats: MoeStats::default(),
+            expert_tensors: HashMap::new(),
+            last_token_experts: HashMap::new(),
+            profiler: CoActivationProfiler::new(),
+            madvise_evict: false,
+            prefetch: false,
+            profile: false,
+            nudged: Vec::new(),
+        }
+    }
+
+    /// Register the host mmap layout of a routed expert weight tensor.
+    pub fn register_expert_tensor(
+        &mut self,
+        layer: u32,
+        kind: u8,
+        base: usize,
+        stride: usize,
+        total: usize,
+    ) {
+        if kind > 2 || base == 0 || stride == 0 || total == 0 {
+            return;
+        }
+        self.expert_tensors.insert(
+            (layer, kind),
+            ExpertTensor {
+                base,
+                stride,
+                total,
+            },
+        );
+    }
+
+    /// Apply an `madvise` hint to the page-aligned range of one expert in all
+    /// registered tensors of `layer`.
+    ///
+    /// Returns `true` if at least one `madvise` call was issued. The range is
+    /// clamped to the registered tensor's total byte size; callers only use
+    /// this for host mmap-backed expert tensors.
+    pub fn madvise_expert(&self, layer: u32, expert: u32, advice: i32) -> bool {
+        let page = page_size();
+        if page == 0 {
+            return false;
+        }
+        let mask = page - 1;
+        let mut issued = false;
+        for kind in 0..3u8 {
+            let Some(tensor) = self.expert_tensors.get(&(layer, kind)) else {
+                continue;
+            };
+            if tensor.base == 0 || tensor.stride == 0 || tensor.total == 0 {
+                continue;
+            }
+            let offset = (expert as usize).saturating_mul(tensor.stride);
+            if offset >= tensor.total {
+                continue;
+            }
+            let len = tensor.stride.min(tensor.total - offset);
+            let start = tensor.base.saturating_add(offset);
+            let end = start.saturating_add(len);
+            let addr_down = start & !mask;
+            let end_up = (end.saturating_add(mask)) & !mask;
+            let range_len = end_up.saturating_sub(addr_down);
+            if range_len == 0 {
+                continue;
+            }
+            let rc = unsafe { libc::madvise(addr_down as *mut c_void, range_len, advice) };
+            if rc == 0 {
+                issued = true;
+            }
+        }
+        issued
+    }
+
+    pub fn from_model(
+        model: &GgufModel,
+        cache_mb: usize,
+        first_cpu_layer: u32,
+        beta: f32,
+    ) -> Self {
+        let total_layers = model.info.block_count;
+        let expert_bytes: Vec<usize> = (0..total_layers)
+            .map(|layer| {
+                model
+                    .experts
+                    .expert_slices(layer, 0)
+                    .map(|s| s.total_len() as usize)
+                    .unwrap_or(0)
+            })
+            .collect();
+        Self::new(
+            expert_bytes,
+            cache_mb.saturating_mul(1024 * 1024),
+            first_cpu_layer,
+            beta,
+        )
+    }
+
+    pub fn handle_probs(
+        &mut self,
+        layer: i32,
+        probs: &[f32],
+        n_expert: usize,
+        n_tokens: usize,
+    ) {
+        if n_tokens != 1 || self.beta <= 0.0 || layer < 0 {
+            return;
+        }
+        if (layer as u32) < self.first_cpu_layer {
+            return;
+        }
+        if n_expert == 0 || probs.len() < n_expert {
+            return;
+        }
+        self.last_probs.clear();
+        self.last_probs.extend_from_slice(&probs[..n_expert]);
+        self.last_probs_layer = layer;
+    }
+
+    pub fn handle_topk(&mut self, layer: i32, ids: &mut [i32], n_used: usize) -> bool {
+        if layer < 0 || n_used == 0 || ids.len() < n_used {
+            return false;
+        }
+        let layer_u = layer as u32;
+        if layer_u < self.first_cpu_layer {
+            return false;
+        }
+
+        self.stats.total_routes += 1;
+        self.stats.total_expert_slots += n_used as u64;
+
+        let mut changed = 0u64;
+        if self.beta > 0.0 && self.last_probs_layer == layer && !self.last_probs.is_empty() {
+            let n_expert = self.last_probs.len();
+            self.nudged.clear();
+            self.nudged.extend_from_slice(&self.last_probs);
+            nudge_router_logits(layer_u, &mut self.nudged, &self.cache, self.beta);
+            let selected = select_top_k(&self.nudged, n_used);
+            if selected.len() == n_used && selected.iter().all(|&e| e < n_expert) {
+                let original = &ids[..n_used];
+                for &expert in &selected {
+                    let expert_id = expert as i32;
+                    if !original.contains(&expert_id) {
+                        changed += 1;
+                    }
+                }
+                for (slot, &expert) in selected.iter().enumerate() {
+                    ids[slot] = expert as i32;
+                }
+                if changed > 0 {
+                    self.stats.experts_changed_by_nudge += changed;
+                }
+            }
+        }
+
+        let fallback = self.fallback_expert_bytes;
+        let selected: Vec<u32> = ids[..n_used]
+            .iter()
+            .filter(|&&id| id >= 0)
+            .map(|&id| id as u32)
+            .collect();
+        for &expert in &selected {
+            let key = ExpertKey {
+                layer: layer_u,
+                expert,
+            };
+            let size = self
+                .expert_bytes
+                .get(layer as usize)
+                .copied()
+                .unwrap_or(0);
+            let size = if size == 0 { fallback } else { size };
+            let (hit, evicted) = self.cache.touch_with_evicted(key, size);
+            if hit {
+                self.stats.cache_hits += 1;
+            } else {
+                self.stats.cache_misses += 1;
+                self.stats.miss_bytes = self.stats.miss_bytes.saturating_add(size as u64);
+            }
+            if self.madvise_evict {
+                for ev in &evicted {
+                    let _ = self.madvise_expert(ev.layer, ev.expert, libc::MADV_DONTNEED);
+                    self.stats.madvise_evictions += 1;
+                }
+            }
+        }
+        self.stats.evictions = self.cache.evictions;
+
+        if self.profile {
+            self.profiler.record(layer_u, &ids[..n_used]);
+        }
+
+        if self.prefetch {
+            let next_layer = layer_u.saturating_add(1);
+            if let Some(next_experts) = self.last_token_experts.get(&next_layer).cloned() {
+                for expert in next_experts {
+                    let key = ExpertKey {
+                        layer: next_layer,
+                        expert,
+                    };
+                    if self.cache.contains(&key) {
+                        continue;
+                    }
+                    let _ = self.madvise_expert(next_layer, expert, libc::MADV_WILLNEED);
+                    self.stats.madvise_prefetches += 1;
+                }
+            }
+        }
+        self.last_token_experts.insert(layer_u, selected);
+
+        changed > 0
+    }
+}
+
+fn page_size() -> usize {
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if size > 0 {
+        size as usize
+    } else {
+        4096
+    }
+}
+
+extern "C" fn on_probs_cb(
+    ud: *mut c_void,
+    layer: i32,
+    probs: *const f32,
+    n_expert: i32,
+    n_tokens: i32,
+) {
+    if ud.is_null() || probs.is_null() || layer < 0 || n_expert <= 0 || n_tokens <= 0 {
+        return;
+    }
+    let ctrl = unsafe { &mut *(ud as *mut LiveMoeController) };
+    let len = n_expert as usize * n_tokens as usize;
+    let slice = unsafe { std::slice::from_raw_parts(probs, len) };
+    ctrl.handle_probs(layer, slice, n_expert as usize, n_tokens as usize);
+}
+
+extern "C" fn on_topk_cb(
+    ud: *mut c_void,
+    layer: i32,
+    topk_ids: *mut i32,
+    n_used: i32,
+    n_tokens: i32,
+) -> bool {
+    if ud.is_null() || topk_ids.is_null() || layer < 0 || n_used <= 0 || n_tokens != 1 {
+        return false;
+    }
+    let ctrl = unsafe { &mut *(ud as *mut LiveMoeController) };
+    let ids = unsafe { std::slice::from_raw_parts_mut(topk_ids, n_used as usize) };
+    ctrl.handle_topk(layer, ids, n_used as usize)
+}
+
+extern "C" fn on_expert_tensor_cb(
+    ud: *mut c_void,
+    layer: i32,
+    kind: i32,
+    base_ptr: *mut c_void,
+    stride_bytes: u64,
+    total_bytes: u64,
+) {
+    if ud.is_null()
+        || layer < 0
+        || !(0..=2).contains(&kind)
+        || base_ptr.is_null()
+        || stride_bytes == 0
+        || total_bytes == 0
+    {
+        return;
+    }
+    let ctrl = unsafe { &mut *(ud as *mut LiveMoeController) };
+    ctrl.register_expert_tensor(
+        layer as u32,
+        kind as u8,
+        base_ptr as usize,
+        stride_bytes as usize,
+        total_bytes as usize,
+    );
+}
+
+extern "C" fn on_piece_cb(_ud: *mut c_void, ptr: *const c_char, len: i32) {
+    if ptr.is_null() || len <= 0 {
+        return;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
+    let mut out = io::stdout().lock();
+    let _ = out.write_all(bytes);
+    let _ = out.flush();
+}
+
+/// Build a regex matching the routed-expert tensors of the last `cpu_layers`
+/// transformer blocks (`blk.(L1|L2|...).ffn_.*_exps.`).
+pub fn build_cpu_layer_regex(total_layers: u32, cpu_layers: u32) -> String {
+    let cpu_layers = cpu_layers.min(total_layers) as usize;
+    if cpu_layers == 0 || total_layers == 0 {
+        return String::new();
+    }
+    let first = total_layers as usize - cpu_layers;
+    let layers: Vec<String> = (first..total_layers as usize)
+        .map(|layer| layer.to_string())
+        .collect();
+    format!(r"^blk\.({})\.ffn_.*_exps\.", layers.join("|"))
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct KernelTelemetry {
+    pub vm_rss_kb: u64,
+    pub vm_hwm_kb: u64,
+    pub read_bytes: u64,
+    pub rchar: u64,
+}
+
+impl KernelTelemetry {
+    /// Read ground-truth Linux kernel accounting for this process.
+    pub fn read() -> Self {
+        let mut telemetry = Self::default();
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            let (rss_kb, hwm_kb) = parse_proc_status(&status);
+            telemetry.vm_rss_kb = rss_kb;
+            telemetry.vm_hwm_kb = hwm_kb;
+        }
+        if let Ok(io) = std::fs::read_to_string("/proc/self/io") {
+            let (read_bytes, rchar) = parse_proc_io(&io);
+            telemetry.read_bytes = read_bytes;
+            telemetry.rchar = rchar;
+        }
+        telemetry
+    }
+}
+
+fn first_u64(field: &str) -> u64 {
+    field
+        .split_whitespace()
+        .next()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0)
+}
+
+pub fn parse_proc_status(status: &str) -> (u64, u64) {
+    let mut rss_kb = 0u64;
+    let mut hwm_kb = 0u64;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            rss_kb = first_u64(rest);
+        } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+            hwm_kb = first_u64(rest);
+        }
+    }
+    (rss_kb, hwm_kb)
+}
+
+pub fn parse_proc_io(io: &str) -> (u64, u64) {
+    let mut read_bytes = 0u64;
+    let mut rchar = 0u64;
+    for line in io.lines() {
+        if let Some(rest) = line.strip_prefix("read_bytes:") {
+            read_bytes = first_u64(rest);
+        } else if let Some(rest) = line.strip_prefix("rchar:") {
+            rchar = first_u64(rest);
+        }
+    }
+    (read_bytes, rchar)
+}
+
+pub struct InferenceParams {
+    pub prompt: String,
+    pub max_tokens: i32,
+    pub cpu_layers: u32,
+    pub cache_mb: usize,
+    pub beta: f32,
+    pub threads: i32,
+    pub n_ctx: i32,
+    pub ssd_stream: bool,
+    pub madvise_evict: bool,
+    pub prefetch: bool,
+    pub profile: bool,
+}
+
+pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
+    let model = crate::gguf::load(path)
+        .with_context(|| format!("failed to load {}", path.display()))?;
+    let total_layers = model.info.block_count;
+    if total_layers == 0 {
+        bail!("model has block_count == 0");
+    }
+    if model.info.expert_count == 0 {
+        bail!("model has no MoE experts (expert_count is 0)");
+    }
+
+    let cpu_layers = params.cpu_layers.min(total_layers);
+    let first_cpu_layer = total_layers - cpu_layers;
+    let cpu_regex = build_cpu_layer_regex(total_layers, cpu_layers);
+    let ssd_stream = params.ssd_stream;
+    let madvise_evict = params.madvise_evict && ssd_stream;
+    let prefetch = params.prefetch && ssd_stream;
+    let profile = params.profile;
+    if (params.madvise_evict || params.prefetch) && !ssd_stream {
+        eprintln!(
+            "warning: --madvise-evict/--prefetch require --ssd-stream (host mmap expert tensors); ignoring"
+        );
+    }
+
+    println!("oxide-flash inference");
+    println!("  model: {}", path.display());
+    println!(
+        "  arch: {}, layers: {}, cpu layers: {} (layers {}..{}), experts: {} (top_k {})",
+        model.info.arch,
+        total_layers,
+        cpu_layers,
+        first_cpu_layer,
+        total_layers.saturating_sub(1),
+        model.info.expert_count,
+        model.info.expert_used_count
+    );
+    println!(
+        "  cache: {} MiB, beta: {:.3}, threads: {}, n_ctx: {}, mmap: {}, madvise_evict: {}, prefetch: {}, profile: {}",
+        params.cache_mb,
+        params.beta,
+        params.threads,
+        params.n_ctx,
+        ssd_stream,
+        madvise_evict,
+        prefetch,
+        profile
+    );
+
+    let path_c = CString::new(path.as_os_str().as_bytes())
+        .with_context(|| format!("model path contains NUL: {}", path.display()))?;
+    let regex_c = CString::new(cpu_regex.as_str()).context("cpu layer regex contains NUL")?;
+    let prompt_c = CString::new(params.prompt.as_bytes()).context("prompt contains NUL")?;
+
+    let mut controller =
+        LiveMoeController::from_model(&model, params.cache_mb, first_cpu_layer, params.beta);
+    controller.madvise_evict = madvise_evict;
+    controller.prefetch = prefetch;
+    controller.profile = profile;
+    controller
+        .profiler
+        .set_total_experts(model.info.expert_count);
+    let user_data = (&mut controller as *mut LiveMoeController).cast::<c_void>();
+    let cbs = OxideMoeCallbacks {
+        user_data,
+        on_probs: Some(on_probs_cb),
+        on_topk: Some(on_topk_cb),
+        on_expert_tensor: Some(on_expert_tensor_cb),
+    };
+
+    let regex_ptr = if cpu_regex.is_empty() {
+        ptr::null()
+    } else {
+        regex_c.as_ptr()
+    };
+
+    let telemetry_before = KernelTelemetry::read();
+    let engine = unsafe {
+        oxide_engine_create(
+            path_c.as_ptr(),
+            regex_ptr,
+            99,
+            params.n_ctx,
+            params.threads,
+            ssd_stream,
+            ssd_stream,
+            cbs,
+        )
+    };
+    if engine.is_null() {
+        bail!("failed to initialize llama engine for {}", path.display());
+    }
+
+    print!("output: ");
+    let _ = io::stdout().flush();
+
+    let mut gen_stats = OxideGenStats::default();
+    let rc = unsafe {
+        oxide_engine_generate(
+            engine,
+            prompt_c.as_ptr(),
+            params.max_tokens,
+            Some(on_piece_cb),
+            ptr::null_mut(),
+            &mut gen_stats,
+        )
+    };
+    let telemetry_after = KernelTelemetry::read();
+    unsafe { oxide_engine_destroy(engine) };
+
+    println!();
+    if rc != 0 {
+        bail!("generation failed with bridge error code {rc}");
+    }
+
+    let pp_tps = if gen_stats.pp_ms > 0.0 {
+        gen_stats.n_prompt as f64 / (gen_stats.pp_ms / 1000.0)
+    } else {
+        0.0
+    };
+    let tg_tps = if gen_stats.tg_ms > 0.0 {
+        gen_stats.n_gen as f64 / (gen_stats.tg_ms / 1000.0)
+    } else {
+        0.0
+    };
+
+    let st = controller.stats;
+    let accesses = st.cache_hits + st.cache_misses;
+    let hit_pct = if accesses > 0 {
+        st.cache_hits as f64 * 100.0 / accesses as f64
+    } else {
+        0.0
+    };
+    let nvme_mb = st.miss_bytes as f64 / (1024.0 * 1024.0);
+    const MIB: f64 = 1024.0 * 1024.0;
+
+    println!("summary:");
+    println!(
+        "  prefill: {} tok in {:.1} ms ({:.1} tok/s)",
+        gen_stats.n_prompt, gen_stats.pp_ms, pp_tps
+    );
+    println!(
+        "  decode:  {} tok in {:.1} ms ({:.1} tok/s)",
+        gen_stats.n_gen, gen_stats.tg_ms, tg_tps
+    );
+    println!(
+        "  MoE cache: {:.1}% hit ({} hits, {} misses), {} evictions, {:.1} MiB used / {} MiB budget, estimated NVMe read: {:.2} MiB",
+        hit_pct,
+        st.cache_hits,
+        st.cache_misses,
+        st.evictions,
+        controller.cache.used_bytes() as f64 / (1024.0 * 1024.0),
+        params.cache_mb,
+        nvme_mb
+    );
+    if madvise_evict {
+        println!(
+            "  madvise: {} MADV_DONTNEED evictions",
+            st.madvise_evictions
+        );
+    }
+    if prefetch {
+        println!("  madvise: {} MADV_WILLNEED prefetches", st.madvise_prefetches);
+    }
+    println!(
+        "  kernel telemetry: VmRSS {:.1} -> {:.1} MiB, VmHWM {:.1} MiB, read_bytes +{:.2} MiB ({:.2} MiB total), rchar +{:.2} MiB",
+        telemetry_before.vm_rss_kb as f64 / 1024.0,
+        telemetry_after.vm_rss_kb as f64 / 1024.0,
+        telemetry_after.vm_hwm_kb as f64 / 1024.0,
+        telemetry_after
+            .read_bytes
+            .saturating_sub(telemetry_before.read_bytes) as f64
+            / MIB,
+        telemetry_after.read_bytes as f64 / MIB,
+        telemetry_after
+            .rchar
+            .saturating_sub(telemetry_before.rchar) as f64
+            / MIB,
+    );
+    if params.beta > 0.0 {
+        let nudged_pct = if st.total_expert_slots > 0 {
+            st.experts_changed_by_nudge as f64 * 100.0 / st.total_expert_slots as f64
+        } else {
+            0.0
+        };
+        println!(
+            "  router nudge (beta={:.3}): {} of {} expert slots changed ({:.2}%)",
+            params.beta, st.experts_changed_by_nudge, st.total_expert_slots, nudged_pct
+        );
+    }
+    if st.total_routes == 0 {
+        println!("  warning: no MoE router callbacks observed during decode");
+    }
+    if profile {
+        print!("{}", controller.profiler.summary(5));
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_layer_regex_lists_trailing_layers() {
+        let regex = build_cpu_layer_regex(41, 21);
+        assert_eq!(
+            regex,
+            r"^blk\.(20|21|22|23|24|25|26|27|28|29|30|31|32|33|34|35|36|37|38|39|40)\.ffn_.*_exps\."
+        );
+        assert!(build_cpu_layer_regex(41, 0).is_empty());
+        assert!(build_cpu_layer_regex(4, 10).starts_with(r"^blk\.(0|1|2|3)\."));
+    }
+
+    #[test]
+    fn topk_callback_nudges_and_tracks_cache() {
+        let mut ctrl = LiveMoeController::new(vec![1000; 4], 2000, 1, 0.15);
+
+        // Seed layer 2 experts 1 and 2 into the cache.
+        let mut ids = [1i32, 2i32];
+        assert!(!ctrl.handle_topk(2, &mut ids, 2));
+        assert_eq!(ctrl.stats.cache_misses, 2);
+        assert_eq!(ctrl.stats.cache_hits, 0);
+
+        // Layers below first_cpu_layer and prompt batches are ignored.
+        let mut ignored = [0i32, 2i32];
+        assert!(!ctrl.handle_topk(0, &mut ignored, 2));
+        ctrl.handle_probs(2, &[0.1f32, 0.9, 0.2, 0.1, 0.1], 5, 2);
+
+        // Decode probs: cached expert 1 is slightly behind uncached expert 0.
+        ctrl.handle_probs(2, &[0.50f32, 0.48, 0.95, 0.10, 0.05], 5, 1);
+        let mut ids = [0i32, 2i32];
+        assert!(ctrl.handle_topk(2, &mut ids, 2));
+        assert_eq!(ids, [2, 1]);
+        assert_eq!(ctrl.stats.experts_changed_by_nudge, 1);
+        assert_eq!(ctrl.stats.total_routes, 2);
+        assert_eq!(ctrl.stats.total_expert_slots, 4);
+        assert_eq!(ctrl.stats.cache_hits, 2);
+    }
+
+    #[test]
+    fn cache_touch_evicts_lru_without_payloads() {
+        let mut ctrl = LiveMoeController::new(vec![600; 3], 1000, 0, 0.0);
+        let mut ids = [0i32];
+        ctrl.handle_topk(0, &mut ids, 1);
+        let mut ids = [1i32];
+        ctrl.handle_topk(0, &mut ids, 1);
+        let mut ids = [0i32];
+        ctrl.handle_topk(0, &mut ids, 1);
+        assert_eq!(ctrl.stats.cache_hits, 0);
+        assert_eq!(ctrl.stats.cache_misses, 3);
+        assert_eq!(ctrl.stats.evictions, 2);
+        assert_eq!(ids, [0]);
+    }
+
+    #[test]
+    fn parses_linux_proc_telemetry() {
+        let status = "Name:\toxide-flash\nVmHWM:\t  204800 kB\nVmRSS:\t  102400 kB\n";
+        assert_eq!(parse_proc_status(status), (102_400, 204_800));
+        let io = "rchar: 123456\nwchar: 1\nread_bytes: 654321\nwrite_bytes: 0\n";
+        assert_eq!(parse_proc_io(io), (654_321, 123_456));
+        assert_eq!(parse_proc_status(""), (0, 0));
+        assert_eq!(parse_proc_io(""), (0, 0));
+    }
+
+    #[test]
+    fn madvise_evictions_and_prefetch_counters() {
+        let mut ctrl = LiveMoeController::new(vec![600; 4], 1000, 0, 0.0);
+        ctrl.madvise_evict = true;
+        ctrl.prefetch = true;
+
+        // First decode token: layer 0 then layer 1.
+        let mut ids = [0i32];
+        ctrl.handle_topk(0, &mut ids, 1);
+        let mut ids = [2i32];
+        ctrl.handle_topk(1, &mut ids, 1);
+        // No lookahead data for layer 1 when layer 0 ran first.
+        assert_eq!(ctrl.stats.madvise_prefetches, 0);
+
+        // Evictions happened as the small cache cycled: one per insert after
+        // the first, each reported to madvise as MADV_DONTNEED.
+        assert_eq!(ctrl.stats.evictions, 1);
+        assert_eq!(ctrl.stats.madvise_evictions, 1);
+
+        // Second token: layer 0 evicts layer 1's expert 2, then prefetches it
+        // because it is absent from the cache.
+        let mut ids = [1i32];
+        ctrl.handle_topk(0, &mut ids, 1);
+        assert_eq!(ctrl.stats.madvise_prefetches, 1);
+        assert_eq!(ctrl.stats.madvise_evictions, 2);
+    }
+
+    #[test]
+    fn profiler_records_only_when_enabled() {
+        let mut ctrl = LiveMoeController::new(vec![100; 2], 1000, 0, 0.0);
+        let mut ids = [0i32, 1i32];
+        ctrl.handle_topk(0, &mut ids, 2);
+        assert_eq!(ctrl.profiler.token_count(), 0);
+
+        ctrl.profile = true;
+        let mut ids = [0i32, 1i32];
+        ctrl.handle_topk(0, &mut ids, 2);
+        assert_eq!(ctrl.profiler.token_count(), 1);
+        assert_eq!(ctrl.profiler.pair_count(0, 0, 1), 1);
+        assert_eq!(ctrl.profiler.expert_activation_count(0, 1), 1);
+    }
+}
