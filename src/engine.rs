@@ -10,6 +10,7 @@ use std::os::raw::{c_char, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 /// Callbacks exposed by the C++ bridge.
 #[repr(C)]
@@ -75,6 +76,20 @@ extern "C" {
         eng: *mut OxideEngine,
         prompt: *const c_char,
         max_tokens: i32,
+        on_piece: Option<extern "C" fn(*mut c_void, *const c_char, i32)>,
+        ud: *mut c_void,
+        stats: *mut OxideGenStats,
+    ) -> i32;
+
+    fn oxide_engine_generate_sampled(
+        eng: *mut OxideEngine,
+        prompt: *const c_char,
+        max_tokens: i32,
+        temperature: f32,
+        top_p: f32,
+        top_k: i32,
+        repeat_penalty: f32,
+        cancel_flag: *const AtomicI32,
         on_piece: Option<extern "C" fn(*mut c_void, *const c_char, i32)>,
         ud: *mut c_void,
         stats: *mut OxideGenStats,
@@ -610,160 +625,517 @@ pub struct InferenceParams {
     pub lora: Option<PathBuf>,
 }
 
-pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
-    let model = crate::gguf::load(path)
-        .with_context(|| format!("failed to load {}", path.display()))?;
-    let total_layers = model.info.block_count;
-    if total_layers == 0 {
-        bail!("model has block_count == 0");
+/// Engine-construction parameters shared by `run` and `serve`.
+#[derive(Debug, Clone)]
+pub struct RunParams {
+    pub cpu_layers: u32,
+    pub cache_mb: usize,
+    pub beta: f32,
+    pub threads: i32,
+    pub n_ctx: i32,
+    pub ssd_stream: bool,
+    pub madvise_evict: bool,
+    pub prefetch: bool,
+    pub profile: bool,
+    pub save_profile: Option<PathBuf>,
+    pub oxf: Option<PathBuf>,
+    pub drop_miss_weight: f32,
+    pub vram_cache_mb: usize,
+    pub prewarm_profile: Option<PathBuf>,
+    pub mtp_drafts: i32,
+    pub lora: Option<PathBuf>,
+}
+
+impl RunParams {
+    pub fn from_inference(params: &InferenceParams) -> Self {
+        Self {
+            cpu_layers: params.cpu_layers,
+            cache_mb: params.cache_mb,
+            beta: params.beta,
+            threads: params.threads,
+            n_ctx: params.n_ctx,
+            ssd_stream: params.ssd_stream,
+            madvise_evict: params.madvise_evict,
+            prefetch: params.prefetch,
+            profile: params.profile,
+            save_profile: params.save_profile.clone(),
+            oxf: params.oxf.clone(),
+            drop_miss_weight: params.drop_miss_weight,
+            vram_cache_mb: params.vram_cache_mb,
+            prewarm_profile: params.prewarm_profile.clone(),
+            mtp_drafts: params.mtp_drafts,
+            lora: params.lora.clone(),
+        }
     }
-    if model.info.expert_count == 0 {
-        bail!("model has no MoE experts (expert_count is 0)");
+}
+
+/// Streaming UTF-8 decoder that retains incomplete trailing sequences between
+/// token pieces so multi-byte characters are never split across callbacks.
+#[derive(Default)]
+pub struct Utf8StreamBuffer {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamBuffer {
+    pub fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+        }
     }
 
-    let mut oxf_backend = if let Some(ref oxf_path) = params.oxf {
-        let mut backend = OxfLiveMoeBackend::open(
-            &model,
-            oxf_path,
-            params.cache_mb,
-            params.threads.max(1) as usize,
-            params.drop_miss_weight,
-            params.vram_cache_mb,
-        )
-        .with_context(|| format!("failed to open .oxf backend {}", oxf_path.display()))?;
-        if let Some(ref prof_path) = params.prewarm_profile {
-            let (v_loaded, r_loaded, ms) = backend.prewarm_from_profile(prof_path)?;
-            println!(
-                "  prewarm: {} VRAM + {} RAM hot experts loaded from {} in {:.1} ms",
-                v_loaded,
-                r_loaded,
-                prof_path.display(),
-                ms
+    /// Append raw bytes and return every complete, valid UTF-8 string available.
+    pub fn push(&mut self, bytes: &[u8]) -> Vec<String> {
+        self.pending.extend_from_slice(bytes);
+        let mut out = Vec::new();
+        loop {
+            let err_info = match std::str::from_utf8(&self.pending) {
+                Ok(_) => None,
+                Err(err) => Some((err.valid_up_to(), err.error_len())),
+            };
+            match err_info {
+                None => {
+                    if !self.pending.is_empty() {
+                        let valid = std::str::from_utf8(&self.pending)
+                            .expect("validated UTF-8 buffer");
+                        out.push(valid.to_string());
+                        self.pending.clear();
+                    }
+                    break;
+                }
+                Some((valid_len, error_len)) => {
+                    if valid_len > 0 {
+                        let valid = std::str::from_utf8(&self.pending[..valid_len])
+                            .expect("validated UTF-8 prefix");
+                        out.push(valid.to_string());
+                    }
+                    let consumed = match error_len {
+                        Some(invalid_len) => {
+                            let end = valid_len + invalid_len;
+                            let lossy = String::from_utf8_lossy(&self.pending[valid_len..end])
+                                .into_owned();
+                            out.push(lossy);
+                            end
+                        }
+                        None => valid_len,
+                    };
+                    if consumed > 0 {
+                        self.pending.drain(..consumed);
+                    }
+                    if error_len.is_none() {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Flush any trailing incomplete bytes lossily.
+    pub fn finish(&mut self) -> Option<String> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let out = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        Some(out)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StreamGenReport {
+    pub n_prompt: i32,
+    pub n_gen: i32,
+    pub pp_ms: f64,
+    pub tg_ms: f64,
+    pub vram_hit_pct: f64,
+    #[allow(dead_code)]
+    pub ram_hit_pct: f64,
+    pub io_ms: f64,
+    pub rss_mib: f64,
+}
+
+struct ChunkState<'a, F: FnMut(&str) -> bool> {
+    utf8: Utf8StreamBuffer,
+    on_chunk: &'a mut F,
+    cancel_flag: &'a AtomicI32,
+    failed: bool,
+}
+
+extern "C" fn on_chunk_trampoline<F: FnMut(&str) -> bool>(
+    ud: *mut c_void,
+    ptr: *const c_char,
+    len: i32,
+) {
+    if ud.is_null() || ptr.is_null() || len <= 0 {
+        return;
+    }
+    let state = unsafe { &mut *(ud as *mut ChunkState<'_, F>) };
+    if state.failed {
+        return;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
+    for piece in state.utf8.push(bytes) {
+        if !(state.on_chunk)(&piece) {
+            state.failed = true;
+            state.cancel_flag.store(1, Ordering::Relaxed);
+            break;
+        }
+    }
+}
+
+/// A persistently loaded model/engine that can serve multiple generations.
+pub struct LoadedEngine {
+    engine: *mut OxideEngine,
+    pub controller: Box<LiveMoeController>,
+    pub model_name: String,
+    pub model_path: PathBuf,
+    pub arch: String,
+    pub total_layers: u32,
+    pub cpu_layers: u32,
+    pub first_cpu_layer: u32,
+    pub total_experts: u32,
+    pub expert_used_count: u32,
+    pub ssd_stream: bool,
+    pub madvise_evict: bool,
+    pub prefetch: bool,
+    pub profile: bool,
+    pub direct_io: bool,
+    pub cache_mb: usize,
+    pub beta: f32,
+    pub threads: i32,
+    pub n_ctx: i32,
+    pub load_telemetry: KernelTelemetry,
+    _path_c: CString,
+    _regex_c: CString,
+    _lora_c: Option<CString>,
+}
+
+// Safety: generation is serialized by the caller (e.g. a Mutex), and the
+// boxed controller address stays stable for the lifetime of the wrapper.
+unsafe impl Send for LoadedEngine {}
+
+impl LoadedEngine {
+    pub fn load(path: &Path, params: &RunParams) -> Result<Self> {
+        let model = crate::gguf::load(path)
+            .with_context(|| format!("failed to load {}", path.display()))?;
+        let total_layers = model.info.block_count;
+        if total_layers == 0 {
+            bail!("model has block_count == 0");
+        }
+        if model.info.expert_count == 0 {
+            bail!("model has no MoE experts (expert_count is 0)");
+        }
+
+        let model_name = model
+            .metadata
+            .get("general.name")
+            .and_then(|value| value.as_str_for_display())
+            .filter(|name| !name.is_empty())
+            .map(|name| name.to_string())
+            .unwrap_or_else(|| {
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("oxide-flash")
+                    .to_string()
+            });
+        let arch = model.info.arch.clone();
+        let total_experts = model.info.expert_count;
+        let expert_used_count = model.info.expert_used_count;
+
+        let mut oxf_backend = if let Some(ref oxf_path) = params.oxf {
+            let mut backend = OxfLiveMoeBackend::open(
+                &model,
+                oxf_path,
+                params.cache_mb,
+                params.threads.max(1) as usize,
+                params.drop_miss_weight,
+                params.vram_cache_mb,
+            )
+            .with_context(|| format!("failed to open .oxf backend {}", oxf_path.display()))?;
+            if let Some(ref prof_path) = params.prewarm_profile {
+                let (v_loaded, r_loaded, ms) = backend.prewarm_from_profile(prof_path)?;
+                println!(
+                    "  prewarm: {} VRAM + {} RAM hot experts loaded from {} in {:.1} ms",
+                    v_loaded,
+                    r_loaded,
+                    prof_path.display(),
+                    ms
+                );
+            }
+            Some(backend)
+        } else {
+            None
+        };
+
+        let (cpu_layers, first_cpu_layer, external_moe_first_layer, cpu_regex) =
+            if let Some(ref backend) = oxf_backend {
+                let first = backend.first_layer();
+                let count = backend.oxf.header.num_layers;
+                (count, first, first as i32, String::new())
+            } else {
+                let count = params.cpu_layers.min(total_layers);
+                let first = total_layers - count;
+                (count, first, -1, build_cpu_layer_regex(total_layers, count))
+            };
+        let ssd_stream = params.ssd_stream && oxf_backend.is_none();
+        let madvise_evict = params.madvise_evict && ssd_stream;
+        let prefetch = params.prefetch && ssd_stream;
+        let profile = params.profile || params.save_profile.is_some();
+        if (params.madvise_evict || params.prefetch) && !ssd_stream && oxf_backend.is_none() {
+            eprintln!(
+                "warning: --madvise-evict/--prefetch require --ssd-stream (host mmap expert tensors); ignoring"
             );
         }
-        Some(backend)
-    } else {
-        None
-    };
+        let direct_io = oxf_backend.as_ref().map(|b| b.direct_io()).unwrap_or(false);
 
-    let (cpu_layers, first_cpu_layer, external_moe_first_layer, cpu_regex) =
-        if let Some(ref backend) = oxf_backend {
-            let first = backend.first_layer();
-            let count = backend.oxf.header.num_layers;
-            (count, first, first as i32, String::new())
-        } else {
-            let count = params.cpu_layers.min(total_layers);
-            let first = total_layers - count;
-            (count, first, -1, build_cpu_layer_regex(total_layers, count))
+        let path_c = CString::new(path.as_os_str().as_bytes())
+            .with_context(|| format!("model path contains NUL: {}", path.display()))?;
+        let regex_c = CString::new(cpu_regex.as_str()).context("cpu layer regex contains NUL")?;
+        let lora_c = match params.lora {
+            Some(ref lora_path) => Some(
+                CString::new(lora_path.as_os_str().as_bytes()).with_context(|| {
+                    format!("lora path contains NUL: {}", lora_path.display())
+                })?,
+            ),
+            None => None,
         };
-    let ssd_stream = params.ssd_stream && oxf_backend.is_none();
-    let madvise_evict = params.madvise_evict && ssd_stream;
-    let prefetch = params.prefetch && ssd_stream;
-    let profile = params.profile || params.save_profile.is_some();
-    if (params.madvise_evict || params.prefetch) && !ssd_stream && oxf_backend.is_none() {
-        eprintln!(
-            "warning: --madvise-evict/--prefetch require --ssd-stream (host mmap expert tensors); ignoring"
-        );
+
+        let mut controller = Box::new(LiveMoeController::from_model(
+            &model,
+            params.cache_mb,
+            first_cpu_layer,
+            params.beta,
+        ));
+        controller.madvise_evict = madvise_evict;
+        controller.prefetch = prefetch;
+        controller.profile = profile;
+        controller.oxf_backend = oxf_backend.take();
+        controller.profiler.set_total_experts(total_experts);
+        let has_oxf = controller.oxf_backend.is_some();
+        let user_data = (&mut *controller as *mut LiveMoeController).cast::<c_void>();
+        let cbs = OxideMoeCallbacks {
+            user_data,
+            on_probs: Some(on_probs_cb),
+            on_topk: Some(on_topk_cb),
+            on_expert_tensor: if has_oxf {
+                None
+            } else {
+                Some(on_expert_tensor_cb)
+            },
+            on_external_moe: if has_oxf {
+                Some(on_external_moe_cb)
+            } else {
+                None
+            },
+        };
+
+        let regex_ptr = if cpu_regex.is_empty() {
+            ptr::null()
+        } else {
+            regex_c.as_ptr()
+        };
+
+        let load_telemetry = KernelTelemetry::read();
+        let engine = unsafe {
+            oxide_engine_create(
+                path_c.as_ptr(),
+                regex_ptr,
+                99,
+                params.n_ctx,
+                params.threads,
+                ssd_stream,
+                ssd_stream,
+                external_moe_first_layer,
+                params.mtp_drafts,
+                cbs,
+                lora_c.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
+            )
+        };
+        if engine.is_null() {
+            bail!("failed to initialize llama engine for {}", path.display());
+        }
+
+        Ok(Self {
+            engine,
+            controller,
+            model_name,
+            model_path: path.to_path_buf(),
+            arch,
+            total_layers,
+            cpu_layers,
+            first_cpu_layer,
+            total_experts,
+            expert_used_count,
+            ssd_stream,
+            madvise_evict,
+            prefetch,
+            profile,
+            direct_io,
+            cache_mb: params.cache_mb,
+            beta: params.beta,
+            threads: params.threads,
+            n_ctx: params.n_ctx,
+            load_telemetry,
+            _path_c: path_c,
+            _regex_c: regex_c,
+            _lora_c: lora_c,
+        })
     }
 
+    pub(crate) fn raw_engine(&self) -> *mut OxideEngine {
+        self.engine
+    }
+
+    fn destroy_engine(&mut self) {
+        if !self.engine.is_null() {
+            unsafe { oxide_engine_destroy(self.engine) };
+            self.engine = ptr::null_mut();
+        }
+    }
+
+    /// Stream a single generation, invoking `on_chunk` with complete UTF-8
+    /// text pieces. Returning `false` from `on_chunk` sets the native cancel
+    /// flag immediately so the bridge aborts before the next decode step.
+    pub fn generate_stream<F: FnMut(&str) -> bool>(
+        &mut self,
+        prompt: &str,
+        max_tokens: i32,
+        temperature: f32,
+        top_p: f32,
+        top_k: i32,
+        repeat_penalty: f32,
+        mut on_chunk: F,
+    ) -> Result<StreamGenReport> {
+        let prompt_c = CString::new(prompt.as_bytes()).context("prompt contains NUL")?;
+        let cancel_flag = AtomicI32::new(0);
+        let mut state = ChunkState {
+            utf8: Utf8StreamBuffer::new(),
+            on_chunk: &mut on_chunk,
+            cancel_flag: &cancel_flag,
+            failed: false,
+        };
+        let mut gen_stats = OxideGenStats::default();
+        let rc = unsafe {
+            oxide_engine_generate_sampled(
+                self.engine,
+                prompt_c.as_ptr(),
+                max_tokens,
+                temperature,
+                top_p,
+                top_k,
+                repeat_penalty,
+                &cancel_flag,
+                Some(on_chunk_trampoline::<F>),
+                (&mut state as *mut ChunkState<'_, F>).cast::<c_void>(),
+                &mut gen_stats,
+            )
+        };
+        if !state.failed {
+            if let Some(rest) = state.utf8.finish() {
+                if !(state.on_chunk)(&rest) {
+                    state.failed = true;
+                    cancel_flag.store(1, Ordering::Relaxed);
+                }
+            }
+        }
+        if rc != 0 {
+            bail!("generation failed with bridge error code {rc}");
+        }
+
+        let (vram_hit_pct, ram_hit_pct, io_ms) =
+            if let Some(ref oxf) = self.controller.oxf_backend {
+                let vram_hit_pct = oxf
+                    .vram
+                    .as_ref()
+                    .map(|vram| {
+                        let total = vram.vram_hits + vram.vram_misses;
+                        if total > 0 {
+                            vram.vram_hits as f64 * 100.0 / total as f64
+                        } else {
+                            0.0
+                        }
+                    })
+                    .unwrap_or(0.0);
+                let total = oxf.cache.hits + oxf.cache.misses;
+                let ram_hit_pct = if total > 0 {
+                    oxf.cache.hits as f64 * 100.0 / total as f64
+                } else {
+                    0.0
+                };
+                (
+                    vram_hit_pct,
+                    ram_hit_pct,
+                    oxf.io_time.as_secs_f64() * 1000.0,
+                )
+            } else {
+                let st = self.controller.stats;
+                let total = st.cache_hits + st.cache_misses;
+                let ram_hit_pct = if total > 0 {
+                    st.cache_hits as f64 * 100.0 / total as f64
+                } else {
+                    0.0
+                };
+                (0.0, ram_hit_pct, 0.0)
+            };
+        let rss_mib = KernelTelemetry::read().vm_rss_kb as f64 / 1024.0;
+        Ok(StreamGenReport {
+            n_prompt: gen_stats.n_prompt,
+            n_gen: gen_stats.n_gen,
+            pp_ms: gen_stats.pp_ms,
+            tg_ms: gen_stats.tg_ms,
+            vram_hit_pct,
+            ram_hit_pct,
+            io_ms,
+            rss_mib,
+        })
+    }
+}
+
+impl Drop for LoadedEngine {
+    fn drop(&mut self) {
+        self.destroy_engine();
+    }
+}
+
+pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
+    let run_params = RunParams::from_inference(params);
+    let mut loaded = LoadedEngine::load(path, &run_params)?;
+
     println!("oxide-flash inference");
-    println!("  model: {}", path.display());
+    println!("  model: {}", loaded.model_path.display());
     if let Some(ref oxf_path) = params.oxf {
-        let direct = oxf_backend.as_ref().map(|b| b.direct_io()).unwrap_or(false);
         println!(
             "  oxf:   {} (pure-Rust external MoE for layers {}..{}, O_DIRECT: {})",
             oxf_path.display(),
-            first_cpu_layer,
-            total_layers.saturating_sub(1),
-            direct
+            loaded.first_cpu_layer,
+            loaded.total_layers.saturating_sub(1),
+            loaded.direct_io
         );
     }
     println!(
         "  arch: {}, layers: {}, cpu layers: {} (layers {}..{}), experts: {} (top_k {})",
-        model.info.arch,
-        total_layers,
-        cpu_layers,
-        first_cpu_layer,
-        total_layers.saturating_sub(1),
-        model.info.expert_count,
-        model.info.expert_used_count
+        loaded.arch,
+        loaded.total_layers,
+        loaded.cpu_layers,
+        loaded.first_cpu_layer,
+        loaded.total_layers.saturating_sub(1),
+        loaded.total_experts,
+        loaded.expert_used_count
     );
     println!(
         "  cache: {} MiB, beta: {:.3}, threads: {}, n_ctx: {}, mmap: {}, madvise_evict: {}, prefetch: {}, profile: {}",
-        params.cache_mb,
-        params.beta,
-        params.threads,
-        params.n_ctx,
-        ssd_stream,
-        madvise_evict,
-        prefetch,
-        profile
+        loaded.cache_mb,
+        loaded.beta,
+        loaded.threads,
+        loaded.n_ctx,
+        loaded.ssd_stream,
+        loaded.madvise_evict,
+        loaded.prefetch,
+        loaded.profile
     );
 
-    let path_c = CString::new(path.as_os_str().as_bytes())
-        .with_context(|| format!("model path contains NUL: {}", path.display()))?;
-    let regex_c = CString::new(cpu_regex.as_str()).context("cpu layer regex contains NUL")?;
     let prompt_c = CString::new(params.prompt.as_bytes()).context("prompt contains NUL")?;
-    let lora_c = match params.lora {
-        Some(ref lora_path) => Some(
-            CString::new(lora_path.as_os_str().as_bytes())
-                .with_context(|| format!("lora path contains NUL: {}", lora_path.display()))?,
-        ),
-        None => None,
-    };
-
-    let mut controller =
-        LiveMoeController::from_model(&model, params.cache_mb, first_cpu_layer, params.beta);
-    controller.madvise_evict = madvise_evict;
-    controller.prefetch = prefetch;
-    controller.profile = profile;
-    controller.oxf_backend = oxf_backend.take();
-    controller
-        .profiler
-        .set_total_experts(model.info.expert_count);
-    let has_oxf = controller.oxf_backend.is_some();
-    let user_data = (&mut controller as *mut LiveMoeController).cast::<c_void>();
-    let cbs = OxideMoeCallbacks {
-        user_data,
-        on_probs: Some(on_probs_cb),
-        on_topk: Some(on_topk_cb),
-        on_expert_tensor: if has_oxf {
-            None
-        } else {
-            Some(on_expert_tensor_cb)
-        },
-        on_external_moe: if has_oxf {
-            Some(on_external_moe_cb)
-        } else {
-            None
-        },
-    };
-
-    let regex_ptr = if cpu_regex.is_empty() {
-        ptr::null()
-    } else {
-        regex_c.as_ptr()
-    };
-
-    let telemetry_before = KernelTelemetry::read();
-    let engine = unsafe {
-        oxide_engine_create(
-            path_c.as_ptr(),
-            regex_ptr,
-            99,
-            params.n_ctx,
-            params.threads,
-            ssd_stream,
-            ssd_stream,
-            external_moe_first_layer,
-            params.mtp_drafts,
-            cbs,
-            lora_c.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
-        )
-    };
-    if engine.is_null() {
-        bail!("failed to initialize llama engine for {}", path.display());
-    }
+    let telemetry_before = loaded.load_telemetry;
 
     print!("output: ");
     let _ = io::stdout().flush();
@@ -771,7 +1143,7 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
     let mut gen_stats = OxideGenStats::default();
     let rc = unsafe {
         oxide_engine_generate(
-            engine,
+            loaded.raw_engine(),
             prompt_c.as_ptr(),
             params.max_tokens,
             Some(on_piece_cb),
@@ -780,7 +1152,7 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
         )
     };
     let telemetry_after = KernelTelemetry::read();
-    unsafe { oxide_engine_destroy(engine) };
+    loaded.destroy_engine();
 
     println!();
     if rc != 0 {
@@ -798,7 +1170,7 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
         0.0
     };
 
-    let st = controller.stats;
+    let st = loaded.controller.stats;
     let accesses = st.cache_hits + st.cache_misses;
     let hit_pct = if accesses > 0 {
         st.cache_hits as f64 * 100.0 / accesses as f64
@@ -836,7 +1208,7 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
             gen_stats.verify_ms,
         );
     }
-    if let Some(ref oxf) = controller.oxf_backend {
+    if let Some(ref oxf) = loaded.controller.oxf_backend {
         let total_acc = oxf.cache.hits + oxf.cache.misses;
         let oxf_hit_pct = if total_acc > 0 {
             oxf.cache.hits as f64 * 100.0 / total_acc as f64
@@ -851,7 +1223,7 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
             oxf.cache.evictions,
             oxf.cache.recycled,
             oxf.cache.used_bytes() as f64 / MIB,
-            params.cache_mb
+            loaded.cache_mb
         );
         let compute_label = if oxf.vram.is_some() {
             "CUDA VRAM compute+PCIe"
@@ -904,18 +1276,18 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
             st.cache_hits,
             st.cache_misses,
             st.evictions,
-            controller.cache.used_bytes() as f64 / (1024.0 * 1024.0),
-            params.cache_mb,
+            loaded.controller.cache.used_bytes() as f64 / (1024.0 * 1024.0),
+            loaded.cache_mb,
             nvme_mb
         );
     }
-    if madvise_evict {
+    if loaded.madvise_evict {
         println!(
             "  madvise: {} MADV_DONTNEED evictions",
             st.madvise_evictions
         );
     }
-    if prefetch {
+    if loaded.prefetch {
         println!("  madvise: {} MADV_WILLNEED prefetches", st.madvise_prefetches);
     }
     println!(
@@ -933,7 +1305,7 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
             .saturating_sub(telemetry_before.rchar) as f64
             / MIB,
     );
-    if params.beta > 0.0 {
+    if loaded.beta > 0.0 {
         let nudged_pct = if st.total_expert_slots > 0 {
             st.experts_changed_by_nudge as f64 * 100.0 / st.total_expert_slots as f64
         } else {
@@ -941,23 +1313,24 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
         };
         println!(
             "  router nudge (beta={:.3}): {} of {} expert slots changed ({:.2}%)",
-            params.beta, st.experts_changed_by_nudge, st.total_expert_slots, nudged_pct
+            loaded.beta, st.experts_changed_by_nudge, st.total_expert_slots, nudged_pct
         );
     }
     if st.total_routes == 0 {
         println!("  warning: no MoE router callbacks observed during decode");
     }
-    if profile {
-        print!("{}", controller.profiler.summary(5));
+    if loaded.profile {
+        print!("{}", loaded.controller.profiler.summary(5));
     }
     if let Some(save_path) = &params.save_profile {
-        controller
+        loaded
+            .controller
             .profiler
             .save_profile(
                 save_path,
-                first_cpu_layer,
-                total_layers,
-                model.info.expert_count,
+                loaded.first_cpu_layer,
+                loaded.total_layers,
+                loaded.total_experts,
             )
             .with_context(|| format!("failed to save profile to {}", save_path.display()))?;
         println!("  profile saved: {}", save_path.display());

@@ -8,6 +8,7 @@ mod moe_compute;
 mod oxf;
 mod profile;
 mod quant;
+mod server;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -105,6 +106,47 @@ enum Commands {
         /// Path to a GGUF LoRA adapter to apply with scale 1.0
         #[arg(long, value_name = "PATH")]
         lora: Option<PathBuf>,
+    },
+    /// Serve an OpenAI-compatible HTTP API and embedded web chat UI
+    Serve {
+        /// Path to the GGUF model file
+        model: PathBuf,
+        /// Bind address
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Bind port
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
+        /// Stream overflow MoE layers directly from a packed .oxf file using pure-Rust AVX2+FMA compute
+        #[arg(long, value_name = "PATH")]
+        oxf: Option<PathBuf>,
+        /// Path to a GGUF LoRA adapter to apply with scale 1.0
+        #[arg(long, value_name = "PATH")]
+        lora: Option<PathBuf>,
+        /// Pre-warm Tier-1 VRAM and Tier-2 RAM caches at startup using a co-activation profile (.prof)
+        #[arg(long, value_name = "PATH")]
+        prewarm_profile: Option<PathBuf>,
+        /// Tier-1 GPU VRAM expert cache budget in MiB for fused CUDA IQ3_S/Q4_K SwiGLU execution (0 = pure-Rust CPU AVX2)
+        #[arg(long, default_value_t = 0)]
+        vram_cache_mb: usize,
+        /// Expert cache size in MiB
+        #[arg(long, default_value_t = 256)]
+        cache_mb: usize,
+        /// Cache-aware router logit nudge
+        #[arg(long, default_value_t = 0.0)]
+        beta: f32,
+        /// Cache-Aware Elastic Top-K: drop SSD-miss tail experts with normalized weight below this threshold (0 = off)
+        #[arg(long, default_value_t = 0.0)]
+        drop_miss_weight: f32,
+        /// Number of CPU threads
+        #[arg(long, default_value_t = 6)]
+        threads: i32,
+        /// Context size
+        #[arg(long, default_value_t = 4096)]
+        n_ctx: i32,
+        /// Number of trailing layers whose experts stay on CPU
+        #[arg(long, default_value_t = 21)]
+        cpu_layers: u32,
     },
     /// Pack routed experts into a page-aligned .oxf file
     Pack {
@@ -300,6 +342,41 @@ fn main() -> Result<()> {
                 lora,
             };
             engine::run_inference(&model, &params)
+        }
+        Commands::Serve {
+            model,
+            host,
+            port,
+            oxf,
+            lora,
+            prewarm_profile,
+            vram_cache_mb,
+            cache_mb,
+            beta,
+            drop_miss_weight,
+            threads,
+            n_ctx,
+            cpu_layers,
+        } => {
+            let run_params = engine::RunParams {
+                cpu_layers,
+                cache_mb,
+                beta,
+                threads,
+                n_ctx,
+                ssd_stream: false,
+                madvise_evict: false,
+                prefetch: false,
+                profile: false,
+                save_profile: None,
+                oxf,
+                drop_miss_weight,
+                vram_cache_mb,
+                prewarm_profile,
+                mtp_drafts: 0,
+                lora,
+            };
+            server::serve(&model, &run_params, &host, port)
         }
         Commands::Pack {
             model,

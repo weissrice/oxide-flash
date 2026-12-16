@@ -7,9 +7,11 @@ void llama_set_mtp_target_context(struct llama_context * ctx, struct llama_conte
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <random>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -798,6 +800,299 @@ extern "C" int32_t oxide_engine_generate(OxideEngine * eng,
             stats->mtp_ms = mtp_ms;
             stats->verify_ms = verify_ms;
         }
+        return 0;
+    } catch (...) {
+        return -7;
+    }
+}
+
+extern "C" int32_t oxide_engine_generate_sampled(OxideEngine * eng,
+                                                 const char * prompt,
+                                                 int32_t max_tokens,
+                                                 float temperature,
+                                                 float top_p,
+                                                 int32_t top_k,
+                                                 float repeat_penalty,
+                                                 const volatile int32_t * cancel_flag,
+                                                 void (*on_piece)(void * ud, const char * ptr, int32_t len),
+                                                 void * ud,
+                                                 OxideGenStats * stats) {
+    if (!eng || !eng->model || !eng->ctx || !prompt) {
+        return -1;
+    }
+    if (stats) {
+        stats->n_prompt = 0;
+        stats->n_gen = 0;
+        stats->pp_ms = 0.0;
+        stats->tg_ms = 0.0;
+        stats->mtp_drafted = 0;
+        stats->mtp_accepted = 0;
+        stats->mtp_rounds = 0;
+        stats->mtp_ms = 0.0;
+        stats->verify_ms = 0.0;
+    }
+
+    auto cancelled = [&]() -> bool {
+        return cancel_flag != nullptr && *cancel_flag != 0;
+    };
+    auto write_stats = [&](int32_t n_prompt, int32_t n_gen, double pp_ms, double tg_ms) {
+        if (stats) {
+            stats->n_prompt = n_prompt;
+            stats->n_gen = n_gen;
+            stats->pp_ms = pp_ms;
+            stats->tg_ms = tg_ms;
+            stats->mtp_drafted = 0;
+            stats->mtp_accepted = 0;
+            stats->mtp_rounds = 0;
+            stats->mtp_ms = 0.0;
+            stats->verify_ms = 0.0;
+        }
+    };
+
+    try {
+        llama_kv_cache_clear(eng->ctx);
+        if (eng->ctx_mtp) {
+            llama_kv_cache_clear(eng->ctx_mtp);
+        }
+
+        const int32_t prompt_len = static_cast<int32_t>(std::strlen(prompt));
+        std::vector<llama_token> tokens(static_cast<size_t>(prompt_len) + 8);
+        int32_t n_prompt = llama_tokenize(eng->model, prompt, prompt_len,
+                                          tokens.data(), static_cast<int32_t>(tokens.size()),
+                                          true, true);
+        if (n_prompt < 0) {
+            tokens.resize(static_cast<size_t>(-n_prompt));
+            n_prompt = llama_tokenize(eng->model, prompt, prompt_len,
+                                      tokens.data(), static_cast<int32_t>(tokens.size()),
+                                      true, true);
+        }
+        if (n_prompt <= 0) {
+            return -2;
+        }
+        tokens.resize(static_cast<size_t>(n_prompt));
+
+        const int32_t n_ctx = static_cast<int32_t>(llama_n_ctx(eng->ctx));
+        if (n_prompt > n_ctx) {
+            return -4;
+        }
+
+        const int32_t max_batch = std::max<int32_t>(1, std::min<int32_t>(128, n_ctx));
+        llama_batch batch = llama_batch_init(max_batch, 0, 1);
+
+        auto pp_start = std::chrono::steady_clock::now();
+        int32_t pos = 0;
+        while (pos < n_prompt) {
+            if (cancelled()) {
+                auto pp_end = std::chrono::steady_clock::now();
+                llama_batch_free(batch);
+                write_stats(n_prompt, 0,
+                            std::chrono::duration<double, std::milli>(pp_end - pp_start).count(),
+                            0.0);
+                return 0;
+            }
+            const int32_t chunk = std::min<int32_t>(max_batch, n_prompt - pos);
+            batch.n_tokens = chunk;
+            for (int32_t i = 0; i < chunk; ++i) {
+                batch.token[i] = tokens[static_cast<size_t>(pos + i)];
+                batch.pos[i] = pos + i;
+                batch.n_seq_id[i] = 1;
+                batch.seq_id[i][0] = 0;
+                batch.logits[i] = (pos + i == n_prompt - 1) ? 1 : 0;
+            }
+            const int32_t rc = llama_decode(eng->ctx, batch);
+            if (rc != 0) {
+                llama_batch_free(batch);
+                return -3;
+            }
+            pos += chunk;
+        }
+        auto pp_end = std::chrono::steady_clock::now();
+        const double pp_ms =
+            std::chrono::duration<double, std::milli>(pp_end - pp_start).count();
+
+        const llama_vocab * vocab = llama_model_get_vocab(eng->model);
+        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+        const float * logits = llama_get_logits_ith(eng->ctx, -1);
+        if (!logits) {
+            llama_batch_free(batch);
+            return -5;
+        }
+
+        std::mt19937_64 rng(static_cast<uint64_t>(std::random_device{}()) ^
+                            static_cast<uint64_t>(
+                                std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::vector<float> logits_copy;
+        std::vector<int32_t> candidates;
+        std::vector<float> probs;
+        std::vector<llama_token> recent;
+        recent.reserve(64);
+
+        auto sample_next = [&](const float * src_logits) -> llama_token {
+            logits_copy.assign(src_logits, src_logits + n_vocab);
+            if (repeat_penalty > 1.0f && !recent.empty()) {
+                std::vector<llama_token> seen;
+                seen.reserve(recent.size());
+                for (auto it = recent.rbegin(); it != recent.rend(); ++it) {
+                    const llama_token t = *it;
+                    if (t < 0 || t >= n_vocab) {
+                        continue;
+                    }
+                    if (std::find(seen.begin(), seen.end(), t) != seen.end()) {
+                        continue;
+                    }
+                    seen.push_back(t);
+                    float & v = logits_copy[static_cast<size_t>(t)];
+                    if (v > 0.0f) {
+                        v /= repeat_penalty;
+                    } else {
+                        v *= repeat_penalty;
+                    }
+                }
+            }
+            if (!(temperature > 0.0f)) {
+                return oxide_argmax(logits_copy.data(), n_vocab);
+            }
+
+            int32_t k = top_k > 0 ? top_k : 40;
+            if (k > n_vocab) {
+                k = n_vocab;
+            }
+            candidates.resize(static_cast<size_t>(n_vocab));
+            for (int32_t i = 0; i < n_vocab; ++i) {
+                candidates[static_cast<size_t>(i)] = i;
+            }
+            std::partial_sort(candidates.begin(), candidates.begin() + k, candidates.end(),
+                              [&](int32_t a, int32_t b) {
+                                  const float la = logits_copy[static_cast<size_t>(a)];
+                                  const float lb = logits_copy[static_cast<size_t>(b)];
+                                  if (la != lb) {
+                                      return la > lb;
+                                  }
+                                  return a < b;
+                              });
+
+            const float max_logit = logits_copy[static_cast<size_t>(candidates[0])];
+            probs.assign(static_cast<size_t>(k), 0.0f);
+            double sum = 0.0;
+            for (int32_t i = 0; i < k; ++i) {
+                const float l = logits_copy[static_cast<size_t>(candidates[static_cast<size_t>(i)])];
+                const double p = std::exp(static_cast<double>(l - max_logit) /
+                                          static_cast<double>(temperature));
+                probs[static_cast<size_t>(i)] = static_cast<float>(p);
+                sum += p;
+            }
+            if (!(sum > 0.0) || !std::isfinite(sum)) {
+                return static_cast<llama_token>(candidates[0]);
+            }
+            for (int32_t i = 0; i < k; ++i) {
+                probs[static_cast<size_t>(i)] = static_cast<float>(
+                    static_cast<double>(probs[static_cast<size_t>(i)]) / sum);
+            }
+
+            float p_threshold = top_p;
+            if (!(p_threshold > 0.0f) || p_threshold > 1.0f) {
+                p_threshold = 1.0f;
+            }
+            int32_t keep = k;
+            if (p_threshold < 1.0f) {
+                double cum = 0.0;
+                keep = 0;
+                for (int32_t i = 0; i < k; ++i) {
+                    cum += probs[static_cast<size_t>(i)];
+                    keep = i + 1;
+                    if (cum >= static_cast<double>(p_threshold)) {
+                        break;
+                    }
+                }
+                if (keep <= 0) {
+                    keep = 1;
+                }
+            }
+            double kept_sum = 0.0;
+            for (int32_t i = 0; i < keep; ++i) {
+                kept_sum += probs[static_cast<size_t>(i)];
+            }
+            if (!(kept_sum > 0.0) || !std::isfinite(kept_sum)) {
+                return static_cast<llama_token>(candidates[0]);
+            }
+            std::uniform_real_distribution<double> dist(0.0, kept_sum);
+            const double r = dist(rng);
+            double acc = 0.0;
+            int32_t chosen = keep - 1;
+            for (int32_t i = 0; i < keep; ++i) {
+                acc += probs[static_cast<size_t>(i)];
+                if (r < acc) {
+                    chosen = i;
+                    break;
+                }
+            }
+            return static_cast<llama_token>(candidates[static_cast<size_t>(chosen)]);
+        };
+
+        llama_token cur = sample_next(logits);
+        std::vector<char> piece(256);
+        int32_t n_gen = 0;
+
+        auto emit_token = [&](llama_token tok) -> bool {
+            if (llama_token_is_eog(eng->model, tok)) {
+                return false;
+            }
+            int32_t plen = llama_token_to_piece(eng->model, tok, piece.data(),
+                                                static_cast<int32_t>(piece.size()), 0, false);
+            if (plen < 0) {
+                piece.resize(static_cast<size_t>(-plen));
+                plen = llama_token_to_piece(eng->model, tok, piece.data(),
+                                            static_cast<int32_t>(piece.size()), 0, false);
+            }
+            if (plen > 0 && on_piece) {
+                on_piece(ud, piece.data(), plen);
+            }
+            ++n_gen;
+            if (recent.size() >= 64) {
+                recent.erase(recent.begin());
+            }
+            recent.push_back(tok);
+            return true;
+        };
+
+        auto tg_start = std::chrono::steady_clock::now();
+        for (int32_t i = 0; i < max_tokens; ++i) {
+            if (cancelled()) {
+                break;
+            }
+            if (!emit_token(cur)) {
+                break;
+            }
+            if (i + 1 >= max_tokens || n_prompt + n_gen > n_ctx) {
+                break;
+            }
+            if (cancelled()) {
+                break;
+            }
+            batch.n_tokens = 1;
+            batch.token[0] = cur;
+            batch.pos[0] = n_prompt + n_gen - 1;
+            batch.n_seq_id[0] = 1;
+            batch.seq_id[0][0] = 0;
+            batch.logits[0] = 1;
+
+            const int32_t rc = llama_decode(eng->ctx, batch);
+            if (rc != 0) {
+                llama_batch_free(batch);
+                return -6;
+            }
+            logits = llama_get_logits_ith(eng->ctx, -1);
+            if (!logits) {
+                llama_batch_free(batch);
+                return -5;
+            }
+            cur = sample_next(logits);
+        }
+        auto tg_end = std::chrono::steady_clock::now();
+
+        llama_batch_free(batch);
+        write_stats(n_prompt, n_gen, pp_ms,
+                    std::chrono::duration<double, std::milli>(tg_end - tg_start).count());
         return 0;
     } catch (...) {
         return -7;

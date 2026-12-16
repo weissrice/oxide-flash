@@ -1,0 +1,737 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>oxide-flash chat</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#f5f7fa, #0d0f13);
+  --panel: light-dark(#ffffff, #171a21);
+  --panel-2: light-dark(#eef1f6, #20252f);
+  --fg: light-dark(#14171d, #e8edf5);
+  --muted: light-dark(#5c6675, #98a3b4);
+  --border: light-dark(#d8dee8, #2d3441);
+  --accent: light-dark(#2563eb, #7aa2ff);
+  --accent-fg: light-dark(#ffffff, #0b1220);
+  --code-bg: light-dark(#f0f3f8, #0a0c10);
+  --ok: light-dark(#15803d, #4ade80);
+  --shadow: light-dark(0 8px 30px rgba(20, 30, 55, .08), 0 8px 30px rgba(0, 0, 0, .35));
+  --radius: 14px;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+}
+@supports not (color: light-dark(#fff, #000)) {
+  :root {
+    --bg: #f5f7fa; --panel: #ffffff; --panel-2: #eef1f6; --fg: #14171d;
+    --muted: #5c6675; --border: #d8dee8; --accent: #2563eb; --accent-fg: #ffffff;
+    --code-bg: #f0f3f8; --ok: #15803d; --shadow: 0 8px 30px rgba(20, 30, 55, .08);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0d0f13; --panel: #171a21; --panel-2: #20252f; --fg: #e8edf5;
+      --muted: #98a3b4; --border: #2d3441; --accent: #7aa2ff; --accent-fg: #0b1220;
+      --code-bg: #0a0c10; --ok: #4ade80; --shadow: 0 8px 30px rgba(0, 0, 0, .35);
+    }
+  }
+}
+* { box-sizing: border-box; scrollbar-color: var(--border) transparent; scrollbar-width: thin; }
+@supports not (scrollbar-color: auto) {
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 8px; }
+}
+[hidden] { display: none !important; }
+html, body { height: 100%; margin: 0; }
+body {
+  display: flex; flex-direction: column; height: 100dvh; overflow: hidden;
+  background: var(--bg); color: var(--fg);
+  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+button, input, textarea { font: inherit; color: inherit; }
+button {
+  cursor: pointer; border: 1px solid var(--border); background: var(--panel);
+  border-radius: 10px; padding: 7px 12px; transition: background .15s, border-color .15s, opacity .15s;
+}
+button:hover:not(:disabled) { background: var(--panel-2); }
+button:disabled { opacity: .55; cursor: default; }
+button.primary { background: var(--accent); color: var(--accent-fg); border-color: transparent; font-weight: 600; }
+button.primary:hover:not(:disabled) { background: var(--accent); filter: brightness(1.08); }
+button.danger { background: light-dark(#dc2626, #f87171); color: light-dark(#fff, #1a0b0b); border-color: transparent; font-weight: 600; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
+.topbar {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--border);
+  box-shadow: var(--shadow); z-index: 2;
+}
+.brand { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 220px; }
+.logo {
+  display: inline-grid; place-items: center; width: 28px; height: 28px; border-radius: 9px;
+  background: var(--accent); color: var(--accent-fg); font-size: 15px; flex: none;
+}
+.title { font-weight: 700; letter-spacing: -.01em; white-space: nowrap; }
+.model {
+  color: var(--muted); font-size: 13px; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; padding: 2px 8px; background: var(--panel-2); border-radius: 999px;
+  max-width: 46vw;
+}
+.telemetry {
+  display: inline-flex; align-items: center; gap: 8px; padding: 4px 10px;
+  border: 1px solid var(--border); border-radius: 999px; background: var(--panel-2);
+  color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.telemetry .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); display: inline-block; }
+.actions { display: flex; gap: 6px; }
+.settings {
+  display: grid; grid-template-columns: repeat(3, minmax(110px, 1fr)); gap: 12px;
+  padding: 14px 16px; background: var(--panel); border-bottom: 1px solid var(--border);
+}
+.settings label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+.settings label.sys { grid-column: 1 / -1; }
+.settings input, .settings textarea {
+  width: 100%; border: 1px solid var(--border); border-radius: 9px; padding: 7px 9px;
+  background: var(--bg); color: var(--fg); font-size: 14px;
+}
+.settings textarea { resize: vertical; min-height: 54px; }
+.messages {
+  flex: 1; overflow-y: auto; padding: 20px 16px 8px; display: flex; flex-direction: column;
+  gap: 14px; scroll-behavior: smooth;
+}
+.empty { margin: auto; text-align: center; color: var(--muted); padding: 30px; }
+.empty strong { color: var(--fg); }
+.msg { display: flex; }
+.msg.user { justify-content: flex-end; }
+.bubble {
+  max-width: min(860px, 88%); min-width: 0; padding: 10px 14px; border-radius: var(--radius);
+  background: var(--panel); border: 1px solid var(--border); box-shadow: var(--shadow);
+}
+.msg.user .bubble { background: var(--accent); color: var(--accent-fg); border-color: transparent; box-shadow: none; }
+.role { font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; opacity: .65; margin-bottom: 4px; }
+.content { overflow-wrap: anywhere; }
+.content.plain { white-space: pre-wrap; }
+.content > :first-child { margin-top: 0; }
+.content > :last-child { margin-bottom: 0; }
+.content p { margin: .55em 0; }
+.content h1 { font-size: 1.35em; margin: .7em 0 .35em; }
+.content h2 { font-size: 1.22em; margin: .7em 0 .35em; }
+.content h3 { font-size: 1.1em; margin: .65em 0 .3em; }
+.content h4 { font-size: 1em; margin: .6em 0 .3em; }
+.content ul, .content ol { margin: .5em 0; padding-left: 1.4em; }
+.content li { margin: .22em 0; }
+.content code.inline {
+  font-family: var(--mono); font-size: .9em; padding: 1px 5px; border-radius: 6px;
+  background: var(--code-bg); border: 1px solid var(--border);
+}
+.codeblock {
+  margin: .7em 0; border: 1px solid var(--border); border-radius: 11px; overflow: hidden;
+  background: var(--code-bg);
+}
+.codebar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 4px 6px 4px 11px; background: var(--panel-2); border-bottom: 1px solid var(--border);
+  font-size: 11px; color: var(--muted); text-transform: lowercase;
+}
+.codebar .copy { padding: 3px 9px; font-size: 11px; border-radius: 7px; }
+.codeblock pre { margin: 0; padding: 11px 13px; overflow-x: auto; }
+.codeblock code { font-family: var(--mono); font-size: 12.5px; line-height: 1.55; white-space: pre; }
+details.thinking {
+  margin: .55em 0; border-left: 3px solid var(--border); padding: 2px 0 2px 10px;
+  color: var(--muted); font-size: .93em;
+}
+details.thinking summary { cursor: pointer; font-weight: 600; user-select: none; }
+details.thinking[open] summary { margin-bottom: 4px; }
+.streaming .content:empty::after { content: "▍"; animation: blink 1s steps(2, start) infinite; color: var(--muted); }
+@keyframes blink { to { visibility: hidden; } }
+.error { margin-top: .5em; color: light-dark(#b91c1c, #fca5a5); font-size: .9em; }
+.composer { padding: 10px 16px 16px; background: var(--panel); border-top: 1px solid var(--border); }
+.composer form {
+  display: flex; align-items: flex-end; gap: 10px; max-width: 980px; margin: 0 auto;
+  padding: 8px; border: 1px solid var(--border); border-radius: 16px; background: var(--bg);
+  box-shadow: var(--shadow);
+}
+#input {
+  flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; padding: 7px 8px;
+  resize: none; line-height: 1.45;
+  field-sizing: content;
+  width: 100%;
+  height: auto;
+  min-block-size: 2lh;
+  max-block-size: 10lh;
+}
+.composer-buttons { display: flex; gap: 6px; flex: none; }
+.composer-buttons button { padding: 8px 14px; border-radius: 11px; }
+@media (max-width: 640px) {
+  .settings { grid-template-columns: 1fr; }
+  .model { max-width: 55vw; }
+  .bubble { max-width: 94%; }
+  .topbar { padding: 8px 10px; }
+  .messages { padding: 14px 10px 6px; }
+  .composer { padding: 8px 10px 12px; }
+}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="logo" aria-hidden="true">⚡</span>
+    <span class="title">oxide-flash</span>
+    <span id="modelName" class="model" title="Active model">loading…</span>
+  </div>
+  <div class="telemetry" id="telemetry" aria-live="polite" title="Last generation telemetry">
+    <span class="dot" aria-hidden="true"></span>
+    <span id="tps">— tok/s</span>
+    <span id="vram">— VRAM</span>
+    <span id="rss">— MiB</span>
+  </div>
+  <div class="actions">
+    <button type="button" id="settingsToggle" aria-expanded="false" aria-controls="settingsPanel">Settings</button>
+    <button type="button" id="newChat">New Chat</button>
+  </div>
+</header>
+<section id="settingsPanel" class="settings" hidden aria-label="Generation settings">
+  <label>Temperature
+    <input id="temperature" type="number" min="0" max="2" step="0.05" value="0.7" inputmode="decimal">
+  </label>
+  <label>Top-P
+    <input id="topP" type="number" min="0" max="1" step="0.01" value="0.95" inputmode="decimal">
+  </label>
+  <label>Max Tokens
+    <input id="maxTokens" type="number" min="1" max="8192" step="1" value="512" inputmode="numeric">
+  </label>
+  <label class="sys">System Prompt
+    <textarea id="systemPrompt" rows="2" placeholder="Optional system instructions"></textarea>
+  </label>
+</section>
+<main id="messages" class="messages" aria-live="polite" aria-label="Chat messages">
+  <div class="empty" id="emptyState">Start a conversation with <strong>oxide-flash</strong>.</div>
+</main>
+<footer class="composer">
+  <form id="chatForm">
+    <label class="sr-only" for="input">Message</label>
+    <textarea id="input" name="message" rows="1" autocomplete="off"
+      placeholder="Message oxide-flash… (Enter to send, Shift+Enter for newline)"></textarea>
+    <div class="composer-buttons">
+      <button type="submit" id="sendBtn" class="primary">Send</button>
+      <button type="button" id="stopBtn" class="danger" hidden>Stop</button>
+    </div>
+  </form>
+</footer>
+<script>
+(() => {
+  'use strict';
+
+  const HISTORY_KEY = 'oxide-flash-chat-v1';
+  const SETTINGS_KEY = 'oxide-flash-settings-v1';
+  const THINK_OPEN = '<think>';
+  const THINK_CLOSE = '</think>';
+
+  const messagesEl = document.getElementById('messages');
+  const formEl = document.getElementById('chatForm');
+  const inputEl = document.getElementById('input');
+  const sendBtn = document.getElementById('sendBtn');
+  const stopBtn = document.getElementById('stopBtn');
+  const newChatBtn = document.getElementById('newChat');
+  const settingsToggleBtn = document.getElementById('settingsToggle');
+  const settingsPanel = document.getElementById('settingsPanel');
+  const modelNameEl = document.getElementById('modelName');
+  const tpsEl = document.getElementById('tps');
+  const vramEl = document.getElementById('vram');
+  const rssEl = document.getElementById('rss');
+  const temperatureEl = document.getElementById('temperature');
+  const topPEl = document.getElementById('topP');
+  const maxTokensEl = document.getElementById('maxTokens');
+  const systemPromptEl = document.getElementById('systemPrompt');
+
+  const history = [];
+  let generating = false;
+  let abortController = null;
+
+  function mk(tag, className) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    return node;
+  }
+
+  function appendInline(parent, text) {
+    let i = 0;
+    let buf = '';
+    const flush = () => {
+      if (buf) {
+        parent.appendChild(document.createTextNode(buf));
+        buf = '';
+      }
+    };
+    while (i < text.length) {
+      const ch = text[i];
+      if (ch === '`') {
+        const end = text.indexOf('`', i + 1);
+        if (end > i + 1) {
+          flush();
+          const code = mk('code', 'inline');
+          code.textContent = text.slice(i + 1, end);
+          parent.appendChild(code);
+          i = end + 1;
+          continue;
+        }
+      }
+      if (ch === '*' || ch === '_') {
+        const marker = ch === '*' ? '**' : '__';
+        if (text.startsWith(marker, i)) {
+          const end = text.indexOf(marker, i + 2);
+          if (end > i + 1) {
+            flush();
+            const strong = mk('strong');
+            appendInline(strong, text.slice(i + 2, end));
+            parent.appendChild(strong);
+            i = end + 2;
+            continue;
+          }
+        }
+        if (ch === '*' || i === 0 || /\s/.test(text[i - 1])) {
+          const end = text.indexOf(ch, i + 1);
+          if (end > i + 1) {
+            flush();
+            const em = mk('em');
+            appendInline(em, text.slice(i + 1, end));
+            parent.appendChild(em);
+            i = end + 1;
+            continue;
+          }
+        }
+      }
+      if (ch === '\n') {
+        flush();
+        parent.appendChild(mk('br'));
+        i++;
+        continue;
+      }
+      buf += ch;
+      i++;
+    }
+    flush();
+  }
+
+  function codeBlock(lang, code) {
+    const wrap = mk('div', 'codeblock');
+    const bar = mk('div', 'codebar');
+    const label = mk('span', 'lang');
+    label.textContent = lang || 'code';
+    const copy = mk('button', 'copy');
+    copy.type = 'button';
+    copy.textContent = 'Copy';
+    copy.setAttribute('aria-label', 'Copy code block');
+    copy.addEventListener('click', async () => {
+      let ok = false;
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(code);
+          ok = true;
+        }
+      } catch (_) {}
+      if (!ok) {
+        const ta = mk('textarea');
+        ta.value = code;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        try { ok = document.execCommand('copy'); } catch (_) {}
+        ta.remove();
+      }
+      copy.textContent = ok ? 'Copied!' : 'Copy failed';
+      setTimeout(() => { copy.textContent = 'Copy'; }, 1200);
+    });
+    const pre = mk('pre');
+    const codeEl = mk('code');
+    codeEl.textContent = code;
+    pre.appendChild(codeEl);
+    bar.append(label, copy);
+    wrap.append(bar, pre);
+    return wrap;
+  }
+
+  function renderBlocks(text) {
+    const lines = String(text).replace(/\r\n?/g, '\n').split('\n');
+    const nodes = [];
+    let i = 0;
+    const blockStart = (line) =>
+      /^\s*```/.test(line) ||
+      /^#{1,4}\s+/.test(line) ||
+      /^\s*[-*+]\s+/.test(line) ||
+      /^\s*\d+[.)]\s+/.test(line);
+    while (i < lines.length) {
+      const line = lines[i];
+      if (!line.trim()) { i++; continue; }
+      const fence = line.match(/^\s*```(.*)$/);
+      if (fence) {
+        const lang = fence[1].trim();
+        const codeLines = [];
+        i++;
+        while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) {
+          codeLines.push(lines[i]);
+          i++;
+        }
+        if (i < lines.length) i++;
+        nodes.push(codeBlock(lang, codeLines.join('\n')));
+        continue;
+      }
+      const heading = line.match(/^(#{1,4})\s+(.*)$/);
+      if (heading) {
+        const h = mk('h' + heading[1].length);
+        appendInline(h, heading[2]);
+        nodes.push(h);
+        i++;
+        continue;
+      }
+      if (/^\s*[-*+]\s+/.test(line)) {
+        const ul = mk('ul');
+        while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+          const li = mk('li');
+          appendInline(li, lines[i].replace(/^\s*[-*+]\s+/, ''));
+          ul.appendChild(li);
+          i++;
+        }
+        nodes.push(ul);
+        continue;
+      }
+      if (/^\s*\d+[.)]\s+/.test(line)) {
+        const ol = mk('ol');
+        while (i < lines.length && /^\s*\d+[.)]\s+/.test(lines[i])) {
+          const li = mk('li');
+          appendInline(li, lines[i].replace(/^\s*\d+[.)]\s+/, ''));
+          ol.appendChild(li);
+          i++;
+        }
+        nodes.push(ol);
+        continue;
+      }
+      const para = [line];
+      i++;
+      while (i < lines.length && lines[i].trim() && !blockStart(lines[i])) {
+        para.push(lines[i]);
+        i++;
+      }
+      const p = mk('p');
+      appendInline(p, para.join('\n'));
+      nodes.push(p);
+    }
+    return nodes;
+  }
+
+  function renderMarkdown(text) {
+    const nodes = [];
+    let rest = text || '';
+    while (rest.length) {
+      const open = rest.indexOf(THINK_OPEN);
+      if (open === -1) {
+        nodes.push(...renderBlocks(rest));
+        break;
+      }
+      if (open > 0) nodes.push(...renderBlocks(rest.slice(0, open)));
+      const afterOpen = rest.slice(open + THINK_OPEN.length);
+      const close = afterOpen.indexOf(THINK_CLOSE);
+      const details = mk('details', 'thinking');
+      const summary = mk('summary');
+      const inner = close === -1 ? afterOpen : afterOpen.slice(0, close);
+      summary.textContent = close === -1 ? 'Reasoning…' : 'Reasoning';
+      details.appendChild(summary);
+      for (const node of renderBlocks(inner)) details.appendChild(node);
+      nodes.push(details);
+      if (close === -1) break;
+      rest = afterOpen.slice(close + THINK_CLOSE.length);
+    }
+    return nodes;
+  }
+
+  function scrollToBottom() {
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+  }
+
+  function appendMessage(message) {
+    const empty = document.getElementById('emptyState');
+    if (empty) empty.remove();
+    const wrapper = mk('article', 'msg ' + message.role);
+    const bubble = mk('div', 'bubble');
+    const role = mk('div', 'role');
+    role.textContent = message.role === 'user' ? 'You' : 'oxide-flash';
+    const content = mk('div', 'content');
+    if (message.role === 'user') {
+      content.classList.add('plain');
+      content.textContent = message.content || '';
+    } else {
+      content.replaceChildren(...renderMarkdown(message.content || ''));
+    }
+    bubble.append(role, content);
+    wrapper.appendChild(bubble);
+    messagesEl.appendChild(wrapper);
+    scrollToBottom();
+    return { wrapper, bubble, content };
+  }
+
+  function saveHistory() {
+    try {
+      localStorage.setItem(HISTORY_KEY, JSON.stringify(history));
+    } catch (_) {}
+  }
+
+  function loadHistory() {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]');
+      if (!Array.isArray(parsed)) return;
+      for (const item of parsed) {
+        if (item && (item.role === 'user' || item.role === 'assistant') &&
+            typeof item.content === 'string' && item.content.length) {
+          history.push({ role: item.role, content: item.content });
+          appendMessage(history[history.length - 1]);
+        }
+      }
+    } catch (_) {}
+  }
+
+  function saveSettings() {
+    try {
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify({
+        temperature: Number(temperatureEl.value),
+        topP: Number(topPEl.value),
+        maxTokens: Number(maxTokensEl.value),
+        systemPrompt: systemPromptEl.value,
+      }));
+    } catch (_) {}
+  }
+
+  function loadSettings() {
+    try {
+      const s = JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}');
+      if (Number.isFinite(s.temperature)) temperatureEl.value = String(s.temperature);
+      if (Number.isFinite(s.topP)) topPEl.value = String(s.topP);
+      if (Number.isFinite(s.maxTokens)) maxTokensEl.value = String(s.maxTokens);
+      if (typeof s.systemPrompt === 'string') systemPromptEl.value = s.systemPrompt;
+    } catch (_) {}
+  }
+
+  function updateTelemetry(x) {
+    if (!x) return;
+    if (typeof x.tg_tps === 'number') tpsEl.textContent = x.tg_tps.toFixed(1) + ' tok/s';
+    if (typeof x.vram_hit_pct === 'number') vramEl.textContent = 'VRAM ' + x.vram_hit_pct.toFixed(0) + '%';
+    if (typeof x.rss_mib === 'number') rssEl.textContent = x.rss_mib.toFixed(0) + ' MiB';
+  }
+
+  function updateControls() {
+    sendBtn.hidden = generating;
+    stopBtn.hidden = !generating;
+    sendBtn.disabled = generating;
+    stopBtn.disabled = !generating;
+  }
+
+  async function loadModelName() {
+    try {
+      const res = await fetch('/v1/models');
+      if (!res.ok) throw new Error('bad status');
+      const data = await res.json();
+      const item = data && Array.isArray(data.data) ? data.data[0] : null;
+      const id = item && typeof item.id === 'string' ? item.id : 'unknown';
+      modelNameEl.textContent = id;
+      document.title = 'oxide-flash — ' + id;
+    } catch (_) {
+      modelNameEl.textContent = 'unavailable';
+    }
+  }
+
+  async function sendMessage() {
+    if (generating) return;
+    const text = inputEl.value.trim();
+    if (!text) return;
+    inputEl.value = '';
+    autoGrowInput();
+
+    history.push({ role: 'user', content: text });
+    appendMessage(history[history.length - 1]);
+    saveHistory();
+
+    const assistantMsg = { role: 'assistant', content: '' };
+    history.push(assistantMsg);
+    const ui = appendMessage(assistantMsg);
+    ui.bubble.classList.add('streaming');
+    generating = true;
+    updateControls();
+    abortController = new AbortController();
+    const signal = abortController.signal;
+
+    const apiMessages = [];
+    const system = systemPromptEl.value.trim();
+    if (system) apiMessages.push({ role: 'system', content: system });
+    for (const m of history.slice(0, -1)) {
+      if (m.content) apiMessages.push({ role: m.role, content: m.content });
+    }
+
+    let raw = '';
+    let renderQueued = false;
+    const scheduleRender = () => {
+      if (renderQueued) return;
+      renderQueued = true;
+      requestAnimationFrame(() => {
+        renderQueued = false;
+        ui.content.replaceChildren(...renderMarkdown(raw));
+        scrollToBottom();
+      });
+    };
+    const handleEvent = (event) => {
+      let done = false;
+      for (const line of event.split('\n')) {
+        if (!line.startsWith('data:')) continue;
+        const data = line.slice(5).trim();
+        if (data === '[DONE]') { done = true; continue; }
+        try {
+          const json = JSON.parse(data);
+          const delta = json.choices && json.choices[0] && json.choices[0].delta
+            ? json.choices[0].delta.content : undefined;
+          if (typeof delta === 'string' && delta.length) {
+            raw += delta;
+            assistantMsg.content = raw;
+            scheduleRender();
+          }
+          if (json.x_oxide) updateTelemetry(json.x_oxide);
+        } catch (_) {}
+      }
+      return done;
+    };
+
+    let failed = false;
+    try {
+      const res = await fetch('/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messages: apiMessages,
+          max_tokens: Number(maxTokensEl.value) || 512,
+          temperature: Number(temperatureEl.value),
+          top_p: Number(topPEl.value),
+          repeat_penalty: 1.05,
+          stream: true,
+        }),
+        signal,
+      });
+      if (!res.ok || !res.body) {
+        const detail = await res.text().catch(() => '');
+        throw new Error(detail || ('HTTP ' + res.status));
+      }
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let sseBuf = '';
+      let streamFinished = false;
+      while (!streamFinished) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        sseBuf += decoder.decode(value, { stream: true });
+        let sep;
+        while ((sep = sseBuf.indexOf('\n\n')) !== -1) {
+          const event = sseBuf.slice(0, sep);
+          sseBuf = sseBuf.slice(sep + 2);
+          if (handleEvent(event)) streamFinished = true;
+        }
+      }
+      const tail = decoder.decode();
+      if (tail) sseBuf += tail;
+      if (sseBuf.trim()) handleEvent(sseBuf);
+      ui.content.replaceChildren(...renderMarkdown(raw));
+      if (!raw) ui.content.textContent = '(empty response)';
+      scrollToBottom();
+    } catch (err) {
+      failed = true;
+      if (err && err.name === 'AbortError') {
+        if (raw) {
+          assistantMsg.content = raw;
+          ui.content.replaceChildren(...renderMarkdown(raw));
+        } else {
+          ui.content.textContent = 'Stopped.';
+        }
+      } else {
+        const message = err instanceof Error ? err.message : String(err);
+        ui.content.replaceChildren(...renderMarkdown(raw));
+        const errEl = mk('div', 'error');
+        errEl.textContent = 'Error: ' + message;
+        ui.content.appendChild(errEl);
+      }
+    } finally {
+      ui.bubble.classList.remove('streaming');
+      if (!raw && failed) {
+        const idx = history.indexOf(assistantMsg);
+        if (idx !== -1) history.splice(idx, 1);
+        ui.wrapper.remove();
+      } else {
+        assistantMsg.content = raw;
+      }
+      saveHistory();
+      generating = false;
+      abortController = null;
+      updateControls();
+      inputEl.focus();
+    }
+  }
+
+  const supportsFieldSizing =
+    typeof CSS !== 'undefined' && CSS.supports && CSS.supports('field-sizing', 'content');
+  function autoGrowInput() {
+    if (supportsFieldSizing) return;
+    inputEl.style.height = 'auto';
+    inputEl.style.height = Math.min(inputEl.scrollHeight, 240) + 'px';
+  }
+
+  formEl.addEventListener('submit', (e) => {
+    e.preventDefault();
+    sendMessage();
+  });
+
+  inputEl.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      if (e.isComposing || e.keyCode === 229) return;
+      formEl.requestSubmit();
+    }
+  });
+  inputEl.addEventListener('input', autoGrowInput);
+
+  stopBtn.addEventListener('click', () => {
+    if (abortController) abortController.abort();
+  });
+
+  settingsToggleBtn.addEventListener('click', () => {
+    const opening = settingsPanel.hidden;
+    settingsPanel.hidden = !opening;
+    settingsToggleBtn.setAttribute('aria-expanded', String(opening));
+  });
+
+  for (const el of [temperatureEl, topPEl, maxTokensEl, systemPromptEl]) {
+    el.addEventListener('input', saveSettings);
+  }
+
+  newChatBtn.addEventListener('click', () => {
+    if (abortController) abortController.abort();
+    history.length = 0;
+    saveHistory();
+    messagesEl.replaceChildren();
+    const empty = mk('div', 'empty');
+    empty.id = 'emptyState';
+    empty.append('Start a conversation with ');
+    const strong = mk('strong');
+    strong.textContent = 'oxide-flash';
+    empty.append(strong, '.');
+    messagesEl.appendChild(empty);
+    inputEl.focus();
+  });
+
+  loadSettings();
+  loadHistory();
+  loadModelName();
+  updateControls();
+  inputEl.focus();
+})();
+</script>
+</body>
+</html>
