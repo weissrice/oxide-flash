@@ -1,5 +1,6 @@
 use crate::cache::{nudge_router_logits, select_top_k, ExpertCache, ExpertKey};
 use crate::gguf::GgufModel;
+use crate::moe_compute::OxfLiveMoeBackend;
 use crate::profile::CoActivationProfiler;
 use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
@@ -21,6 +22,19 @@ pub struct OxideMoeCallbacks {
     /// `kind`: 0 = gate, 1 = up, 2 = down.
     pub on_expert_tensor:
         Option<extern "C" fn(*mut c_void, i32, i32, *mut c_void, u64, u64)>,
+    pub on_external_moe: Option<
+        extern "C" fn(
+            i32,
+            *const f32,
+            *const i32,
+            *const f32,
+            *mut f32,
+            i32,
+            i32,
+            i32,
+            *mut c_void,
+        ),
+    >,
 }
 
 #[repr(C)]
@@ -46,6 +60,7 @@ extern "C" {
         n_threads: i32,
         use_mmap: bool,
         defer_experts: bool,
+        external_moe_first_layer: i32,
         cbs: OxideMoeCallbacks,
     ) -> *mut OxideEngine;
 
@@ -97,6 +112,7 @@ pub struct LiveMoeController {
     pub madvise_evict: bool,
     pub prefetch: bool,
     pub profile: bool,
+    pub oxf_backend: Option<OxfLiveMoeBackend>,
     nudged: Vec<f32>,
 }
 
@@ -136,6 +152,7 @@ impl LiveMoeController {
             madvise_evict: false,
             prefetch: false,
             profile: false,
+            oxf_backend: None,
             nudged: Vec::new(),
         }
     }
@@ -265,7 +282,19 @@ impl LiveMoeController {
             let n_expert = self.last_probs.len();
             self.nudged.clear();
             self.nudged.extend_from_slice(&self.last_probs);
-            nudge_router_logits(layer_u, &mut self.nudged, &self.cache, self.beta);
+            if let Some(ref oxf) = self.oxf_backend {
+                for (expert, logit) in self.nudged.iter_mut().enumerate() {
+                    let key = ExpertKey {
+                        layer: layer_u,
+                        expert: expert as u32,
+                    };
+                    if oxf.cache.contains(&key) {
+                        *logit += self.beta;
+                    }
+                }
+            } else {
+                nudge_router_logits(layer_u, &mut self.nudged, &self.cache, self.beta);
+            }
             let selected = select_top_k(&self.nudged, n_used);
             if selected.len() == n_used && selected.iter().all(|&e| e < n_expert) {
                 let original = &ids[..n_used];
@@ -422,6 +451,45 @@ extern "C" fn on_piece_cb(_ud: *mut c_void, ptr: *const c_char, len: i32) {
 
 /// Build a regex matching the routed-expert tensors of the last `cpu_layers`
 /// transformer blocks (`blk.(L1|L2|...).ffn_.*_exps.`).
+extern "C" fn on_external_moe_cb(
+    layer: i32,
+    x: *const f32,
+    topk_ids: *const i32,
+    weights: *const f32,
+    out: *mut f32,
+    n_embd: i32,
+    n_used: i32,
+    n_tokens: i32,
+    ud: *mut c_void,
+) {
+    if ud.is_null()
+        || x.is_null()
+        || topk_ids.is_null()
+        || weights.is_null()
+        || out.is_null()
+        || layer < 0
+        || n_embd <= 0
+        || n_used <= 0
+        || n_tokens <= 0
+    {
+        return;
+    }
+    let ctrl = unsafe { &mut *(ud as *mut LiveMoeController) };
+    let Some(ref mut backend) = ctrl.oxf_backend else {
+        return;
+    };
+    let h = n_embd as usize;
+    let k = n_used as usize;
+    let nt = n_tokens as usize;
+    let x_slice = unsafe { std::slice::from_raw_parts(x, h * nt) };
+    let ids_slice = unsafe { std::slice::from_raw_parts(topk_ids, k * nt) };
+    let w_slice = unsafe { std::slice::from_raw_parts(weights, k * nt) };
+    let out_slice = unsafe { std::slice::from_raw_parts_mut(out, h * nt) };
+    if let Err(err) = backend.forward_layer(layer as u32, x_slice, ids_slice, w_slice, out_slice, k, nt) {
+        eprintln!("oxide-flash external MoE error at layer {layer}: {err:#}");
+    }
+}
+
 pub fn build_cpu_layer_regex(total_layers: u32, cpu_layers: u32) -> String {
     let cpu_layers = cpu_layers.min(total_layers) as usize;
     if cpu_layers == 0 || total_layers == 0 {
@@ -507,6 +575,7 @@ pub struct InferenceParams {
     pub prefetch: bool,
     pub profile: bool,
     pub save_profile: Option<PathBuf>,
+    pub oxf: Option<PathBuf>,
 }
 
 pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
@@ -520,14 +589,35 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
         bail!("model has no MoE experts (expert_count is 0)");
     }
 
-    let cpu_layers = params.cpu_layers.min(total_layers);
-    let first_cpu_layer = total_layers - cpu_layers;
-    let cpu_regex = build_cpu_layer_regex(total_layers, cpu_layers);
-    let ssd_stream = params.ssd_stream;
+    let mut oxf_backend = if let Some(ref oxf_path) = params.oxf {
+        Some(
+            OxfLiveMoeBackend::open(
+                &model,
+                oxf_path,
+                params.cache_mb,
+                params.threads.max(1) as usize,
+            )
+            .with_context(|| format!("failed to open .oxf backend {}", oxf_path.display()))?,
+        )
+    } else {
+        None
+    };
+
+    let (cpu_layers, first_cpu_layer, external_moe_first_layer, cpu_regex) =
+        if let Some(ref backend) = oxf_backend {
+            let first = backend.first_layer();
+            let count = backend.oxf.header.num_layers;
+            (count, first, first as i32, String::new())
+        } else {
+            let count = params.cpu_layers.min(total_layers);
+            let first = total_layers - count;
+            (count, first, -1, build_cpu_layer_regex(total_layers, count))
+        };
+    let ssd_stream = params.ssd_stream && oxf_backend.is_none();
     let madvise_evict = params.madvise_evict && ssd_stream;
     let prefetch = params.prefetch && ssd_stream;
     let profile = params.profile || params.save_profile.is_some();
-    if (params.madvise_evict || params.prefetch) && !ssd_stream {
+    if (params.madvise_evict || params.prefetch) && !ssd_stream && oxf_backend.is_none() {
         eprintln!(
             "warning: --madvise-evict/--prefetch require --ssd-stream (host mmap expert tensors); ignoring"
         );
@@ -535,6 +625,16 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
 
     println!("oxide-flash inference");
     println!("  model: {}", path.display());
+    if let Some(ref oxf_path) = params.oxf {
+        let direct = oxf_backend.as_ref().map(|b| b.direct_io()).unwrap_or(false);
+        println!(
+            "  oxf:   {} (pure-Rust external MoE for layers {}..{}, O_DIRECT: {})",
+            oxf_path.display(),
+            first_cpu_layer,
+            total_layers.saturating_sub(1),
+            direct
+        );
+    }
     println!(
         "  arch: {}, layers: {}, cpu layers: {} (layers {}..{}), experts: {} (top_k {})",
         model.info.arch,
@@ -567,15 +667,26 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
     controller.madvise_evict = madvise_evict;
     controller.prefetch = prefetch;
     controller.profile = profile;
+    controller.oxf_backend = oxf_backend.take();
     controller
         .profiler
         .set_total_experts(model.info.expert_count);
+    let has_oxf = controller.oxf_backend.is_some();
     let user_data = (&mut controller as *mut LiveMoeController).cast::<c_void>();
     let cbs = OxideMoeCallbacks {
         user_data,
         on_probs: Some(on_probs_cb),
         on_topk: Some(on_topk_cb),
-        on_expert_tensor: Some(on_expert_tensor_cb),
+        on_expert_tensor: if has_oxf {
+            None
+        } else {
+            Some(on_expert_tensor_cb)
+        },
+        on_external_moe: if has_oxf {
+            Some(on_external_moe_cb)
+        } else {
+            None
+        },
     };
 
     let regex_ptr = if cpu_regex.is_empty() {
@@ -594,6 +705,7 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
             params.threads,
             ssd_stream,
             ssd_stream,
+            external_moe_first_layer,
             cbs,
         )
     };
@@ -653,16 +765,43 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
         "  decode:  {} tok in {:.1} ms ({:.1} tok/s)",
         gen_stats.n_gen, gen_stats.tg_ms, tg_tps
     );
-    println!(
-        "  MoE cache: {:.1}% hit ({} hits, {} misses), {} evictions, {:.1} MiB used / {} MiB budget, estimated NVMe read: {:.2} MiB",
-        hit_pct,
-        st.cache_hits,
-        st.cache_misses,
-        st.evictions,
-        controller.cache.used_bytes() as f64 / (1024.0 * 1024.0),
-        params.cache_mb,
-        nvme_mb
-    );
+    if let Some(ref oxf) = controller.oxf_backend {
+        let total_acc = oxf.cache.hits + oxf.cache.misses;
+        let oxf_hit_pct = if total_acc > 0 {
+            oxf.cache.hits as f64 * 100.0 / total_acc as f64
+        } else {
+            0.0
+        };
+        println!(
+            "  .oxf live MoE: {:.1}% hit ({} hits, {} misses), {} evictions, {} recycled slots, {:.1} / {} MiB cache",
+            oxf_hit_pct,
+            oxf.cache.hits,
+            oxf.cache.misses,
+            oxf.cache.evictions,
+            oxf.cache.recycled,
+            oxf.cache.used_bytes() as f64 / MIB,
+            params.cache_mb
+        );
+        println!(
+            "  .oxf timing: I/O {:.1} ms ({:.2} MiB, {} SQEs) | pure-Rust AVX2 compute {:.1} ms ({} layer calls)",
+            oxf.io_time.as_secs_f64() * 1000.0,
+            oxf.bytes_read as f64 / MIB,
+            oxf.sqes,
+            oxf.compute_time.as_secs_f64() * 1000.0,
+            oxf.calls
+        );
+    } else {
+        println!(
+            "  MoE cache: {:.1}% hit ({} hits, {} misses), {} evictions, {:.1} MiB used / {} MiB budget, estimated NVMe read: {:.2} MiB",
+            hit_pct,
+            st.cache_hits,
+            st.cache_misses,
+            st.evictions,
+            controller.cache.used_bytes() as f64 / (1024.0 * 1024.0),
+            params.cache_mb,
+            nvme_mb
+        );
+    }
     if madvise_evict {
         println!(
             "  madvise: {} MADV_DONTNEED evictions",

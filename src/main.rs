@@ -86,6 +86,9 @@ enum Commands {
         /// Save the co-activation profile (permutations + traces) to PATH
         #[arg(long, value_name = "PATH")]
         save_profile: Option<PathBuf>,
+        /// Stream overflow MoE layers directly from a packed .oxf file using pure-Rust AVX2+FMA compute
+        #[arg(long, value_name = "PATH")]
+        oxf: Option<PathBuf>,
     },
     /// Pack routed experts into a page-aligned .oxf file
     Pack {
@@ -246,6 +249,7 @@ fn main() -> Result<()> {
             prefetch,
             profile,
             save_profile,
+            oxf,
         } => {
             let params = engine::InferenceParams {
                 prompt,
@@ -260,6 +264,7 @@ fn main() -> Result<()> {
                 prefetch,
                 profile,
                 save_profile,
+                oxf,
             };
             engine::run_inference(&model, &params)
         }

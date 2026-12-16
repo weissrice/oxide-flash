@@ -20,6 +20,7 @@ typedef struct OxideMoeCallbacks {
     // kind: 0 = gate, 1 = up, 2 = down
     void (*on_expert_tensor)(void * user_data, int32_t layer, int32_t kind, void * base_ptr,
                              uint64_t stride_bytes, uint64_t total_bytes);
+    llama_external_moe_fn on_external_moe;
 } OxideMoeCallbacks;
 
 typedef struct OxideGenStats {
@@ -177,6 +178,7 @@ extern "C" OxideEngine * oxide_engine_create(const char * model_path,
                                              int32_t n_threads,
                                              bool use_mmap,
                                              bool defer_experts,
+                                             int32_t external_moe_first_layer,
                                              OxideMoeCallbacks cbs) {
     if (!model_path || model_path[0] == '\0') {
         return nullptr;
@@ -197,6 +199,7 @@ extern "C" OxideEngine * oxide_engine_create(const char * model_path,
         mparams.flash_attn = true;
         mparams.repack_tensors = false;
         mparams.merge_up_gate_exps = false;
+        mparams.external_moe_first_layer = external_moe_first_layer;
 
         if (cpu_moe_regex && cpu_moe_regex[0] != '\0') {
             eng->cpu_moe_regex = cpu_moe_regex;
@@ -219,6 +222,8 @@ extern "C" OxideEngine * oxide_engine_create(const char * model_path,
         cparams.flash_attn = true;
         cparams.cb_eval = oxide_cb_eval;
         cparams.cb_eval_user_data = eng;
+        cparams.external_moe_fn = cbs.on_external_moe;
+        cparams.external_moe_user_data = cbs.user_data;
 
         eng->ctx = llama_init_from_model(eng->model, cparams);
         if (!eng->ctx) {

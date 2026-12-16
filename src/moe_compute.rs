@@ -1336,3 +1336,192 @@ pub fn run_bench_moe(
 
     Ok(())
 }
+
+/// Live pure-Rust `.oxf` MoE backend invoked directly by `ik_llama.cpp` via
+/// `llama_external_moe_fn` for overflow layers (`layer >= oxf.header.first_layer`).
+pub struct OxfLiveMoeBackend {
+    pub oxf: OxfFile,
+    reader: DirectUringReader,
+    pub cache: AlignedExpertCache,
+    cache_bytes: usize,
+    geoms: HashMap<u32, MoeGeometry>,
+    threads: usize,
+    pub io_time: Duration,
+    pub compute_time: Duration,
+    pub bytes_read: u64,
+    pub sqes: u64,
+    pub calls: u64,
+    pub tokens_processed: u64,
+}
+
+impl OxfLiveMoeBackend {
+    pub fn open(
+        model: &GgufModel,
+        oxf_path: &Path,
+        cache_mb: usize,
+        threads: usize,
+    ) -> Result<Self> {
+        let oxf = OxfFile::open_header(oxf_path)
+            .with_context(|| format!("failed to open .oxf header {}", oxf_path.display()))?;
+        let reader = DirectUringReader::open(oxf_path)
+            .with_context(|| format!("failed to open .oxf for io_uring {}", oxf_path.display()))?;
+        let mut geoms = HashMap::with_capacity(oxf.header.num_layers as usize);
+        let first = oxf.header.first_layer;
+        let end = first + oxf.header.num_layers;
+        for layer in first..end {
+            geoms.insert(layer, geometry_for_layer(model, layer)?);
+        }
+        let cache_bytes = cache_mb.saturating_mul(1024 * 1024);
+        Ok(Self {
+            oxf,
+            reader,
+            cache: AlignedExpertCache::new(cache_bytes),
+            cache_bytes,
+            geoms,
+            threads: threads.max(1),
+            io_time: Duration::ZERO,
+            compute_time: Duration::ZERO,
+            bytes_read: 0,
+            sqes: 0,
+            calls: 0,
+            tokens_processed: 0,
+        })
+    }
+
+    pub fn first_layer(&self) -> u32 {
+        self.oxf.header.first_layer
+    }
+
+    pub fn direct_io(&self) -> bool {
+        self.reader.direct_io
+    }
+
+    /// Execute one MoE layer for a batch of `n_tokens` tokens (works for both
+    /// prefill `n_tokens > 1` and decode `n_tokens == 1`), streaming cache misses
+    /// directly from `.oxf` via `io_uring` + `O_DIRECT` into recycled `AlignedBuf`
+    /// slots and running multi-threaded AVX2+FMA SwiGLU compute.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_layer(
+        &mut self,
+        layer: u32,
+        x: &[f32],
+        topk_ids: &[i32],
+        weights: &[f32],
+        out: &mut [f32],
+        n_used: usize,
+        n_tokens: usize,
+    ) -> Result<()> {
+        let geom = *self
+            .geoms
+            .get(&layer)
+            .ok_or_else(|| anyhow!("layer {layer} not present in .oxf file"))?;
+        let h = geom.hidden_dim;
+        self.calls += 1;
+        self.tokens_processed += n_tokens as u64;
+
+        for t in 0..n_tokens {
+            let x_tok = &x[t * h..(t + 1) * h];
+            let out_tok = &mut out[t * h..(t + 1) * h];
+            out_tok.fill(0.0);
+
+            let ids_tok = &topk_ids[t * n_used..(t + 1) * n_used];
+            let w_tok = &weights[t * n_used..(t + 1) * n_used];
+
+            let mut active_keys: Vec<ExpertKey> = Vec::with_capacity(n_used);
+            let mut staged: Vec<(ExpertKey, AlignedBuf, usize, u64, usize)> = Vec::new();
+            let mut uncached_fallback: Vec<(ExpertKey, AlignedBuf, usize)> = Vec::new();
+
+            for &raw_id in ids_tok {
+                if raw_id < 0 {
+                    continue;
+                }
+                let key = ExpertKey {
+                    layer,
+                    expert: raw_id as u32,
+                };
+                active_keys.push(key);
+                if self.cache.get_slice(&key).is_some() {
+                    continue;
+                }
+                // Avoid duplicate reads if same expert appears twice
+                if staged.iter().any(|(k, _, _, _, _)| *k == key) {
+                    continue;
+                }
+                let slot = self
+                    .oxf
+                    .slot(layer, key.expert)
+                    .ok_or_else(|| anyhow!("missing .oxf slot ({layer}, {})", key.expert))?;
+                let payload_len =
+                    (slot.gate_len as usize) + (slot.up_len as usize) + (slot.down_len as usize);
+                let read_len = slot.padded_len as usize;
+                let buf = self.cache.checkout_slot(read_len)?;
+                staged.push((key, buf, payload_len, slot.offset, read_len));
+            }
+
+            if !staged.is_empty() {
+                let io_t0 = Instant::now();
+                let mut offset = 0usize;
+                while offset < staged.len() {
+                    let end = (offset + RING_DEPTH as usize).min(staged.len());
+                    let targets: Vec<DirectReadTarget> = staged[offset..end]
+                        .iter_mut()
+                        .map(|(_, buf, _, file_offset, read_len)| DirectReadTarget {
+                            file_offset: *file_offset,
+                            read_len: *read_len,
+                            buf_ptr: buf.as_mut_ptr(),
+                        })
+                        .collect();
+                    let submitted = self.reader.submit_direct_reads(&targets)?;
+                    let bytes = self.reader.wait_direct_reads(submitted)?;
+                    self.bytes_read += bytes;
+                    self.sqes += submitted as u64;
+                    offset = end;
+                }
+                self.io_time += io_t0.elapsed();
+
+                for (key, buf, payload_len, _, _) in staged {
+                    if payload_len <= self.cache_bytes {
+                        self.cache
+                            .insert_aligned_protecting(key, buf, payload_len, &active_keys);
+                    } else {
+                        uncached_fallback.push((key, buf, payload_len));
+                    }
+                }
+            }
+
+            let comp_t0 = Instant::now();
+            let mut entries: Vec<ExpertInput> = Vec::with_capacity(n_used);
+            for (k_idx, &raw_id) in ids_tok.iter().enumerate() {
+                if raw_id < 0 {
+                    continue;
+                }
+                let key = ExpertKey {
+                    layer,
+                    expert: raw_id as u32,
+                };
+                if let Some(slice) = self.cache.peek_slice(&key) {
+                    entries.push(ExpertInput {
+                        addr: slice.as_ptr() as usize,
+                        len: slice.len(),
+                        weight: w_tok[k_idx],
+                    });
+                } else if let Some((_, buf, payload_len)) =
+                    uncached_fallback.iter().find(|(k, _, _)| *k == key)
+                {
+                    entries.push(ExpertInput {
+                        addr: buf.as_slice().as_ptr() as usize,
+                        len: *payload_len,
+                        weight: w_tok[k_idx],
+                    });
+                }
+            }
+            run_layer_experts(&entries, &geom, x_tok, out_tok, self.threads)?;
+            self.compute_time += comp_t0.elapsed();
+
+            for (_, buf, _) in uncached_fallback {
+                self.cache.recycle(buf);
+            }
+        }
+        Ok(())
+    }
+}
