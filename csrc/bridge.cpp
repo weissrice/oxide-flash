@@ -69,6 +69,7 @@ struct OxideEngine {
     std::vector<float> probs_buf;
     std::vector<int32_t> topk_buf;
     std::unordered_set<const void *> seen_tensors;
+    int32_t external_moe_first_layer = -1;
 };
 
 static bool oxide_parse_expert_tensor_name(const char * name, int32_t & layer, int32_t & kind) {
@@ -99,12 +100,24 @@ static int oxide_cb_eval(struct ggml_tensor * t, bool ask, void * user_data) {
 
     if (ask) {
         if (std::strncmp(name, "ffn_moe_probs-", 14) == 0) {
+            if (eng && eng->external_moe_first_layer >= 0) {
+                const int32_t layer = static_cast<int32_t>(std::strtol(name + 14, nullptr, 10));
+                if (layer < eng->external_moe_first_layer) {
+                    return 0;
+                }
+            }
             return 1;
         }
         if (std::strncmp(name, "ffn_moe_topk-", 13) == 0) {
+            if (eng && eng->external_moe_first_layer >= 0) {
+                const int32_t layer = static_cast<int32_t>(std::strtol(name + 13, nullptr, 10));
+                if (layer < eng->external_moe_first_layer) {
+                    return 0;
+                }
+            }
             return 1;
         }
-        if (eng && t->op == GGML_OP_MUL_MAT_ID && t->src[0] != nullptr) {
+        if (eng && eng->external_moe_first_layer < 0 && t->op == GGML_OP_MUL_MAT_ID && t->src[0] != nullptr) {
             const void * data = t->src[0]->data;
             if (data != nullptr && eng->seen_tensors.count(data) == 0) {
                 return 1;
@@ -189,6 +202,7 @@ extern "C" OxideEngine * oxide_engine_create(const char * model_path,
 
         OxideEngine * eng = new OxideEngine();
         eng->cbs = cbs;
+        eng->external_moe_first_layer = external_moe_first_layer;
 
         llama_model_params mparams = llama_model_default_params();
         mparams.n_gpu_layers = n_gpu_layers;
@@ -216,12 +230,21 @@ extern "C" OxideEngine * oxide_engine_create(const char * model_path,
 
         llama_context_params cparams = llama_context_default_params();
         cparams.n_ctx = static_cast<uint32_t>(n_ctx);
-        cparams.n_batch = 512;
+        cparams.n_batch = 128;
+        cparams.n_ubatch = 128;
         cparams.n_threads = static_cast<uint32_t>(n_threads);
         cparams.n_threads_batch = static_cast<uint32_t>(n_threads);
         cparams.flash_attn = true;
-        cparams.cb_eval = oxide_cb_eval;
-        cparams.cb_eval_user_data = eng;
+        // When external_moe_first_layer >= 0, router nudging runs directly inside
+        // external_moe_fn with zero GPU syncs; disabling cb_eval unlocks CUDA Graph
+        // capture on all GPU-resident layers (0..external_moe_first_layer-1)!
+        if (external_moe_first_layer < 0) {
+            cparams.cb_eval = oxide_cb_eval;
+            cparams.cb_eval_user_data = eng;
+        } else {
+            cparams.cb_eval = nullptr;
+            cparams.cb_eval_user_data = nullptr;
+        }
         cparams.external_moe_fn = cbs.on_external_moe;
         cparams.external_moe_user_data = cbs.user_data;
 

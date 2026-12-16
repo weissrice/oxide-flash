@@ -12,6 +12,11 @@ static constexpr uint32_t TTYPE_Q4_K = 12;
 static constexpr uint32_t TTYPE_IQ3_S = 21;
 static constexpr int MAX_EXPERTS_K = 16;
 
+struct OxideExpertArgs {
+    const uint8_t* ptrs[MAX_EXPERTS_K];
+    float weights[MAX_EXPERTS_K];
+};
+
 __constant__ uint32_t d_iq3s_grid[512];
 
 __device__ __forceinline__ float load_f16_le(const uint8_t* p) {
@@ -77,6 +82,7 @@ __device__ __forceinline__ float dot_row_q4_k_warp(
 __device__ __forceinline__ float dot_row_iq3_s_warp(
     const uint8_t* __restrict__ row_ptr,
     const float* __restrict__ x,
+    const uint32_t* __restrict__ s_grid,
     int n_blocks,
     int lane
 ) {
@@ -105,7 +111,7 @@ __device__ __forceinline__ float dot_row_iq3_s_warp(
 
             const uint8_t qh_byte = qh[sb];
             const uint32_t g_idx = (uint32_t)qs[sb * 8 + quad] | (((uint32_t)(qh_byte >> quad) & 1u) << 8);
-            const uint32_t g = d_iq3s_grid[g_idx];
+            const uint32_t g = s_grid[g_idx];
             const float mag = (float)((g >> sub_shift) & 0xFFu);
             const float sgn = (signs[sb * 4 + sign_byte_off] & sign_mask) ? -1.0f : 1.0f;
 
@@ -119,20 +125,23 @@ __device__ __forceinline__ float dot_row_dispatch(
     const uint8_t* __restrict__ row_ptr,
     uint32_t ttype,
     const float* __restrict__ x,
+    const uint32_t* __restrict__ s_grid,
     int n_blocks,
     int lane
 ) {
     if (ttype == TTYPE_IQ3_S) {
-        return dot_row_iq3_s_warp(row_ptr, x, n_blocks, lane);
+        return dot_row_iq3_s_warp(row_ptr, x, s_grid, n_blocks, lane);
     }
     return dot_row_q4_k_warp(row_ptr, x, n_blocks, lane);
 }
 
 // Kernel 1: Fused Gate + Up + SiLU for all K active experts.
-// Each block has 128 threads = 4 warps = 4 output rows of inter_dim.
-// Grid: (ceil(inter_dim / 4), k)
+// Each block has 256 threads = 8 warps = 8 output rows of inter_dim.
+// Collaboratively caches `x` AND `iq3s_grid[512]` in shared memory (eliminating
+// __constant__ cache serialization across divergent warp grid lookups!).
+// Grid: (ceil(inter_dim / 8), k)
 __global__ void moe_gate_up_silu_kernel(
-    const uint8_t* const* __restrict__ expert_blobs,
+    OxideExpertArgs args,
     const float* __restrict__ x,
     float* __restrict__ act_out,
     int hidden_dim,
@@ -143,17 +152,27 @@ __global__ void moe_gate_up_silu_kernel(
     size_t up_row_bytes,
     size_t up_offset
 ) {
+    __shared__ uint32_t s_grid[512];
+    extern __shared__ float s_x[];
+    for (int i = threadIdx.x; i < 512; i += blockDim.x) {
+        s_grid[i] = d_iq3s_grid[i];
+    }
+    for (int i = threadIdx.x; i < hidden_dim; i += blockDim.x) {
+        s_x[i] = x[i];
+    }
+    __syncthreads();
+
     const int warp_in_block = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int row = blockIdx.x * 4 + warp_in_block;
+    const int row = blockIdx.x * 8 + warp_in_block;
     const int e = blockIdx.y;
     if (row >= inter_dim) return;
 
-    const uint8_t* blob = expert_blobs[e];
+    const uint8_t* blob = args.ptrs[e];
     const int n_blocks = hidden_dim / QK_K;
 
-    const float g_val = dot_row_dispatch(blob + (size_t)row * gate_row_bytes, gate_ttype, x, n_blocks, lane);
-    const float u_val = dot_row_dispatch(blob + up_offset + (size_t)row * up_row_bytes, up_ttype, x, n_blocks, lane);
+    const float g_val = dot_row_dispatch(blob + (size_t)row * gate_row_bytes, gate_ttype, s_x, s_grid, n_blocks, lane);
+    const float u_val = dot_row_dispatch(blob + up_offset + (size_t)row * up_row_bytes, up_ttype, s_x, s_grid, n_blocks, lane);
 
     if (lane == 0) {
         const float silu_g = g_val / (1.0f + expf(-g_val));
@@ -162,11 +181,11 @@ __global__ void moe_gate_up_silu_kernel(
 }
 
 // Kernel 2: Fused Down projection + weighted reduction across all K experts.
-// Each block has 128 threads = 4 warps = 4 output rows of hidden_dim.
-// Grid: (ceil(hidden_dim / 4), 1)
+// Each block has 256 threads = 8 warps = 8 output rows of hidden_dim.
+// Collaboratively caches `act_in` AND `iq3s_grid[512]` in shared memory.
+// Grid: (ceil(hidden_dim / 8), 1)
 __global__ void moe_down_reduce_kernel(
-    const uint8_t* const* __restrict__ expert_blobs,
-    const float* __restrict__ weights,
+    OxideExpertArgs args,
     const float* __restrict__ act_in,
     float* __restrict__ out,
     int k,
@@ -176,20 +195,31 @@ __global__ void moe_down_reduce_kernel(
     size_t down_row_bytes,
     size_t down_offset
 ) {
+    __shared__ uint32_t s_grid[512];
+    extern __shared__ float s_act[];
+    for (int i = threadIdx.x; i < 512; i += blockDim.x) {
+        s_grid[i] = d_iq3s_grid[i];
+    }
+    const int total_act = k * inter_dim;
+    for (int i = threadIdx.x; i < total_act; i += blockDim.x) {
+        s_act[i] = act_in[i];
+    }
+    __syncthreads();
+
     const int warp_in_block = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int row = blockIdx.x * 4 + warp_in_block;
+    const int row = blockIdx.x * 8 + warp_in_block;
     if (row >= hidden_dim) return;
 
     const int n_blocks = inter_dim / QK_K;
     float acc = 0.0f;
 
     for (int e = 0; e < k; ++e) {
-        const uint8_t* down_row = expert_blobs[e] + down_offset + (size_t)row * down_row_bytes;
-        const float* act_e = act_in + (size_t)e * inter_dim;
-        const float d_val = dot_row_dispatch(down_row, down_ttype, act_e, n_blocks, lane);
+        const uint8_t* down_row = args.ptrs[e] + down_offset + (size_t)row * down_row_bytes;
+        const float* act_e = s_act + (size_t)e * inter_dim;
+        const float d_val = dot_row_dispatch(down_row, down_ttype, act_e, s_grid, n_blocks, lane);
         if (lane == 0) {
-            acc = fmaf(weights[e], d_val, acc);
+            acc = fmaf(args.weights[e], d_val, acc);
         }
     }
 
@@ -331,24 +361,24 @@ bool oxide_cuda_moe_launch_async(
     if (!ctx || k <= 0 || k > MAX_EXPERTS_K || (size_t)hidden_dim > ctx->max_hidden || (size_t)inter_dim > ctx->max_inter) {
         return false;
     }
+    OxideExpertArgs args{};
     for (int e = 0; e < k; ++e) {
         if (slot_indices[e] >= ctx->num_slots) return false;
-        ctx->h_ptrs[e] = ctx->d_slab + (size_t)slot_indices[e] * ctx->slot_stride;
-        ctx->h_weights[e] = weights[e];
+        args.ptrs[e] = ctx->d_slab + (size_t)slot_indices[e] * ctx->slot_stride;
+        args.weights[e] = weights[e];
     }
     memcpy(ctx->h_x, x_host, (size_t)hidden_dim * sizeof(float));
 
     if (cudaMemcpyAsync(ctx->d_x, ctx->h_x, (size_t)hidden_dim * sizeof(float), cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) return false;
-    if (cudaMemcpyAsync(ctx->d_ptrs, ctx->h_ptrs, (size_t)k * sizeof(const uint8_t*), cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) return false;
-    if (cudaMemcpyAsync(ctx->d_weights, ctx->h_weights, (size_t)k * sizeof(float), cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) return false;
 
     const size_t gate_row_bytes = (size_t)(hidden_dim / QK_K) * (gate_ttype == TTYPE_IQ3_S ? BLOCK_IQ3_S_BYTES : BLOCK_Q4_K_BYTES);
     const size_t up_row_bytes = (size_t)(hidden_dim / QK_K) * (up_ttype == TTYPE_IQ3_S ? BLOCK_IQ3_S_BYTES : BLOCK_Q4_K_BYTES);
     const size_t down_row_bytes = (size_t)(inter_dim / QK_K) * (down_ttype == TTYPE_IQ3_S ? BLOCK_IQ3_S_BYTES : BLOCK_Q4_K_BYTES);
 
-    dim3 grid1((inter_dim + 3) / 4, k, 1);
-    moe_gate_up_silu_kernel<<<grid1, 128, 0, ctx->stream>>>(
-        ctx->d_ptrs,
+    dim3 grid1((inter_dim + 7) / 8, k, 1);
+    const size_t smem1 = (size_t)hidden_dim * sizeof(float);
+    moe_gate_up_silu_kernel<<<grid1, 256, smem1, ctx->stream>>>(
+        args,
         ctx->d_x,
         ctx->d_act,
         hidden_dim,
@@ -360,10 +390,10 @@ bool oxide_cuda_moe_launch_async(
         gate_len
     );
 
-    dim3 grid2((hidden_dim + 3) / 4, 1, 1);
-    moe_down_reduce_kernel<<<grid2, 128, 0, ctx->stream>>>(
-        ctx->d_ptrs,
-        ctx->d_weights,
+    dim3 grid2((hidden_dim + 7) / 8, 1, 1);
+    const size_t smem2 = (size_t)k * (size_t)inter_dim * sizeof(float);
+    moe_down_reduce_kernel<<<grid2, 256, smem2, ctx->stream>>>(
+        args,
         ctx->d_act,
         ctx->d_out,
         k,

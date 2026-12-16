@@ -288,8 +288,9 @@ impl LiveMoeController {
                         layer: layer_u,
                         expert: expert as u32,
                     };
-                    if oxf.is_cached(&key) {
-                        *logit += self.beta;
+                    let bonus = oxf.nudge_bonus(&key, self.beta);
+                    if bonus > 0.0 {
+                        *logit += bonus;
                     }
                 }
             } else {
@@ -481,12 +482,31 @@ extern "C" fn on_external_moe_cb(
     let h = n_embd as usize;
     let k = n_used as usize;
     let nt = n_tokens as usize;
+    let n_expert = backend.oxf.header.expert_count as usize;
+    let beta = ctrl.beta;
     let x_slice = unsafe { std::slice::from_raw_parts(x, h * nt) };
     let ids_slice = unsafe { std::slice::from_raw_parts(topk_ids, k * nt) };
-    let w_slice = unsafe { std::slice::from_raw_parts(weights, k * nt) };
+    let probs_slice = unsafe { std::slice::from_raw_parts(weights, n_expert * nt) };
     let out_slice = unsafe { std::slice::from_raw_parts_mut(out, h * nt) };
-    if let Err(err) = backend.forward_layer(layer as u32, x_slice, ids_slice, w_slice, out_slice, k, nt) {
-        eprintln!("oxide-flash external MoE error at layer {layer}: {err:#}");
+    match backend.forward_layer(
+        layer as u32,
+        x_slice,
+        ids_slice,
+        probs_slice,
+        out_slice,
+        k,
+        n_expert,
+        nt,
+        beta,
+    ) {
+        Ok((changed, total)) => {
+            ctrl.stats.experts_changed_by_nudge += changed;
+            ctrl.stats.total_expert_slots += total;
+            ctrl.stats.total_routes += 1;
+        }
+        Err(err) => {
+            eprintln!("oxide-flash external MoE error at layer {layer}: {err:#}");
+        }
     }
 }
 
@@ -578,6 +598,7 @@ pub struct InferenceParams {
     pub oxf: Option<PathBuf>,
     pub drop_miss_weight: f32,
     pub vram_cache_mb: usize,
+    pub prewarm_profile: Option<PathBuf>,
 }
 
 pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
@@ -592,17 +613,26 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
     }
 
     let mut oxf_backend = if let Some(ref oxf_path) = params.oxf {
-        Some(
-            OxfLiveMoeBackend::open(
-                &model,
-                oxf_path,
-                params.cache_mb,
-                params.threads.max(1) as usize,
-                params.drop_miss_weight,
-                params.vram_cache_mb,
-            )
-            .with_context(|| format!("failed to open .oxf backend {}", oxf_path.display()))?,
+        let mut backend = OxfLiveMoeBackend::open(
+            &model,
+            oxf_path,
+            params.cache_mb,
+            params.threads.max(1) as usize,
+            params.drop_miss_weight,
+            params.vram_cache_mb,
         )
+        .with_context(|| format!("failed to open .oxf backend {}", oxf_path.display()))?;
+        if let Some(ref prof_path) = params.prewarm_profile {
+            let (v_loaded, r_loaded, ms) = backend.prewarm_from_profile(prof_path)?;
+            println!(
+                "  prewarm: {} VRAM + {} RAM hot experts loaded from {} in {:.1} ms",
+                v_loaded,
+                r_loaded,
+                prof_path.display(),
+                ms
+            );
+        }
+        Some(backend)
     } else {
         None
     };

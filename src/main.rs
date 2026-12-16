@@ -96,6 +96,9 @@ enum Commands {
         /// Tier-1 GPU VRAM expert cache budget in MiB for fused CUDA IQ3_S/Q4_K SwiGLU execution (0 = pure-Rust CPU AVX2)
         #[arg(long, default_value_t = 0)]
         vram_cache_mb: usize,
+        /// Pre-warm Tier-1 VRAM and Tier-2 RAM caches at startup using a co-activation profile (.prof)
+        #[arg(long, value_name = "PATH")]
+        prewarm_profile: Option<PathBuf>,
     },
     /// Pack routed experts into a page-aligned .oxf file
     Pack {
@@ -259,6 +262,7 @@ fn main() -> Result<()> {
             oxf,
             drop_miss_weight,
             vram_cache_mb,
+            prewarm_profile,
         } => {
             let params = engine::InferenceParams {
                 prompt,
@@ -276,6 +280,7 @@ fn main() -> Result<()> {
                 oxf,
                 drop_miss_weight,
                 vram_cache_mb,
+                prewarm_profile,
             };
             engine::run_inference(&model, &params)
         }
