@@ -1,9 +1,9 @@
 //! Pure-Rust SwiGLU MoE forward pass over packed `.oxf` expert blobs.
 
-use crate::cache::{nudge_router_logits, select_top_k, ExpertCache, ExpertKey};
+use crate::cache::{select_top_k, AlignedExpertCache, ExpertCache, ExpertKey};
 use crate::engine::KernelTelemetry;
 use crate::gguf::{FileSlice, GgufModel, TensorInfo};
-use crate::io::{AlignedBuf, DirectUringReader};
+use crate::io::{AlignedBuf, DirectReadTarget, DirectUringReader, RING_DEPTH};
 use crate::oxf::{coalesce_slices, OxfFile, OxfSlot};
 use crate::profile::load_profile;
 use crate::quant::{
@@ -222,6 +222,69 @@ fn run_layer_experts(
     Ok(())
 }
 
+/// Scoped-thread SwiGLU compute over borrowed `&[u8]` expert payloads.
+///
+/// Unlike [`run_layer_experts`], the blobs are plain immutable slices (for the
+/// pipelined engine they point straight at `AlignedBuf` storage owned by
+/// [`AlignedExpertCache`]), so no intermediate `Vec<u8>` copy exists anywhere.
+fn run_layer_experts_slices(
+    entries: &[(&[u8], f32)],
+    geom: &MoeGeometry,
+    x: &[f32],
+    layer_out: &mut [f32],
+    threads: usize,
+) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let workers = threads.max(1).min(entries.len());
+    let chunk_size = entries.len().div_ceil(workers);
+
+    let partials = std::thread::scope(|scope| -> Result<Vec<Vec<f32>>> {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in entries.chunks(chunk_size) {
+            let geom = *geom;
+            let x_ref = x;
+            handles.push(scope.spawn(move || -> Result<Vec<f32>> {
+                let mut acc = vec![0.0f32; geom.hidden_dim];
+                let mut gate_out = vec![0.0f32; geom.inter_dim];
+                let mut up_out = vec![0.0f32; geom.inter_dim];
+                let mut act = vec![0.0f32; geom.inter_dim];
+                let mut down_out = vec![0.0f32; geom.hidden_dim];
+                for &(blob, weight) in chunk {
+                    forward_expert_with_buffers(
+                        blob,
+                        &geom,
+                        x_ref,
+                        weight,
+                        &mut gate_out,
+                        &mut up_out,
+                        &mut act,
+                        &mut down_out,
+                        &mut acc,
+                    )?;
+                }
+                Ok(acc)
+            }));
+        }
+        let mut partials = Vec::with_capacity(handles.len());
+        for handle in handles {
+            let partial = handle
+                .join()
+                .map_err(|_| anyhow!("MoE worker thread panicked"))??;
+            partials.push(partial);
+        }
+        Ok(partials)
+    })?;
+
+    for partial in partials {
+        for i in 0..geom.hidden_dim {
+            layer_out[i] += partial[i];
+        }
+    }
+    Ok(())
+}
+
 fn find_tensor<'a>(model: &'a GgufModel, layer: u32, suffix: &str) -> Result<&'a TensorInfo> {
     let name = format!("blk.{layer}.ffn_{suffix}_exps.weight");
     model
@@ -386,6 +449,453 @@ fn softmax_selected(logits: &[f32], selected: &[usize]) -> Vec<f32> {
     weights
 }
 
+/// Pick the routed experts (and their weights) for one layer of one token.
+///
+/// The benchmark workload (recorded traces or synthetic noise logits) does not
+/// depend on the hidden state, so the same helper serves the serial loop and
+/// the pipelined engine that pre-plans a whole token up front.
+#[allow(clippy::too_many_arguments)]
+fn select_experts(
+    layer: u32,
+    step: usize,
+    expert_count: u32,
+    top_k: usize,
+    cluster_size: usize,
+    beta: f32,
+    layer_traces: &HashMap<u32, Vec<Vec<u32>>>,
+    logits: &mut [f32],
+    rng: &mut XorShift64,
+    is_cached: impl Fn(&ExpertKey) -> bool,
+    selected: &mut Vec<usize>,
+    weights: &mut Vec<f32>,
+) {
+    selected.clear();
+    weights.clear();
+
+    let trace = layer_traces
+        .get(&layer)
+        .and_then(|list| list.get(step % list.len()));
+    if let Some(ids) = trace {
+        for &id in ids {
+            let expert = id as usize;
+            if expert < expert_count as usize && !selected.contains(&expert) {
+                selected.push(expert);
+            }
+        }
+        if !selected.is_empty() {
+            *weights = rank_weights(selected.len());
+        }
+    }
+    if selected.is_empty() {
+        let hot_start = ((layer as usize).wrapping_mul(17) + 3) % expert_count as usize;
+        for (expert, logit) in logits.iter_mut().enumerate() {
+            let noise = rng.next_f32() * 0.35;
+            let hot = (expert + expert_count as usize - hot_start) % (expert_count as usize)
+                < cluster_size;
+            *logit = noise + if hot { 1.25 } else { 0.0 };
+        }
+        if beta != 0.0 {
+            let mut nudged = 0usize;
+            for (expert, logit) in logits.iter_mut().enumerate() {
+                let key = ExpertKey {
+                    layer,
+                    expert: expert as u32,
+                };
+                if is_cached(&key) {
+                    *logit += beta;
+                    nudged += 1;
+                }
+            }
+            let _ = nudged;
+        }
+        let top = select_top_k(logits, top_k);
+        selected.extend(top.iter().copied());
+        *weights = softmax_selected(logits, &top);
+    }
+}
+
+/// One expert buffer that is in flight or staged for the next layer.
+struct StagedRead {
+    key: ExpertKey,
+    buf: Option<AlignedBuf>,
+    payload_len: usize,
+}
+
+/// Direct-read every cache miss for `selected` into freshly checked-out slots.
+///
+/// Returns the number of reads left in flight for the caller to reap with
+/// [`wait_staged`]. If a layer has more than [`RING_DEPTH`] misses the earlier
+/// chunks are waited on mid-flight so the ring never overflows.
+fn prefetch_layer(
+    layer: u32,
+    selected: &[usize],
+    oxf: &OxfFile,
+    cache: &mut AlignedExpertCache,
+    reader: &mut DirectUringReader,
+    stats: &mut BenchStats,
+    staged: &mut Vec<StagedRead>,
+) -> Result<usize> {
+    staged.clear();
+    let mut misses: Vec<(ExpertKey, OxfSlot)> = Vec::with_capacity(selected.len());
+    for &expert in selected {
+        let key = ExpertKey {
+            layer,
+            expert: expert as u32,
+        };
+        // Hits are counted (and LRU-refreshed) here; misses are counted too.
+        if cache.get_slice(&key).is_some() {
+            continue;
+        }
+        let slot = *oxf
+            .slot(layer, expert as u32)
+            .ok_or_else(|| anyhow!(".oxf is missing layer {layer}, expert {expert}"))?;
+        if slot.padded_len == 0 {
+            continue;
+        }
+        misses.push((key, slot));
+    }
+    if misses.is_empty() {
+        return Ok(0);
+    }
+
+    staged.reserve(misses.len());
+    let mut inflight = 0usize;
+    for chunk in misses.chunks(RING_DEPTH as usize) {
+        if inflight > 0 {
+            let io_start = Instant::now();
+            let bytes = reader.wait_direct_reads(inflight)?;
+            stats.io_time += io_start.elapsed();
+            stats.bytes_read += bytes;
+        }
+
+        let mut targets = Vec::with_capacity(chunk.len());
+        for (key, slot) in chunk {
+            let padded = slot.padded_len as usize;
+            let mut buf = cache.checkout_slot(padded)?;
+            targets.push(DirectReadTarget {
+                file_offset: slot.offset,
+                read_len: padded,
+                buf_ptr: buf.as_mut_ptr(),
+            });
+            staged.push(StagedRead {
+                key: *key,
+                buf: Some(buf),
+                payload_len: slot.payload_len() as usize,
+            });
+        }
+
+        stats.sqes += targets.len() as u64;
+        stats.blocks += targets.len() as u64;
+        let submitted = reader.submit_direct_reads(&targets)?;
+        if submitted != targets.len() {
+            bail!(
+                "io_uring ring accepted {submitted} of {} direct reads for layer {layer}",
+                targets.len()
+            );
+        }
+        inflight = submitted;
+    }
+    Ok(inflight)
+}
+
+/// Wait for the prefetched layer's DMA to finish and publish the buffers into
+/// the cache. Active keys are protected from eviction; any buffer the cache
+/// cannot hold is kept in `local` so compute can still read it.
+fn wait_staged(
+    staged: &mut [StagedRead],
+    inflight: usize,
+    cache: &mut AlignedExpertCache,
+    active: &[ExpertKey],
+    reader: &mut DirectUringReader,
+    stats: &mut BenchStats,
+    local: &mut Vec<(ExpertKey, usize, AlignedBuf)>,
+) -> Result<()> {
+    if inflight > 0 {
+        let io_start = Instant::now();
+        let bytes = reader.wait_direct_reads(inflight)?;
+        stats.io_time += io_start.elapsed();
+        stats.bytes_read += bytes;
+    }
+
+    for (_, _, buf) in local.drain(..) {
+        cache.recycle(buf);
+    }
+    for entry in staged.iter_mut() {
+        let buf = entry
+            .buf
+            .take()
+            .ok_or_else(|| anyhow!("staged expert buffer was already consumed"))?;
+        let payload_len = entry.payload_len;
+        if let Some(handed_back) =
+            cache.insert_aligned_protecting(entry.key, buf, payload_len, active)
+        {
+            local.push((entry.key, payload_len, handed_back));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve a stable pointer to an expert's payload, preferring the cache and
+/// falling back to the per-layer local buffers when the budget is too small.
+fn resolve_expert_ptr(
+    cache: &mut AlignedExpertCache,
+    local: &[(ExpertKey, usize, AlignedBuf)],
+    key: &ExpertKey,
+) -> Result<(usize, usize)> {
+    if let Some(slice) = cache.peek_slice(key) {
+        return Ok((slice.as_ptr() as usize, slice.len()));
+    }
+    if let Some((_, payload_len, buf)) = local.iter().find(|(candidate, _, _)| candidate == key) {
+        return Ok((buf.as_ptr() as usize, *payload_len));
+    }
+    bail!("pipelined MoE: expert {key:?} is neither cached nor staged")
+}
+
+struct PipelineTimings {
+    io_wait: Duration,
+    compute: Duration,
+    bytes_read: u64,
+    sqes: u64,
+}
+
+/// Double-buffered pipelined benchmark body: layer L+1's NVMe reads run
+/// concurrently with layer L's 6-thread AVX2+FMA SwiGLU compute.
+#[allow(clippy::too_many_arguments)]
+fn run_pipelined_moe(
+    oxf: &OxfFile,
+    active_layers: &[u32],
+    geometries: &[MoeGeometry],
+    base: &MoeGeometry,
+    cache_bytes: usize,
+    steps: usize,
+    threads: usize,
+    beta: f32,
+    layer_traces: &HashMap<u32, Vec<Vec<u32>>>,
+    expert_count: u32,
+    top_k: usize,
+    cluster_size: usize,
+    reader: &mut DirectUringReader,
+) -> Result<()> {
+    let mut cache = AlignedExpertCache::new(cache_bytes);
+    let mut stats = BenchStats::default();
+    let mut rng = XorShift64::new(0xC0FF_EE5E_ED12_3456);
+    let hidden_dim = base.hidden_dim;
+    let mut x = vec![0.0f32; hidden_dim];
+    let mut layer_out = vec![0.0f32; hidden_dim];
+    let mut logits = vec![0.0f32; expert_count as usize];
+
+    let mut token_selection: Vec<(Vec<usize>, Vec<f32>)> =
+        Vec::with_capacity(active_layers.len());
+    let mut staged: Vec<StagedRead> = Vec::with_capacity(top_k.max(1));
+    let mut local: Vec<(ExpertKey, usize, AlignedBuf)> = Vec::with_capacity(top_k.max(1));
+    let mut active_keys: Vec<ExpertKey> = Vec::with_capacity(top_k.max(1));
+    let mut inputs: Vec<(&[u8], f32)> = Vec::with_capacity(top_k.max(1));
+
+    let bench_start = Instant::now();
+    for step in 0..steps {
+        for v in x.iter_mut() {
+            *v = (rng.next_f32() - 0.5) * 0.5;
+        }
+
+        // Pre-plan every layer's routed experts for this token. The benchmark
+        // workload (traces / synthetic noise logits) is known ahead of the
+        // hidden state, which lets layer L+1 be fetched while layer L computes.
+        token_selection.clear();
+        for &layer in active_layers {
+            let mut sel = Vec::with_capacity(top_k.max(1));
+            let mut weights = Vec::with_capacity(top_k.max(1));
+            select_experts(
+                layer,
+                step,
+                expert_count,
+                top_k,
+                cluster_size,
+                beta,
+                layer_traces,
+                &mut logits,
+                &mut rng,
+                |key| cache.contains(key),
+                &mut sel,
+                &mut weights,
+            );
+            token_selection.push((sel, weights));
+        }
+
+        // Prime the double buffer: layer 0's misses go straight into recycled
+        // AlignedBuf slots via O_DIRECT DMA.
+        let mut inflight = {
+            let (sel0, _) = &token_selection[0];
+            prefetch_layer(
+                active_layers[0],
+                sel0,
+                oxf,
+                &mut cache,
+                reader,
+                &mut stats,
+                &mut staged,
+            )?
+        };
+
+        for (layer_idx, &layer) in active_layers.iter().enumerate() {
+            let geom = &geometries[layer_idx];
+            let (selected, weights) = &token_selection[layer_idx];
+            layer_out.fill(0.0);
+            active_keys.clear();
+            for &expert in selected {
+                active_keys.push(ExpertKey {
+                    layer,
+                    expert: expert as u32,
+                });
+            }
+
+            // 1. Wait for this layer's NVMe DMA and publish its buffers.
+            wait_staged(
+                &mut staged,
+                inflight,
+                &mut cache,
+                &active_keys,
+                reader,
+                &mut stats,
+                &mut local,
+            )?;
+
+            // 2. Kick off layer L+1's misses before computing layer L. The
+            //    cache itself is not mutated during compute: the next layer's
+            //    buffers stay in checked-out slots until they are waited on.
+            if layer_idx + 1 < active_layers.len() {
+                let (next_selected, _) = &token_selection[layer_idx + 1];
+                inflight = prefetch_layer(
+                    active_layers[layer_idx + 1],
+                    next_selected,
+                    oxf,
+                    &mut cache,
+                    reader,
+                    &mut stats,
+                    &mut staged,
+                )?;
+            } else {
+                inflight = 0;
+            }
+
+            // 3. Run the 6-thread AVX2+FMA SwiGLU compute on immutable refs
+            //    into the cache. `active_keys` are protected so none of these
+            //    entries can be evicted while the workers read them.
+            inputs.clear();
+            for (i, key) in active_keys.iter().enumerate() {
+                let (addr, len) = resolve_expert_ptr(&mut cache, &local, key)?;
+                // SAFETY: `addr` points into an AlignedBuf owned either by the
+                // cache or by `local`. Both stay alive and unmutated until the
+                // scoped compute threads below join, and `active_keys` blocks
+                // eviction of the cache entries.
+                let blob: &[u8] = unsafe { std::slice::from_raw_parts(addr as *const u8, len) };
+                inputs.push((blob, weights[i]));
+            }
+            let compute_start = Instant::now();
+            run_layer_experts_slices(&inputs, geom, &x, &mut layer_out, threads)?;
+            stats.compute_time += compute_start.elapsed();
+
+            for i in 0..hidden_dim {
+                x[i] += layer_out[i];
+            }
+        }
+        // The final layer has no in-token successor, and the next token's
+        // layer 0 routing depends on this token's output, so its reads cannot
+        // be overlapped without speculating on router output.
+    }
+    let total_elapsed = bench_start.elapsed();
+    let telemetry = KernelTelemetry::read();
+
+    let timings = PipelineTimings {
+        io_wait: stats.io_time,
+        compute: stats.compute_time,
+        bytes_read: stats.bytes_read,
+        sqes: stats.sqes,
+    };
+    print_moe_results(
+        true,
+        steps,
+        total_elapsed,
+        &timings,
+        &cache,
+        cache_bytes,
+        &telemetry,
+    );
+    Ok(())
+}
+
+fn print_moe_results(
+    pipelined: bool,
+    steps: usize,
+    total_elapsed: Duration,
+    timings: &PipelineTimings,
+    cache: &AlignedExpertCache,
+    cache_bytes: usize,
+    telemetry: &KernelTelemetry,
+) {
+    let secs = total_elapsed.as_secs_f64();
+    let io_ms_per_token = timings.io_wait.as_secs_f64() * 1000.0 / steps as f64;
+    let compute_ms_per_token = timings.compute.as_secs_f64() * 1000.0 / steps as f64;
+    let total_ms_per_token = secs * 1000.0 / steps as f64;
+    let tok_per_sec = if secs > 0.0 {
+        steps as f64 / secs
+    } else {
+        0.0
+    };
+    let total_accesses = cache.hits + cache.misses;
+    let hit_pct = if total_accesses > 0 {
+        cache.hits as f64 * 100.0 / total_accesses as f64
+    } else {
+        0.0
+    };
+    let nvme_mb = timings.bytes_read as f64 / (1024.0 * 1024.0);
+    let nvme_gbps = if secs > 0.0 {
+        timings.bytes_read as f64 / secs / 1e9
+    } else {
+        0.0
+    };
+
+    println!();
+    if pipelined {
+        println!("Pipelined MoE forward benchmark results:");
+        println!(
+            "  Mode: Pipelined (double-buffered async io_uring + zero-copy cache)"
+        );
+    } else {
+        println!("Pure-Rust MoE forward benchmark results:");
+        println!("  Mode: Serial");
+    }
+    println!(
+        "  cache hit: {:.1}% ({} hits / {} misses), evictions: {}, cache used: {:.2} / {:.2} MiB ({} entries)",
+        hit_pct,
+        cache.hits,
+        cache.misses,
+        cache.evictions,
+        cache.used_bytes() as f64 / (1024.0 * 1024.0),
+        cache_bytes as f64 / (1024.0 * 1024.0),
+        cache.len()
+    );
+    println!(
+        "  Recycled buffer hits: {} ({} allocations avoided, {} fresh allocations, {} free slots)",
+        cache.recycled,
+        cache.recycled,
+        cache.allocations,
+        cache.free_pool_len()
+    );
+    println!(
+        "  NVMe MB read: {:.2} MiB | SQEs: {} | NVMe GB/s: {:.3}",
+        nvme_mb, timings.sqes, nvme_gbps
+    );
+    println!("  Wait I/O ms/token: {:.3}", io_ms_per_token);
+    println!("  Pure Rust Compute ms/token: {:.3}", compute_ms_per_token);
+    println!("  Total ms/token: {:.3}", total_ms_per_token);
+    println!("  End-to-End tok/s: {:.2}", tok_per_sec);
+    println!(
+        "  Linux VmRSS: {:.1} MiB | VmHWM: {:.1} MiB",
+        telemetry.vm_rss_kb as f64 / 1024.0,
+        telemetry.vm_hwm_kb as f64 / 1024.0
+    );
+}
+
 /// Pure-Rust SwiGLU MoE forward-pass benchmark streaming experts from `.oxf`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_bench_moe(
@@ -396,6 +906,7 @@ pub fn run_bench_moe(
     steps: usize,
     threads: usize,
     beta: f32,
+    pipeline: bool,
 ) -> Result<()> {
     if steps == 0 {
         bail!("steps must be greater than zero");
@@ -557,6 +1068,14 @@ pub fn run_bench_moe(
     };
     println!("  workload: {workload}");
     println!(
+        "  mode: {}",
+        if pipeline {
+            "Pipelined (double-buffered async io_uring + zero-copy cache)"
+        } else {
+            "Serial"
+        }
+    );
+    println!(
         "  cache: {} MiB ({} bytes), steps: {}, threads: {}, beta: {:.3}, O_DIRECT: {}",
         cache_mb, cache_bytes, steps, threads, beta, reader.direct_io
     );
@@ -577,6 +1096,24 @@ pub fn run_bench_moe(
         "  down (ttype {}): max_abs_diff = {:.3e} ({} elements)",
         down_parity.ttype, down_parity.max_abs_diff, down_parity.elements
     );
+
+    if pipeline {
+        return run_pipelined_moe(
+            &oxf,
+            &active_layers,
+            &geometries,
+            &base,
+            cache_bytes,
+            steps,
+            threads,
+            beta,
+            &layer_traces,
+            expert_count,
+            top_k,
+            cluster_size,
+            &mut reader,
+        );
+    }
 
     let mut cache = ExpertCache::new(cache_bytes);
     let mut stats = BenchStats::default();
@@ -601,39 +1138,20 @@ pub fn run_bench_moe(
 
         for (layer_idx, &layer) in active_layers.iter().enumerate() {
             let geom = &geometries[layer_idx];
-            selected.clear();
-            weights.clear();
-
-            let trace = layer_traces
-                .get(&layer)
-                .and_then(|list| list.get(step % list.len()));
-            if let Some(ids) = trace {
-                for &id in ids {
-                    let expert = id as usize;
-                    if expert < expert_count as usize && !selected.contains(&expert) {
-                        selected.push(expert);
-                    }
-                }
-                if !selected.is_empty() {
-                    weights = rank_weights(selected.len());
-                }
-            }
-            if selected.is_empty() {
-                let hot_start = ((layer as usize).wrapping_mul(17) + 3) % expert_count as usize;
-                for (expert, logit) in logits.iter_mut().enumerate() {
-                    let noise = rng.next_f32() * 0.35;
-                    let hot =
-                        (expert + expert_count as usize - hot_start) % (expert_count as usize)
-                            < cluster_size;
-                    *logit = noise + if hot { 1.25 } else { 0.0 };
-                }
-                if beta != 0.0 {
-                    nudge_router_logits(layer, &mut logits, &cache, beta);
-                }
-                let top = select_top_k(&logits, top_k);
-                selected.extend(top.iter().copied());
-                weights = softmax_selected(&logits, &top);
-            }
+            select_experts(
+                layer,
+                step,
+                expert_count,
+                top_k,
+                cluster_size,
+                beta,
+                &layer_traces,
+                &mut logits,
+                &mut rng,
+                |key| cache.contains(key),
+                &mut selected,
+                &mut weights,
+            );
 
             layer_out.fill(0.0);
             miss_list.clear();
@@ -791,6 +1309,7 @@ pub fn run_bench_moe(
 
     println!();
     println!("Pure-Rust MoE forward benchmark results:");
+    println!("  Mode: Serial");
     println!(
         "  cache hit: {:.1}% ({} hits / {} misses), evictions: {}, cache used: {:.2} / {:.2} MiB ({} entries)",
         hit_pct,

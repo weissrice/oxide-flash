@@ -141,6 +141,9 @@ enum Commands {
         /// Cache-aware router logit nudge (synthetic workload)
         #[arg(long, default_value_t = 0.015)]
         beta: f32,
+        /// Disable pipelined double-buffered I/O (serial A/B baseline)
+        #[arg(long, default_value_t = false)]
+        no_pipeline: bool,
     },
 }
 
@@ -294,6 +297,7 @@ fn main() -> Result<()> {
             steps,
             threads,
             beta,
+            no_pipeline,
         } => {
             let gguf_model = gguf::load(&model)
                 .with_context(|| format!("failed to load {}", model.display()))?;
@@ -305,6 +309,7 @@ fn main() -> Result<()> {
                 steps,
                 threads,
                 beta,
+                !no_pipeline,
             )
         }
     }

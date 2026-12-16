@@ -8,13 +8,25 @@ use std::ptr;
 use std::slice;
 
 pub const ALIGN: usize = 4096;
-const RING_DEPTH: u32 = 64;
+pub const RING_DEPTH: u32 = 64;
 
 pub struct AlignedBuf {
     ptr: *mut u8,
     len: usize,
     capacity: usize,
 }
+
+// SAFETY: `AlignedBuf` is the unique owner of an exclusive heap allocation
+// returned by `posix_memalign`. It never shares that allocation with another
+// `AlignedBuf` (no `Clone`, and moving it transfers ownership), and all access
+// goes through `&self` / `&mut self` slices derived from the same pointer.
+// Sending the owning handle to another thread therefore cannot alias the
+// buffer, and sharing `&AlignedBuf` across threads is safe because `&self`
+// only ever yields immutable slices. Callers that hand raw pointers to
+// io_uring (`DirectReadTarget`) are responsible for keeping the owning
+// `AlignedBuf` alive and unmoved until `wait_direct_reads` reaps the CQEs.
+unsafe impl Send for AlignedBuf {}
+unsafe impl Sync for AlignedBuf {}
 
 impl AlignedBuf {
     pub fn new(capacity: usize) -> Result<Self> {
@@ -70,6 +82,15 @@ impl AlignedBuf {
             unsafe { slice::from_raw_parts_mut(self.ptr, self.len) }
         }
     }
+
+    #[allow(dead_code)]
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr
+    }
+
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.ptr
+    }
 }
 
 impl Drop for AlignedBuf {
@@ -82,10 +103,29 @@ impl Drop for AlignedBuf {
     }
 }
 
+/// A zero-copy `O_DIRECT` read request aimed straight at caller-owned memory.
+///
+/// `file_offset` and `read_len` must be multiples of [`ALIGN`], and `buf_ptr`
+/// must point at a live, [`ALIGN`]-aligned allocation with at least `read_len`
+/// bytes of capacity. The caller guarantees the owning [`AlignedBuf`] stays
+/// alive and unmoved until [`DirectUringReader::wait_direct_reads`] reaps the
+/// completion, so NVMe DMA writes land directly in the final destination with
+/// no intermediate staging buffer or `memcpy`.
+#[derive(Debug, Clone, Copy)]
+pub struct DirectReadTarget {
+    pub file_offset: u64,
+    pub read_len: usize,
+    pub buf_ptr: *mut u8,
+}
+
 pub struct DirectUringReader {
     fd: libc::c_int,
     ring: IoUring,
     file_size: u64,
+    /// Expected byte count per submitted-but-not-yet-reaped direct read,
+    /// indexed by the CQE `user_data`. `None` marks an already reaped slot.
+    pending_lens: Vec<Option<usize>>,
+    pending: usize,
     pub direct_io: bool,
 }
 
@@ -121,8 +161,144 @@ impl DirectUringReader {
             fd,
             ring,
             file_size: st.st_size.max(0) as u64,
+            pending_lens: Vec::with_capacity(RING_DEPTH as usize),
+            pending: 0,
             direct_io,
         })
+    }
+
+    /// Number of direct reads that were submitted but not yet reaped.
+    #[allow(dead_code)]
+    pub fn pending_direct_reads(&self) -> usize {
+        self.pending
+    }
+
+    /// Submit up to the ring capacity of zero-copy `O_DIRECT` reads directly
+    /// into caller-owned [`AlignedBuf`] memory and return immediately while the
+    /// NVMe DMA runs in the background.
+    ///
+    /// Returns the number of SQEs accepted (at most [`RING_DEPTH`] minus the
+    /// number of already in-flight direct reads; `0` if the ring is currently
+    /// full). Callers with more targets than ring capacity must chunk and call
+    /// [`DirectUringReader::wait_direct_reads`] in between.
+    pub fn submit_direct_reads(&mut self, targets: &[DirectReadTarget]) -> Result<usize> {
+        let free = (RING_DEPTH as usize).saturating_sub(self.pending);
+        let take = targets.len().min(free);
+        if take == 0 {
+            return Ok(0);
+        }
+
+        for (i, target) in targets[..take].iter().enumerate() {
+            if target.read_len == 0 {
+                bail!("direct read target {i} has zero length");
+            }
+            if target.read_len % ALIGN != 0 || target.file_offset % ALIGN as u64 != 0 {
+                bail!(
+                    "direct read target {i} is not page aligned (offset {}, len {})",
+                    target.file_offset,
+                    target.read_len
+                );
+            }
+            if (target.buf_ptr as usize) % ALIGN != 0 {
+                bail!(
+                    "direct read target {i} buffer pointer {:p} is not page aligned",
+                    target.buf_ptr
+                );
+            }
+            if target.file_offset.checked_add(target.read_len as u64).is_none()
+                || target.file_offset + target.read_len as u64 > self.file_size
+            {
+                bail!(
+                    "direct read target {i} [{}..{}) exceeds file size {}",
+                    target.file_offset,
+                    target.file_offset + target.read_len as u64,
+                    self.file_size
+                );
+            }
+
+            let slot = self.pending_lens.len();
+            let sqe = opcode::Read::new(types::Fd(self.fd), target.buf_ptr, target.read_len as u32)
+                .offset(target.file_offset)
+                .build()
+                .user_data(slot as u64);
+            unsafe {
+                self.ring
+                    .submission()
+                    .push(&sqe)
+                    .map_err(|e| anyhow!("failed to push direct-read SQE: {e:?}"))?;
+            }
+            self.pending_lens.push(Some(target.read_len));
+            self.pending += 1;
+        }
+
+        self.ring.submit().context("io_uring submit failed")?;
+        Ok(take)
+    }
+
+    /// Block until at least `expected` direct reads have completed, reaping
+    /// exactly `expected` CQEs. Returns the total number of bytes read.
+    ///
+    /// Any negative CQE result or short read is reported as an error.
+    pub fn wait_direct_reads(&mut self, expected: usize) -> Result<u64> {
+        if expected == 0 {
+            return Ok(0);
+        }
+        if expected > self.pending {
+            bail!(
+                "wait_direct_reads asked for {expected} completions but only {} are in flight",
+                self.pending
+            );
+        }
+
+        let mut total: u64 = 0;
+        let mut reaped = 0usize;
+        while reaped < expected {
+            {
+                let mut cq = self.ring.completion();
+                while reaped < expected {
+                    match cq.next() {
+                        Some(cqe) => {
+                            let res = cqe.result();
+                            if res < 0 {
+                                return Err(std::io::Error::from_raw_os_error(-res))
+                                    .with_context(|| {
+                                        format!("io_uring direct read failed with errno {}", -res)
+                                    });
+                            }
+                            let slot = cqe.user_data() as usize;
+                            let want = self
+                                .pending_lens
+                                .get_mut(slot)
+                                .and_then(|entry| entry.take())
+                                .ok_or_else(|| {
+                                    anyhow!("unexpected direct-read CQE user_data {slot}")
+                                })?;
+                            if res as usize != want {
+                                bail!(
+                                    "short io_uring direct read: expected {} bytes, got {}",
+                                    want,
+                                    res
+                                );
+                            }
+                            total += res as u64;
+                            self.pending -= 1;
+                            reaped += 1;
+                        }
+                        None => break,
+                    }
+                }
+            }
+            if reaped < expected {
+                self.ring
+                    .submit_and_wait(expected - reaped)
+                    .context("io_uring submit_and_wait failed")?;
+            }
+        }
+
+        if self.pending == 0 {
+            self.pending_lens.clear();
+        }
+        Ok(total)
     }
 
     pub fn read_slices(
@@ -308,6 +484,59 @@ mod tests {
                     &buf.as_slice()[shift..shift + s.len as usize],
                     &data[s.offset as usize..s.offset as usize + s.len as usize]
                 );
+            }
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_file(&path);
+        result
+    }
+
+    #[test]
+    fn submit_and_wait_direct_reads_into_aligned_bufs() -> Result<()> {
+        let data: Vec<u8> = (0..3 * ALIGN).map(|v| (v % 251) as u8).collect();
+        let path = std::env::temp_dir().join(format!(
+            "oxide-flash-direct-io-test-{}.bin",
+            std::process::id()
+        ));
+        {
+            let mut f = std::fs::File::create(&path)?;
+            f.write_all(&data)?;
+            f.sync_all()?;
+        }
+
+        let result = (|| -> Result<()> {
+            let mut reader = DirectUringReader::open(&path)?;
+
+            // Final destinations: page-aligned buffers owned by the caller.
+            let mut bufs: Vec<AlignedBuf> = (0..3)
+                .map(|_| AlignedBuf::new(ALIGN))
+                .collect::<Result<Vec<_>>>()?;
+            let addrs: Vec<usize> = bufs.iter().map(|b| b.as_ptr() as usize).collect();
+
+            let targets: Vec<DirectReadTarget> = bufs
+                .iter_mut()
+                .enumerate()
+                .map(|(i, buf)| DirectReadTarget {
+                    file_offset: (i * ALIGN) as u64,
+                    read_len: ALIGN,
+                    buf_ptr: buf.as_mut_ptr(),
+                })
+                .collect();
+
+            let submitted = reader.submit_direct_reads(&targets)?;
+            assert_eq!(submitted, 3);
+            assert_eq!(reader.pending_direct_reads(), 3);
+
+            let read = reader.wait_direct_reads(submitted)?;
+            assert_eq!(read, (3 * ALIGN) as u64);
+            assert_eq!(reader.pending_direct_reads(), 0);
+
+            // The bytes landed directly in the caller's allocations: no buffer
+            // swap, no intermediate staging copy.
+            for (i, buf) in bufs.iter().enumerate() {
+                assert_eq!(buf.as_ptr() as usize, addrs[i], "buffer pointer changed");
+                assert_eq!(&buf.as_slice()[..], &data[i * ALIGN..(i + 1) * ALIGN]);
             }
             Ok(())
         })();
