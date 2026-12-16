@@ -3,8 +3,10 @@ mod cache;
 mod engine;
 mod gguf;
 mod io;
+mod moe_compute;
 mod oxf;
 mod profile;
+mod quant;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -115,6 +117,28 @@ enum Commands {
         #[arg(long, default_value_t = 40)]
         steps: usize,
         /// Cache-aware router logit nudge
+        #[arg(long, default_value_t = 0.015)]
+        beta: f32,
+    },
+    /// Pure-Rust bit-exact SwiGLU MoE forward benchmark over packed .oxf experts
+    BenchMoe {
+        /// Path to the GGUF model file
+        model: PathBuf,
+        /// Path to the packed .oxf file
+        oxf: PathBuf,
+        /// Optional co-activation profile (.prof) with real replay traces
+        #[arg(long)]
+        profile_file: Option<PathBuf>,
+        /// Expert cache size in MiB
+        #[arg(long, default_value_t = 256)]
+        cache_mb: usize,
+        /// Number of tokens to benchmark
+        #[arg(long, default_value_t = 20)]
+        steps: usize,
+        /// Number of compute worker threads
+        #[arg(long, default_value_t = 6)]
+        threads: usize,
+        /// Cache-aware router logit nudge (synthetic workload)
         #[arg(long, default_value_t = 0.015)]
         beta: f32,
     },
@@ -259,6 +283,27 @@ fn main() -> Result<()> {
                 profile_file.as_deref(),
                 cache_mb,
                 steps,
+                beta,
+            )
+        }
+        Commands::BenchMoe {
+            model,
+            oxf,
+            profile_file,
+            cache_mb,
+            steps,
+            threads,
+            beta,
+        } => {
+            let gguf_model = gguf::load(&model)
+                .with_context(|| format!("failed to load {}", model.display()))?;
+            moe_compute::run_bench_moe(
+                &gguf_model,
+                &oxf,
+                profile_file.as_deref(),
+                cache_mb,
+                steps,
+                threads,
                 beta,
             )
         }

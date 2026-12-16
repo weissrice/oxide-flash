@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -29,6 +30,34 @@ typedef struct OxideGenStats {
 } OxideGenStats;
 
 } // extern "C"
+
+static void oxide_ensure_ggml_initialized() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        struct ggml_init_params params = {
+            /*.mem_size   =*/ 0,
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ false,
+        };
+        struct ggml_context * ctx = ggml_init(params);
+        if (ctx) {
+            ggml_free(ctx);
+        }
+    });
+}
+
+extern "C" bool oxide_ggml_dequantize_row(int32_t ttype, const void * src, float * dst, int64_t k) {
+    if (!src || !dst || k <= 0) {
+        return false;
+    }
+    oxide_ensure_ggml_initialized();
+    ggml_type_traits_t traits = ggml_internal_get_type_traits(static_cast<enum ggml_type>(ttype));
+    if (!traits.to_float) {
+        return false;
+    }
+    traits.to_float(src, dst, k);
+    return true;
+}
 
 struct OxideEngine {
     llama_model * model = nullptr;

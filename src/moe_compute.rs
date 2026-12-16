@@ -1,0 +1,819 @@
+//! Pure-Rust SwiGLU MoE forward pass over packed `.oxf` expert blobs.
+
+use crate::cache::{nudge_router_logits, select_top_k, ExpertCache, ExpertKey};
+use crate::engine::KernelTelemetry;
+use crate::gguf::{FileSlice, GgufModel, TensorInfo};
+use crate::io::{AlignedBuf, DirectUringReader};
+use crate::oxf::{coalesce_slices, OxfFile, OxfSlot};
+use crate::profile::load_profile;
+use crate::quant::{
+    block_bytes_for_ttype, dequantize_row_iq3_s, dequantize_row_q4_k, ggml_dequantize_row,
+    matvec_quant, row_bytes_for, QK_K, TTYPE_IQ3_S, TTYPE_Q4_K,
+};
+use anyhow::{anyhow, bail, Context, Result};
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MoeGeometry {
+    pub hidden_dim: usize,
+    pub inter_dim: usize,
+    pub gate_ttype: u32,
+    pub up_ttype: u32,
+    pub down_ttype: u32,
+}
+
+fn checked_rows_bytes(ttype: u32, n_rows: usize, n_cols: usize) -> Result<usize> {
+    let row_bytes = row_bytes_for(ttype, n_cols)?;
+    n_rows
+        .checked_mul(row_bytes)
+        .ok_or_else(|| anyhow!("quantized tensor byte size overflow"))
+}
+
+fn expected_expert_lengths(geom: &MoeGeometry) -> Result<(usize, usize, usize)> {
+    let gate = checked_rows_bytes(geom.gate_ttype, geom.inter_dim, geom.hidden_dim)?;
+    let up = checked_rows_bytes(geom.up_ttype, geom.inter_dim, geom.hidden_dim)?;
+    let down = checked_rows_bytes(geom.down_ttype, geom.hidden_dim, geom.inter_dim)?;
+    Ok((gate, up, down))
+}
+
+#[inline]
+fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_expert_with_buffers(
+    blob: &[u8],
+    geom: &MoeGeometry,
+    x: &[f32],
+    weight: f32,
+    gate_out: &mut [f32],
+    up_out: &mut [f32],
+    act: &mut [f32],
+    down_out: &mut [f32],
+    layer_out: &mut [f32],
+) -> Result<()> {
+    let (gate_len, up_len, down_len) = expected_expert_lengths(geom)?;
+    let total = gate_len
+        .checked_add(up_len)
+        .and_then(|v| v.checked_add(down_len))
+        .ok_or_else(|| anyhow!("fused expert blob size overflow"))?;
+    if blob.len() < total {
+        bail!(
+            "fused expert blob too small: need {total} bytes, got {}",
+            blob.len()
+        );
+    }
+    if x.len() != geom.hidden_dim
+        || layer_out.len() != geom.hidden_dim
+        || gate_out.len() != geom.inter_dim
+        || up_out.len() != geom.inter_dim
+        || act.len() != geom.inter_dim
+        || down_out.len() != geom.hidden_dim
+    {
+        bail!("MoE forward buffer dimensions do not match geometry");
+    }
+
+    let gate_bytes = &blob[..gate_len];
+    let up_bytes = &blob[gate_len..gate_len + up_len];
+    let down_bytes = &blob[gate_len + up_len..gate_len + up_len + down_len];
+
+    matvec_quant(
+        gate_bytes,
+        geom.gate_ttype,
+        geom.inter_dim,
+        geom.hidden_dim,
+        x,
+        gate_out,
+    )?;
+    matvec_quant(
+        up_bytes,
+        geom.up_ttype,
+        geom.inter_dim,
+        geom.hidden_dim,
+        x,
+        up_out,
+    )?;
+    for i in 0..geom.inter_dim {
+        act[i] = silu(gate_out[i]) * up_out[i];
+    }
+    matvec_quant(
+        down_bytes,
+        geom.down_ttype,
+        geom.hidden_dim,
+        geom.inter_dim,
+        act,
+        down_out,
+    )?;
+    for i in 0..geom.hidden_dim {
+        layer_out[i] += weight * down_out[i];
+    }
+    Ok(())
+}
+
+/// Run one full SwiGLU MoE expert on a contiguous `gate || up || down` blob and
+/// accumulate `weight * down_out` into `layer_out`.
+#[allow(dead_code)]
+pub fn forward_expert(
+    blob: &[u8],
+    geom: &MoeGeometry,
+    x: &[f32],
+    weight: f32,
+    layer_out: &mut [f32],
+) -> Result<()> {
+    if x.len() != geom.hidden_dim {
+        bail!(
+            "expert input length {} does not match hidden_dim {}",
+            x.len(),
+            geom.hidden_dim
+        );
+    }
+    if layer_out.len() != geom.hidden_dim {
+        bail!(
+            "layer output length {} does not match hidden_dim {}",
+            layer_out.len(),
+            geom.hidden_dim
+        );
+    }
+    let mut gate_out = vec![0.0f32; geom.inter_dim];
+    let mut up_out = vec![0.0f32; geom.inter_dim];
+    let mut act = vec![0.0f32; geom.inter_dim];
+    let mut down_out = vec![0.0f32; geom.hidden_dim];
+    forward_expert_with_buffers(
+        blob,
+        geom,
+        x,
+        weight,
+        &mut gate_out,
+        &mut up_out,
+        &mut act,
+        &mut down_out,
+        layer_out,
+    )
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ExpertInput {
+    addr: usize,
+    len: usize,
+    weight: f32,
+}
+
+fn run_layer_experts(
+    entries: &[ExpertInput],
+    geom: &MoeGeometry,
+    x: &[f32],
+    layer_out: &mut [f32],
+    threads: usize,
+) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let workers = threads.max(1).min(entries.len());
+    let chunk_size = (entries.len() + workers - 1) / workers;
+
+    let partials = std::thread::scope(|scope| -> Result<Vec<Vec<f32>>> {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in entries.chunks(chunk_size) {
+            let geom = *geom;
+            let x_ref = x;
+            handles.push(scope.spawn(move || -> Result<Vec<f32>> {
+                let mut acc = vec![0.0f32; geom.hidden_dim];
+                let mut gate_out = vec![0.0f32; geom.inter_dim];
+                let mut up_out = vec![0.0f32; geom.inter_dim];
+                let mut act = vec![0.0f32; geom.inter_dim];
+                let mut down_out = vec![0.0f32; geom.hidden_dim];
+                for entry in chunk {
+                    let blob = unsafe {
+                        std::slice::from_raw_parts(entry.addr as *const u8, entry.len)
+                    };
+                    forward_expert_with_buffers(
+                        blob,
+                        &geom,
+                        x_ref,
+                        entry.weight,
+                        &mut gate_out,
+                        &mut up_out,
+                        &mut act,
+                        &mut down_out,
+                        &mut acc,
+                    )?;
+                }
+                Ok(acc)
+            }));
+        }
+        let mut partials = Vec::with_capacity(handles.len());
+        for handle in handles {
+            let partial = handle
+                .join()
+                .map_err(|_| anyhow!("MoE worker thread panicked"))??;
+            partials.push(partial);
+        }
+        Ok(partials)
+    })?;
+
+    for partial in partials {
+        for i in 0..geom.hidden_dim {
+            layer_out[i] += partial[i];
+        }
+    }
+    Ok(())
+}
+
+fn find_tensor<'a>(model: &'a GgufModel, layer: u32, suffix: &str) -> Result<&'a TensorInfo> {
+    let name = format!("blk.{layer}.ffn_{suffix}_exps.weight");
+    model
+        .tensors
+        .iter()
+        .find(|t| t.name == name)
+        .ok_or_else(|| anyhow!("model is missing tensor {name}"))
+}
+
+fn geometry_for_layer(model: &GgufModel, layer: u32) -> Result<MoeGeometry> {
+    let gate = find_tensor(model, layer, "gate")?;
+    let up = find_tensor(model, layer, "up")?;
+    let down = find_tensor(model, layer, "down")?;
+    if gate.dims.len() < 2 || up.dims.len() < 2 || down.dims.len() < 2 {
+        bail!("expert tensors for layer {layer} have fewer than 2 dimensions");
+    }
+    let hidden = usize::try_from(gate.dims[0]).context("hidden_dim does not fit usize")?;
+    let inter = usize::try_from(gate.dims[1]).context("inter_dim does not fit usize")?;
+    if up.dims[0] != gate.dims[0] || up.dims[1] != gate.dims[1] {
+        bail!(
+            "layer {layer} up tensor dims {:?} do not match gate dims {:?}",
+            up.dims,
+            gate.dims
+        );
+    }
+    if down.dims[0] != gate.dims[1] || down.dims[1] != gate.dims[0] {
+        bail!(
+            "layer {layer} down tensor dims {:?} do not match gate dims {:?}",
+            down.dims,
+            gate.dims
+        );
+    }
+    Ok(MoeGeometry {
+        hidden_dim: hidden,
+        inter_dim: inter,
+        gate_ttype: gate.ttype,
+        up_ttype: up.ttype,
+        down_ttype: down.ttype,
+    })
+}
+
+struct ParityResult {
+    ttype: u32,
+    max_abs_diff: f32,
+    elements: usize,
+}
+
+fn check_tensor_parity(
+    label: &str,
+    ttype: u32,
+    src: &[u8],
+    expected_elements: usize,
+) -> Result<ParityResult> {
+    let block_bytes = block_bytes_for_ttype(ttype)
+        .ok_or_else(|| anyhow!("{label}: unsupported quant type {ttype}"))?;
+    if src.len() % block_bytes != 0 {
+        bail!(
+            "{label}: source length {} is not a multiple of block size {block_bytes}",
+            src.len()
+        );
+    }
+    let elements = (src.len() / block_bytes) * QK_K;
+    if elements != expected_elements {
+        bail!(
+            "{label}: quantized payload yields {elements} elements, expected {expected_elements}"
+        );
+    }
+
+    let mut rust_out = vec![0.0f32; elements];
+    let mut ggml_out = vec![0.0f32; elements];
+    match ttype {
+        TTYPE_Q4_K => dequantize_row_q4_k(src, &mut rust_out),
+        TTYPE_IQ3_S => dequantize_row_iq3_s(src, &mut rust_out),
+        _ => bail!("{label}: unsupported quant type {ttype}"),
+    }
+    if !ggml_dequantize_row(ttype, src, &mut ggml_out) {
+        bail!("{label}: ggml dequantize_row unavailable for type {ttype}");
+    }
+
+    let mut max_abs_diff = 0.0f32;
+    for i in 0..elements {
+        let diff = (rust_out[i] - ggml_out[i]).abs();
+        if diff.is_nan() {
+            bail!("{label}: NaN parity difference at element {i}");
+        }
+        if diff > max_abs_diff {
+            max_abs_diff = diff;
+        }
+    }
+    Ok(ParityResult {
+        ttype,
+        max_abs_diff,
+        elements,
+    })
+}
+
+struct XorShift64 {
+    state: u64,
+}
+
+impl XorShift64 {
+    fn new(seed: u64) -> Self {
+        Self {
+            state: if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed },
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.state = x;
+        x
+    }
+
+    fn next_f32(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32) / (1u64 << 24) as f32
+    }
+}
+
+#[derive(Default)]
+struct BenchStats {
+    bytes_read: u64,
+    sqes: u64,
+    blocks: u64,
+    io_time: Duration,
+    compute_time: Duration,
+}
+
+fn rank_weights(n: usize) -> Vec<f32> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let total = (n * (n + 1) / 2) as f32;
+    (0..n).map(|i| (n - i) as f32 / total).collect()
+}
+
+fn softmax_selected(logits: &[f32], selected: &[usize]) -> Vec<f32> {
+    if selected.is_empty() {
+        return Vec::new();
+    }
+    let max_logit = selected
+        .iter()
+        .map(|&i| logits[i])
+        .fold(f32::NEG_INFINITY, f32::max);
+    let mut weights: Vec<f32> = selected
+        .iter()
+        .map(|&i| (logits[i] - max_logit).exp())
+        .collect();
+    let sum: f32 = weights.iter().sum();
+    let len = weights.len() as f32;
+    if sum > 0.0 && sum.is_finite() {
+        for w in &mut weights {
+            *w /= sum;
+        }
+    } else {
+        for w in &mut weights {
+            *w = 1.0 / len;
+        }
+    }
+    weights
+}
+
+/// Pure-Rust SwiGLU MoE forward-pass benchmark streaming experts from `.oxf`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_bench_moe(
+    model: &GgufModel,
+    oxf_path: &Path,
+    profile_path: Option<&Path>,
+    cache_mb: usize,
+    steps: usize,
+    threads: usize,
+    beta: f32,
+) -> Result<()> {
+    if steps == 0 {
+        bail!("steps must be greater than zero");
+    }
+    if threads == 0 {
+        bail!("threads must be greater than zero");
+    }
+    let expert_count = model.info.expert_count;
+    if expert_count == 0 {
+        bail!("model has no MoE experts (expert_count is 0)");
+    }
+    if model.info.block_count == 0 {
+        bail!("model has block_count == 0");
+    }
+
+    let oxf = OxfFile::open_header(oxf_path)
+        .with_context(|| format!("failed to open .oxf file {}", oxf_path.display()))?;
+    if oxf.header.expert_count != expert_count {
+        bail!(
+            ".oxf expert_count {} does not match model expert_count {expert_count}",
+            oxf.header.expert_count
+        );
+    }
+    let first_layer = oxf.header.first_layer;
+    let end_layer = first_layer
+        .checked_add(oxf.header.num_layers)
+        .ok_or_else(|| anyhow!(".oxf layer range overflow"))?;
+    let mut active_layers = Vec::with_capacity(oxf.header.num_layers as usize);
+    for layer in first_layer..end_layer {
+        if !model.experts.has_layer(layer) {
+            bail!("model is missing routed MoE layer {layer} packed in .oxf");
+        }
+        active_layers.push(layer);
+    }
+    if active_layers.is_empty() {
+        bail!(".oxf contains no routed MoE layers");
+    }
+
+    let mut geometries = Vec::with_capacity(active_layers.len());
+    for &layer in &active_layers {
+        geometries.push(geometry_for_layer(model, layer)?);
+    }
+    let base = geometries[0];
+    for (idx, geom) in geometries.iter().enumerate() {
+        if geom.hidden_dim != base.hidden_dim || geom.inter_dim != base.inter_dim {
+            bail!(
+                "layer {} has inconsistent expert dims hidden={} inter={} (expected hidden={} inter={})",
+                active_layers[idx],
+                geom.hidden_dim,
+                geom.inter_dim,
+                base.hidden_dim,
+                base.inter_dim
+            );
+        }
+        expected_expert_lengths(geom)?;
+    }
+
+    let top_k = (model.info.expert_used_count.max(1) as usize).min(expert_count as usize);
+    let cluster_size = (top_k * 2 + 1).max(4).min(expert_count as usize);
+    let cache_bytes = cache_mb.saturating_mul(1024 * 1024);
+
+    let saved = match profile_path {
+        Some(path) => Some(
+            load_profile(path)
+                .with_context(|| format!("failed to load profile {}", path.display()))?,
+        ),
+        None => None,
+    };
+    if let Some(profile) = &saved {
+        if profile.expert_count != expert_count {
+            eprintln!(
+                "warning: profile expert_count {} differs from model expert_count {expert_count}",
+                profile.expert_count
+            );
+        }
+    }
+    let mut layer_traces: HashMap<u32, Vec<Vec<u32>>> = HashMap::new();
+    let mut trace_count = 0usize;
+    if let Some(profile) = &saved {
+        for (layer, ids) in &profile.traces {
+            layer_traces.entry(*layer).or_default().push(ids.clone());
+            trace_count += 1;
+        }
+    }
+
+    let mut reader = DirectUringReader::open(oxf_path)
+        .with_context(|| format!("failed to open {}", oxf_path.display()))?;
+    if !reader.direct_io {
+        eprintln!(
+            "warning: O_DIRECT unavailable for {}; falling back to buffered I/O",
+            oxf_path.display()
+        );
+    }
+    let mut scratch: Vec<AlignedBuf> = Vec::new();
+
+    // Real-model bit-exactness self-check against ggml's own dequantizers.
+    let check_layer = active_layers[0];
+    let check_geom = geometries[0];
+    let check_slot = *oxf
+        .slot(check_layer, 0)
+        .ok_or_else(|| anyhow!(".oxf is missing layer {check_layer}, expert 0"))?;
+    let check_slice = FileSlice {
+        offset: check_slot.offset,
+        len: check_slot.padded_len as u64,
+    };
+    reader.read_slices(&[check_slice], &mut scratch)?;
+    let payload_len = check_slot.payload_len() as usize;
+    let check_blob = &scratch[0].as_slice()[..payload_len];
+    let gate_len = check_slot.gate_len as usize;
+    let up_len = check_slot.up_len as usize;
+    let down_len = check_slot.down_len as usize;
+    if gate_len + up_len + down_len != payload_len {
+        bail!("first .oxf expert slot has inconsistent fused lengths");
+    }
+    let gate_parity = check_tensor_parity(
+        "gate",
+        check_geom.gate_ttype,
+        &check_blob[..gate_len],
+        check_geom.inter_dim * check_geom.hidden_dim,
+    )?;
+    let up_parity = check_tensor_parity(
+        "up",
+        check_geom.up_ttype,
+        &check_blob[gate_len..gate_len + up_len],
+        check_geom.inter_dim * check_geom.hidden_dim,
+    )?;
+    let down_parity = check_tensor_parity(
+        "down",
+        check_geom.down_ttype,
+        &check_blob[gate_len + up_len..payload_len],
+        check_geom.hidden_dim * check_geom.inter_dim,
+    )?;
+
+    println!("oxide-flash pure-Rust SwiGLU MoE forward benchmark");
+    println!("  model: {}", oxf_path.display());
+    println!(
+        "  geometry: hidden_dim {}, inter_dim {}, layers {}..{} ({} active), experts {}, top_k {}",
+        base.hidden_dim,
+        base.inter_dim,
+        first_layer,
+        end_layer.saturating_sub(1),
+        active_layers.len(),
+        expert_count,
+        top_k
+    );
+    let gate_types = geometries.iter().map(|g| g.gate_ttype).max().unwrap_or(0);
+    let _ = gate_types;
+    println!(
+        "  quant types: layer {} gate={}, up={}, down={} (per-layer ttypes read from GGUF)",
+        check_layer, check_geom.gate_ttype, check_geom.up_ttype, check_geom.down_ttype
+    );
+    if let Some(path) = profile_path {
+        println!("  profile: {}", path.display());
+    }
+    let workload = if trace_count > 0 {
+        format!("real observed router traces ({trace_count} traces, cyclic per layer)")
+    } else {
+        "synthetic clustered workload".to_string()
+    };
+    println!("  workload: {workload}");
+    println!(
+        "  cache: {} MiB ({} bytes), steps: {}, threads: {}, beta: {:.3}, O_DIRECT: {}",
+        cache_mb, cache_bytes, steps, threads, beta, reader.direct_io
+    );
+    println!();
+    println!(
+        "Real dequant parity check (layer {} expert 0 vs oxide_ggml_dequantize_row):",
+        check_layer
+    );
+    println!(
+        "  gate (ttype {}): max_abs_diff = {:.3e} ({} elements)",
+        gate_parity.ttype, gate_parity.max_abs_diff, gate_parity.elements
+    );
+    println!(
+        "  up   (ttype {}): max_abs_diff = {:.3e} ({} elements)",
+        up_parity.ttype, up_parity.max_abs_diff, up_parity.elements
+    );
+    println!(
+        "  down (ttype {}): max_abs_diff = {:.3e} ({} elements)",
+        down_parity.ttype, down_parity.max_abs_diff, down_parity.elements
+    );
+
+    let mut cache = ExpertCache::new(cache_bytes);
+    let mut stats = BenchStats::default();
+    let mut rng = XorShift64::new(0xC0FF_EE5E_ED12_3456);
+    let hidden_dim = base.hidden_dim;
+    let mut x = vec![0.0f32; hidden_dim];
+    let mut layer_out = vec![0.0f32; hidden_dim];
+    let mut logits = vec![0.0f32; expert_count as usize];
+    let mut selected: Vec<usize> = Vec::with_capacity(top_k.max(1));
+    let mut weights: Vec<f32> = Vec::with_capacity(top_k.max(1));
+    let mut miss_list: Vec<(ExpertKey, OxfSlot)> = Vec::new();
+    let mut was_hit: Vec<bool> = Vec::new();
+    let mut slices: Vec<FileSlice> = Vec::new();
+    let mut expert_inputs: Vec<ExpertInput> = Vec::with_capacity(top_k.max(1));
+    let mut fallback_buffers: Vec<Vec<u8>> = Vec::new();
+
+    let bench_start = Instant::now();
+    for step in 0..steps {
+        for v in x.iter_mut() {
+            *v = (rng.next_f32() - 0.5) * 0.5;
+        }
+
+        for (layer_idx, &layer) in active_layers.iter().enumerate() {
+            let geom = &geometries[layer_idx];
+            selected.clear();
+            weights.clear();
+
+            let trace = layer_traces
+                .get(&layer)
+                .and_then(|list| list.get(step % list.len()));
+            if let Some(ids) = trace {
+                for &id in ids {
+                    let expert = id as usize;
+                    if expert < expert_count as usize && !selected.contains(&expert) {
+                        selected.push(expert);
+                    }
+                }
+                if !selected.is_empty() {
+                    weights = rank_weights(selected.len());
+                }
+            }
+            if selected.is_empty() {
+                let hot_start = ((layer as usize).wrapping_mul(17) + 3) % expert_count as usize;
+                for (expert, logit) in logits.iter_mut().enumerate() {
+                    let noise = rng.next_f32() * 0.35;
+                    let hot =
+                        (expert + expert_count as usize - hot_start) % (expert_count as usize)
+                            < cluster_size;
+                    *logit = noise + if hot { 1.25 } else { 0.0 };
+                }
+                if beta != 0.0 {
+                    nudge_router_logits(layer, &mut logits, &cache, beta);
+                }
+                let top = select_top_k(&logits, top_k);
+                selected.extend(top.iter().copied());
+                weights = softmax_selected(&logits, &top);
+            }
+
+            layer_out.fill(0.0);
+            miss_list.clear();
+            was_hit.clear();
+            slices.clear();
+
+            // Pass 1: touch every selected expert in router order (hits/misses
+            // counted here) and collect cache misses for coalesced fetching.
+            for &expert in &selected {
+                let key = ExpertKey {
+                    layer,
+                    expert: expert as u32,
+                };
+                let hit = cache.get(&key).is_some();
+                was_hit.push(hit);
+                if !hit {
+                    let slot = *oxf.slot(layer, expert as u32).ok_or_else(|| {
+                        anyhow!(".oxf is missing layer {layer}, expert {expert}")
+                    })?;
+                    miss_list.push((key, slot));
+                    if slot.padded_len > 0 {
+                        slices.push(FileSlice {
+                            offset: slot.offset,
+                            len: slot.padded_len as u64,
+                        });
+                    }
+                }
+            }
+
+            // Fetch only misses, coalescing physically adjacent fused blocks.
+            if !slices.is_empty() {
+                let coalesced = coalesce_slices(std::mem::take(&mut slices), 0);
+                let mut processed = vec![false; miss_list.len()];
+                for batch in coalesced.chunks(64) {
+                    stats.sqes += batch.len() as u64;
+                    stats.blocks += batch.len() as u64;
+                    let io_start = Instant::now();
+                    let read = reader.read_slices(batch, &mut scratch)?;
+                    stats.io_time += io_start.elapsed();
+                    stats.bytes_read += read;
+
+                    for (idx, (key, slot)) in miss_list.iter().enumerate() {
+                        if processed[idx] {
+                            continue;
+                        }
+                        let slot_end = slot.offset + slot.padded_len as u64;
+                        let burst_pos = batch.iter().position(|slice| {
+                            slot.offset >= slice.offset
+                                && slot_end <= slice.offset + slice.len
+                        });
+                        if let Some(burst_idx) = burst_pos {
+                            let burst = &batch[burst_idx];
+                            let delta = (slot.offset - burst.offset) as usize;
+                            let expert_payload = slot.payload_len() as usize;
+                            let data = scratch[burst_idx].as_slice()
+                                [delta..delta + expert_payload]
+                                .to_vec();
+                            cache.insert(*key, data);
+                            processed[idx] = true;
+                        }
+                    }
+                }
+                if processed.iter().any(|&done| !done) {
+                    bail!("failed to map a requested .oxf expert into its coalesced burst");
+                }
+            }
+
+            // Pass 2: collect stable pointers into cached/fallback buffers for
+            // the multi-threaded compute phase.
+            expert_inputs.clear();
+            fallback_buffers.clear();
+            for (i, &expert) in selected.iter().enumerate() {
+                let key = ExpertKey {
+                    layer,
+                    expert: expert as u32,
+                };
+                let weight = weights[i];
+                if let Some(data) = cache.get(&key) {
+                    let addr = data.as_ptr() as usize;
+                    let len = data.len();
+                    // Undo the accounting side effect of this retrieval; the
+                    // pass-1 access already decided hit/miss.
+                    cache.hits = cache.hits.saturating_sub(1);
+                    expert_inputs.push(ExpertInput { addr, len, weight });
+                } else {
+                    // Entry was evicted/rejected because the cache budget is
+                    // smaller than the active working set: stream a private
+                    // copy for this layer instead of exceeding the budget.
+                    cache.misses = cache.misses.saturating_sub(1);
+                    if was_hit[i] {
+                        cache.hits = cache.hits.saturating_sub(1);
+                        cache.misses += 1;
+                    }
+                    let slot = *oxf
+                        .slot(layer, expert as u32)
+                        .ok_or_else(|| anyhow!(".oxf is missing layer {layer}, expert {expert}"))?;
+                    let slice = FileSlice {
+                        offset: slot.offset,
+                        len: slot.padded_len as u64,
+                    };
+                    stats.sqes += 1;
+                    stats.blocks += 1;
+                    let io_start = Instant::now();
+                    let read = reader.read_slices(&[slice], &mut scratch)?;
+                    stats.io_time += io_start.elapsed();
+                    stats.bytes_read += read;
+                    let payload = slot.payload_len() as usize;
+                    let data = scratch[0].as_slice()[..payload].to_vec();
+                    fallback_buffers.push(data);
+                    let buf = fallback_buffers
+                        .last()
+                        .expect("fallback buffer was just pushed");
+                    expert_inputs.push(ExpertInput {
+                        addr: buf.as_ptr() as usize,
+                        len: buf.len(),
+                        weight,
+                    });
+                }
+            }
+
+            let compute_start = Instant::now();
+            run_layer_experts(&expert_inputs, geom, &x, &mut layer_out, threads)?;
+            stats.compute_time += compute_start.elapsed();
+
+            // Residual stream update for the next layer / token.
+            for i in 0..hidden_dim {
+                x[i] += layer_out[i];
+            }
+        }
+    }
+    let total_elapsed = bench_start.elapsed();
+    let telemetry = KernelTelemetry::read();
+
+    let secs = total_elapsed.as_secs_f64();
+    let io_ms_per_token = stats.io_time.as_secs_f64() * 1000.0 / steps as f64;
+    let compute_ms_per_token = stats.compute_time.as_secs_f64() * 1000.0 / steps as f64;
+    let total_ms_per_token = secs * 1000.0 / steps as f64;
+    let tok_per_sec = if secs > 0.0 {
+        steps as f64 / secs
+    } else {
+        0.0
+    };
+    let total_accesses = cache.hits + cache.misses;
+    let hit_pct = if total_accesses > 0 {
+        cache.hits as f64 * 100.0 / total_accesses as f64
+    } else {
+        0.0
+    };
+    let nvme_mb = stats.bytes_read as f64 / (1024.0 * 1024.0);
+    let nvme_gbps = if secs > 0.0 {
+        stats.bytes_read as f64 / secs / 1e9
+    } else {
+        0.0
+    };
+
+    println!();
+    println!("Pure-Rust MoE forward benchmark results:");
+    println!(
+        "  cache hit: {:.1}% ({} hits / {} misses), evictions: {}, cache used: {:.2} / {:.2} MiB ({} entries)",
+        hit_pct,
+        cache.hits,
+        cache.misses,
+        cache.evictions,
+        cache.used_bytes() as f64 / (1024.0 * 1024.0),
+        cache_bytes as f64 / (1024.0 * 1024.0),
+        cache.len()
+    );
+    println!(
+        "  NVMe MB read: {:.2} MiB | SQEs: {} | NVMe GB/s: {:.3}",
+        nvme_mb, stats.sqes, nvme_gbps
+    );
+    println!("  Pure I/O ms/token: {:.3}", io_ms_per_token);
+    println!("  Pure Rust Compute ms/token: {:.3}", compute_ms_per_token);
+    println!("  Total ms/token: {:.3}", total_ms_per_token);
+    println!("  End-to-End tok/s: {:.2}", tok_per_sec);
+    println!(
+        "  Linux VmRSS: {:.1} MiB | VmHWM: {:.1} MiB",
+        telemetry.vm_rss_kb as f64 / 1024.0,
+        telemetry.vm_hwm_kb as f64 / 1024.0
+    );
+
+    Ok(())
+}

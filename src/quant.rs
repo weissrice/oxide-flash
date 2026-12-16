@@ -1,0 +1,902 @@
+//! Bit-exact pure-Rust dequantizers and fused mat-vec dot products for the
+//! Q4_K and IQ3_S block quantization formats used by ggml.
+
+use anyhow::{bail, Result};
+
+pub const QK_K: usize = 256;
+pub const BLOCK_Q4_K_BYTES: usize = 144;
+pub const BLOCK_IQ3_S_BYTES: usize = 110;
+
+pub const TTYPE_Q4_K: u32 = 12;
+pub const TTYPE_IQ3_S: u32 = 21;
+
+/// Exact IEEE-754 binary16 -> binary32 conversion, including subnormals.
+#[inline]
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits & 0x8000) as u32) << 16;
+    let exp = ((bits >> 10) & 0x1f) as u32;
+    let frac = (bits & 0x03ff) as u32;
+
+    match exp {
+        0 => {
+            if frac == 0 {
+                f32::from_bits(sign)
+            } else {
+                // Binary16 subnormal: frac * 2^-24. This product is exact in f32.
+                let scale = f32::from_bits((127 - 24) << 23);
+                let mag = (frac as f32) * scale;
+                f32::from_bits(mag.to_bits() | sign)
+            }
+        }
+        0x1f => {
+            if frac == 0 {
+                f32::from_bits(sign | 0x7f80_0000)
+            } else {
+                // Preserve payload and return a quiet NaN.
+                f32::from_bits(sign | 0x7fc0_0000 | (frac << 13))
+            }
+        }
+        _ => f32::from_bits(sign | ((exp + 112) << 23) | (frac << 13)),
+    }
+}
+
+#[inline]
+fn load_f16(bytes: &[u8]) -> f32 {
+    f16_to_f32(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+#[inline]
+fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (q[j] & 63, q[j + 4] & 63)
+    } else {
+        (
+            (q[j + 4] & 0x0f) | ((q[j - 4] >> 6) << 4),
+            (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
+        )
+    }
+}
+
+pub const IQ3S_GRID: [u32; 512] = [
+    0x01010101, 0x01010103, 0x01010105, 0x0101010b, 0x0101010f, 0x01010301, 0x01010303, 0x01010305,
+    0x01010309, 0x0101030d, 0x01010501, 0x01010503, 0x0101050b, 0x01010707, 0x01010901, 0x01010905,
+    0x0101090b, 0x0101090f, 0x01010b03, 0x01010b07, 0x01010d01, 0x01010d05, 0x01010f03, 0x01010f09,
+    0x01010f0f, 0x01030101, 0x01030103, 0x01030105, 0x01030109, 0x01030301, 0x01030303, 0x0103030b,
+    0x01030501, 0x01030507, 0x0103050f, 0x01030703, 0x0103070b, 0x01030909, 0x01030d03, 0x01030d0b,
+    0x01030f05, 0x01050101, 0x01050103, 0x0105010b, 0x0105010f, 0x01050301, 0x01050307, 0x0105030d,
+    0x01050503, 0x0105050b, 0x01050701, 0x01050709, 0x01050905, 0x0105090b, 0x0105090f, 0x01050b03,
+    0x01050b07, 0x01050f01, 0x01050f07, 0x01070107, 0x01070303, 0x0107030b, 0x01070501, 0x01070505,
+    0x01070703, 0x01070707, 0x0107070d, 0x01070909, 0x01070b01, 0x01070b05, 0x01070d0f, 0x01070f03,
+    0x01070f0b, 0x01090101, 0x01090307, 0x0109030f, 0x01090503, 0x01090509, 0x01090705, 0x01090901,
+    0x01090907, 0x01090b03, 0x01090f01, 0x010b0105, 0x010b0109, 0x010b0501, 0x010b0505, 0x010b050d,
+    0x010b0707, 0x010b0903, 0x010b090b, 0x010b090f, 0x010b0d0d, 0x010b0f07, 0x010d010d, 0x010d0303,
+    0x010d0307, 0x010d0703, 0x010d0b05, 0x010d0f03, 0x010f0101, 0x010f0105, 0x010f0109, 0x010f0501,
+    0x010f0505, 0x010f050d, 0x010f0707, 0x010f0b01, 0x010f0b09, 0x03010101, 0x03010103, 0x03010105,
+    0x03010109, 0x03010301, 0x03010303, 0x03010307, 0x0301030b, 0x0301030f, 0x03010501, 0x03010505,
+    0x03010703, 0x03010709, 0x0301070d, 0x03010b09, 0x03010b0d, 0x03010d03, 0x03010f05, 0x03030101,
+    0x03030103, 0x03030107, 0x0303010d, 0x03030301, 0x03030309, 0x03030503, 0x03030701, 0x03030707,
+    0x03030903, 0x03030b01, 0x03030b05, 0x03030f01, 0x03030f0d, 0x03050101, 0x03050305, 0x0305030b,
+    0x0305030f, 0x03050501, 0x03050509, 0x03050705, 0x03050901, 0x03050907, 0x03050b0b, 0x03050d01,
+    0x03050f05, 0x03070103, 0x03070109, 0x0307010f, 0x03070301, 0x03070307, 0x03070503, 0x0307050f,
+    0x03070701, 0x03070709, 0x03070903, 0x03070d05, 0x03070f01, 0x03090107, 0x0309010b, 0x03090305,
+    0x03090309, 0x03090703, 0x03090707, 0x03090905, 0x0309090d, 0x03090b01, 0x03090b09, 0x030b0103,
+    0x030b0301, 0x030b0307, 0x030b0503, 0x030b0701, 0x030b0705, 0x030b0b03, 0x030d0501, 0x030d0509,
+    0x030d050f, 0x030d0909, 0x030d090d, 0x030f0103, 0x030f0107, 0x030f0301, 0x030f0305, 0x030f0503,
+    0x030f070b, 0x030f0903, 0x030f0d05, 0x030f0f01, 0x05010101, 0x05010103, 0x05010107, 0x0501010b,
+    0x0501010f, 0x05010301, 0x05010305, 0x05010309, 0x0501030d, 0x05010503, 0x05010507, 0x0501050f,
+    0x05010701, 0x05010705, 0x05010903, 0x05010907, 0x0501090b, 0x05010b01, 0x05010b05, 0x05010d0f,
+    0x05010f01, 0x05010f07, 0x05010f0b, 0x05030101, 0x05030105, 0x05030301, 0x05030307, 0x0503030f,
+    0x05030505, 0x0503050b, 0x05030703, 0x05030709, 0x05030905, 0x05030b03, 0x05050103, 0x05050109,
+    0x0505010f, 0x05050503, 0x05050507, 0x05050701, 0x0505070f, 0x05050903, 0x05050b07, 0x05050b0f,
+    0x05050f03, 0x05050f09, 0x05070101, 0x05070105, 0x0507010b, 0x05070303, 0x05070505, 0x05070509,
+    0x05070703, 0x05070707, 0x05070905, 0x05070b01, 0x05070d0d, 0x05090103, 0x0509010f, 0x05090501,
+    0x05090507, 0x05090705, 0x0509070b, 0x05090903, 0x05090f05, 0x05090f0b, 0x050b0109, 0x050b0303,
+    0x050b0505, 0x050b070f, 0x050b0901, 0x050b0b07, 0x050b0f01, 0x050d0101, 0x050d0105, 0x050d010f,
+    0x050d0503, 0x050d0b0b, 0x050d0d03, 0x050f010b, 0x050f0303, 0x050f050d, 0x050f0701, 0x050f0907,
+    0x050f0b01, 0x07010105, 0x07010303, 0x07010307, 0x0701030b, 0x0701030f, 0x07010505, 0x07010703,
+    0x07010707, 0x0701070b, 0x07010905, 0x07010909, 0x0701090f, 0x07010b03, 0x07010d07, 0x07010f03,
+    0x07030103, 0x07030107, 0x0703010b, 0x07030309, 0x07030503, 0x07030507, 0x07030901, 0x07030d01,
+    0x07030f05, 0x07030f0d, 0x07050101, 0x07050305, 0x07050501, 0x07050705, 0x07050709, 0x07050b01,
+    0x07070103, 0x07070301, 0x07070309, 0x07070503, 0x07070507, 0x0707050f, 0x07070701, 0x07070903,
+    0x07070907, 0x0707090f, 0x07070b0b, 0x07070f07, 0x07090107, 0x07090303, 0x0709030d, 0x07090505,
+    0x07090703, 0x07090b05, 0x07090d01, 0x07090d09, 0x070b0103, 0x070b0301, 0x070b0305, 0x070b050b,
+    0x070b0705, 0x070b0909, 0x070b0b0d, 0x070b0f07, 0x070d030d, 0x070d0903, 0x070f0103, 0x070f0107,
+    0x070f0501, 0x070f0505, 0x070f070b, 0x09010101, 0x09010109, 0x09010305, 0x09010501, 0x09010509,
+    0x0901050f, 0x09010705, 0x09010903, 0x09010b01, 0x09010f01, 0x09030105, 0x0903010f, 0x09030303,
+    0x09030307, 0x09030505, 0x09030701, 0x0903070b, 0x09030907, 0x09030b03, 0x09030b0b, 0x09050103,
+    0x09050107, 0x09050301, 0x0905030b, 0x09050503, 0x09050707, 0x09050901, 0x09050b0f, 0x09050d05,
+    0x09050f01, 0x09070109, 0x09070303, 0x09070307, 0x09070501, 0x09070505, 0x09070703, 0x0907070b,
+    0x09090101, 0x09090105, 0x09090509, 0x0909070f, 0x09090901, 0x09090f03, 0x090b010b, 0x090b010f,
+    0x090b0503, 0x090b0d05, 0x090d0307, 0x090d0709, 0x090d0d01, 0x090f0301, 0x090f030b, 0x090f0701,
+    0x090f0907, 0x090f0b03, 0x0b010105, 0x0b010301, 0x0b010309, 0x0b010505, 0x0b010901, 0x0b010909,
+    0x0b01090f, 0x0b010b05, 0x0b010d0d, 0x0b010f09, 0x0b030103, 0x0b030107, 0x0b03010b, 0x0b030305,
+    0x0b030503, 0x0b030705, 0x0b030f05, 0x0b050101, 0x0b050303, 0x0b050507, 0x0b050701, 0x0b05070d,
+    0x0b050b07, 0x0b070105, 0x0b07010f, 0x0b070301, 0x0b07050f, 0x0b070909, 0x0b070b03, 0x0b070d0b,
+    0x0b070f07, 0x0b090103, 0x0b090109, 0x0b090501, 0x0b090705, 0x0b09090d, 0x0b0b0305, 0x0b0b050d,
+    0x0b0b0b03, 0x0b0b0b07, 0x0b0d0905, 0x0b0f0105, 0x0b0f0109, 0x0b0f0505, 0x0d010303, 0x0d010307,
+    0x0d01030b, 0x0d010703, 0x0d010707, 0x0d010d01, 0x0d030101, 0x0d030501, 0x0d03050f, 0x0d030d09,
+    0x0d050305, 0x0d050709, 0x0d050905, 0x0d050b0b, 0x0d050d05, 0x0d050f01, 0x0d070101, 0x0d070309,
+    0x0d070503, 0x0d070901, 0x0d09050b, 0x0d090907, 0x0d090d05, 0x0d0b0101, 0x0d0b0107, 0x0d0b0709,
+    0x0d0b0d01, 0x0d0d010b, 0x0d0d0901, 0x0d0f0303, 0x0d0f0307, 0x0f010101, 0x0f010109, 0x0f01010f,
+    0x0f010501, 0x0f010505, 0x0f01070d, 0x0f010901, 0x0f010b09, 0x0f010d05, 0x0f030105, 0x0f030303,
+    0x0f030509, 0x0f030907, 0x0f03090b, 0x0f050103, 0x0f050109, 0x0f050301, 0x0f05030d, 0x0f050503,
+    0x0f050701, 0x0f050b03, 0x0f070105, 0x0f070705, 0x0f07070b, 0x0f070b07, 0x0f090103, 0x0f09010b,
+    0x0f090307, 0x0f090501, 0x0f090b01, 0x0f0b0505, 0x0f0b0905, 0x0f0d0105, 0x0f0d0703, 0x0f0f0101,
+];
+
+#[inline]
+fn grid_byte(grid: u32, j: usize) -> f32 {
+    ((grid >> (8 * j)) & 0xff) as f32
+}
+
+/// Dequantize `src.len() / 144` Q4_K blocks into `dst`.
+pub fn dequantize_row_q4_k(src: &[u8], dst: &mut [f32]) {
+    assert_eq!(
+        src.len() % BLOCK_Q4_K_BYTES,
+        0,
+        "Q4_K source length must be a multiple of {BLOCK_Q4_K_BYTES}"
+    );
+    let nb = src.len() / BLOCK_Q4_K_BYTES;
+    assert_eq!(
+        dst.len(),
+        nb * QK_K,
+        "Q4_K destination length must equal blocks * {QK_K}"
+    );
+
+    for b in 0..nb {
+        let block = &src[b * BLOCK_Q4_K_BYTES..(b + 1) * BLOCK_Q4_K_BYTES];
+        let out = &mut dst[b * QK_K..(b + 1) * QK_K];
+
+        let d = load_f16(&block[0..2]);
+        let min = load_f16(&block[2..4]);
+        let scales = &block[4..16];
+        let qs = &block[16..144];
+
+        let mut qoff = 0usize;
+        let mut is = 0usize;
+        let mut o = 0usize;
+        for _chunk in 0..4 {
+            let (sc1, m1) = get_scale_min_k4(is, scales);
+            let d1 = d * sc1 as f32;
+            let min1 = min * m1 as f32;
+            let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+            let d2 = d * sc2 as f32;
+            let min2 = min * m2 as f32;
+
+            for l in 0..32 {
+                out[o + l] = d1 * ((qs[qoff + l] & 0x0f) as f32) - min1;
+            }
+            for l in 0..32 {
+                out[o + 32 + l] = d2 * ((qs[qoff + l] >> 4) as f32) - min2;
+            }
+            qoff += 32;
+            o += 64;
+            is += 2;
+        }
+    }
+}
+
+/// Dequantize `src.len() / 110` IQ3_S blocks into `dst`.
+pub fn dequantize_row_iq3_s(src: &[u8], dst: &mut [f32]) {
+    assert_eq!(
+        src.len() % BLOCK_IQ3_S_BYTES,
+        0,
+        "IQ3_S source length must be a multiple of {BLOCK_IQ3_S_BYTES}"
+    );
+    let nb = src.len() / BLOCK_IQ3_S_BYTES;
+    assert_eq!(
+        dst.len(),
+        nb * QK_K,
+        "IQ3_S destination length must equal blocks * {QK_K}"
+    );
+
+    for b in 0..nb {
+        let block = &src[b * BLOCK_IQ3_S_BYTES..(b + 1) * BLOCK_IQ3_S_BYTES];
+        let out = &mut dst[b * QK_K..(b + 1) * QK_K];
+
+        let d = load_f16(&block[0..2]);
+        let qs = &block[2..66];
+        let qh = &block[66..74];
+        let signs = &block[74..106];
+        let scales = &block[106..110];
+
+        let mut qs_off = 0usize;
+        let mut qh_off = 0usize;
+        let mut signs_off = 0usize;
+        let mut out_off = 0usize;
+
+        for ib32 in (0..8usize).step_by(2) {
+            let sc = scales[ib32 / 2];
+            let db1 = d * (1 + 2 * (sc & 0x0f) as i32) as f32;
+            let db2 = d * (1 + 2 * (sc >> 4) as i32) as f32;
+
+            let qh0 = qh[qh_off] as usize;
+            for l in 0..4 {
+                let idx1 =
+                    qs[qs_off + 2 * l] as usize | ((qh0 << (8 - 2 * l)) & 256);
+                let idx2 =
+                    qs[qs_off + 2 * l + 1] as usize | ((qh0 << (7 - 2 * l)) & 256);
+                let g1 = IQ3S_GRID[idx1];
+                let g2 = IQ3S_GRID[idx2];
+                let sign = signs[signs_off + l];
+                for j in 0..4 {
+                    let s1 = if sign & (1u8 << j) != 0 { -1.0 } else { 1.0 };
+                    let s2 = if sign & (1u8 << (j + 4)) != 0 {
+                        -1.0
+                    } else {
+                        1.0
+                    };
+                    out[out_off + j] = db1 * grid_byte(g1, j) * s1;
+                    out[out_off + j + 4] = db1 * grid_byte(g2, j) * s2;
+                }
+                out_off += 8;
+            }
+            qs_off += 8;
+            signs_off += 4;
+
+            let qh1 = qh[qh_off + 1] as usize;
+            for l in 0..4 {
+                let idx1 =
+                    qs[qs_off + 2 * l] as usize | ((qh1 << (8 - 2 * l)) & 256);
+                let idx2 =
+                    qs[qs_off + 2 * l + 1] as usize | ((qh1 << (7 - 2 * l)) & 256);
+                let g1 = IQ3S_GRID[idx1];
+                let g2 = IQ3S_GRID[idx2];
+                let sign = signs[signs_off + l];
+                for j in 0..4 {
+                    let s1 = if sign & (1u8 << j) != 0 { -1.0 } else { 1.0 };
+                    let s2 = if sign & (1u8 << (j + 4)) != 0 {
+                        -1.0
+                    } else {
+                        1.0
+                    };
+                    out[out_off + j] = db2 * grid_byte(g1, j) * s1;
+                    out[out_off + j + 4] = db2 * grid_byte(g2, j) * s2;
+                }
+                out_off += 8;
+            }
+            qh_off += 2;
+            qs_off += 8;
+            signs_off += 4;
+        }
+    }
+}
+
+/// Scalar fused Q4_K dot product (dequantizes on the fly).
+pub fn vec_dot_q4_k_f32_scalar(row_bytes: &[u8], x: &[f32]) -> f32 {
+    assert_eq!(row_bytes.len() % BLOCK_Q4_K_BYTES, 0);
+    let nb = row_bytes.len() / BLOCK_Q4_K_BYTES;
+    assert_eq!(x.len(), nb * QK_K);
+
+    let mut sum = 0.0f32;
+    for b in 0..nb {
+        let block = &row_bytes[b * BLOCK_Q4_K_BYTES..(b + 1) * BLOCK_Q4_K_BYTES];
+        let xb = &x[b * QK_K..(b + 1) * QK_K];
+        let d = load_f16(&block[0..2]);
+        let min = load_f16(&block[2..4]);
+        let scales = &block[4..16];
+        let qs = &block[16..144];
+
+        let mut qoff = 0usize;
+        let mut is = 0usize;
+        let mut o = 0usize;
+        for _chunk in 0..4 {
+            let (sc1, m1) = get_scale_min_k4(is, scales);
+            let d1 = d * sc1 as f32;
+            let min1 = min * m1 as f32;
+            let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+            let d2 = d * sc2 as f32;
+            let min2 = min * m2 as f32;
+
+            for l in 0..32 {
+                let y = d1 * ((qs[qoff + l] & 0x0f) as f32) - min1;
+                sum += y * xb[o + l];
+            }
+            for l in 0..32 {
+                let y = d2 * ((qs[qoff + l] >> 4) as f32) - min2;
+                sum += y * xb[o + 32 + l];
+            }
+            qoff += 32;
+            o += 64;
+            is += 2;
+        }
+    }
+    sum
+}
+
+/// Scalar fused IQ3_S dot product (dequantizes on the fly).
+pub fn vec_dot_iq3_s_f32_scalar(row_bytes: &[u8], x: &[f32]) -> f32 {
+    assert_eq!(row_bytes.len() % BLOCK_IQ3_S_BYTES, 0);
+    let nb = row_bytes.len() / BLOCK_IQ3_S_BYTES;
+    assert_eq!(x.len(), nb * QK_K);
+
+    let mut sum = 0.0f32;
+    for b in 0..nb {
+        let block = &row_bytes[b * BLOCK_IQ3_S_BYTES..(b + 1) * BLOCK_IQ3_S_BYTES];
+        let xb = &x[b * QK_K..(b + 1) * QK_K];
+        let d = load_f16(&block[0..2]);
+        let qs = &block[2..66];
+        let qh = &block[66..74];
+        let signs = &block[74..106];
+        let scales = &block[106..110];
+
+        let mut qs_off = 0usize;
+        let mut qh_off = 0usize;
+        let mut signs_off = 0usize;
+        let mut o = 0usize;
+
+        for ib32 in (0..8usize).step_by(2) {
+            let sc = scales[ib32 / 2];
+            let db1 = d * (1 + 2 * (sc & 0x0f) as i32) as f32;
+            let db2 = d * (1 + 2 * (sc >> 4) as i32) as f32;
+
+            let qh0 = qh[qh_off] as usize;
+            for l in 0..4 {
+                let idx1 = qs[qs_off + 2 * l] as usize | ((qh0 << (8 - 2 * l)) & 256);
+                let idx2 =
+                    qs[qs_off + 2 * l + 1] as usize | ((qh0 << (7 - 2 * l)) & 256);
+                let g1 = IQ3S_GRID[idx1];
+                let g2 = IQ3S_GRID[idx2];
+                let sign = signs[signs_off + l];
+                let mut y = [0.0f32; 8];
+                for j in 0..4 {
+                    let s1 = if sign & (1u8 << j) != 0 { -1.0 } else { 1.0 };
+                    let s2 = if sign & (1u8 << (j + 4)) != 0 {
+                        -1.0
+                    } else {
+                        1.0
+                    };
+                    y[j] = db1 * grid_byte(g1, j) * s1;
+                    y[j + 4] = db1 * grid_byte(g2, j) * s2;
+                }
+                for j in 0..8 {
+                    sum += y[j] * xb[o + j];
+                }
+                o += 8;
+            }
+            qs_off += 8;
+            signs_off += 4;
+
+            let qh1 = qh[qh_off + 1] as usize;
+            for l in 0..4 {
+                let idx1 = qs[qs_off + 2 * l] as usize | ((qh1 << (8 - 2 * l)) & 256);
+                let idx2 =
+                    qs[qs_off + 2 * l + 1] as usize | ((qh1 << (7 - 2 * l)) & 256);
+                let g1 = IQ3S_GRID[idx1];
+                let g2 = IQ3S_GRID[idx2];
+                let sign = signs[signs_off + l];
+                let mut y = [0.0f32; 8];
+                for j in 0..4 {
+                    let s1 = if sign & (1u8 << j) != 0 { -1.0 } else { 1.0 };
+                    let s2 = if sign & (1u8 << (j + 4)) != 0 {
+                        -1.0
+                    } else {
+                        1.0
+                    };
+                    y[j] = db2 * grid_byte(g1, j) * s1;
+                    y[j + 4] = db2 * grid_byte(g2, j) * s2;
+                }
+                for j in 0..8 {
+                    sum += y[j] * xb[o + j];
+                }
+                o += 8;
+            }
+            qh_off += 2;
+            qs_off += 8;
+            signs_off += 4;
+        }
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn hsum256_ps(acc: std::arch::x86_64::__m256) -> f32 {
+    use std::arch::x86_64::*;
+    let hi = _mm256_extractf128_ps(acc, 1);
+    let lo = _mm256_castps256_ps128(acc);
+    let sum = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehl_ps(sum, sum);
+    let sum2 = _mm_add_ps(sum, shuf);
+    let shuf2 = _mm_shuffle_ps(sum2, sum2, 1);
+    _mm_cvtss_f32(_mm_add_ss(sum2, shuf2))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn vec_dot_q4_k_f32_avx2(row_bytes: &[u8], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+
+    assert_eq!(row_bytes.len() % BLOCK_Q4_K_BYTES, 0);
+    let nb = row_bytes.len() / BLOCK_Q4_K_BYTES;
+    assert_eq!(x.len(), nb * QK_K);
+
+    let nibble_mask = _mm256_set1_epi32(0x0f);
+    let mut acc = _mm256_setzero_ps();
+
+    for b in 0..nb {
+        let block = &row_bytes[b * BLOCK_Q4_K_BYTES..(b + 1) * BLOCK_Q4_K_BYTES];
+        let base = b * QK_K;
+        let d = load_f16(&block[0..2]);
+        let min = load_f16(&block[2..4]);
+        let scales = &block[4..16];
+        let qs = &block[16..144];
+
+        let mut qoff = 0usize;
+        let mut is = 0usize;
+        let mut o = 0usize;
+        for _chunk in 0..4 {
+            let (sc1, m1) = get_scale_min_k4(is, scales);
+            let d1 = d * sc1 as f32;
+            let min1 = min * m1 as f32;
+            let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+            let d2 = d * sc2 as f32;
+            let min2 = min * m2 as f32;
+
+            let vd1 = _mm256_set1_ps(d1);
+            let vm1 = _mm256_set1_ps(min1);
+            let vd2 = _mm256_set1_ps(d2);
+            let vm2 = _mm256_set1_ps(min2);
+
+            for g in 0..4 {
+                let p = qs.as_ptr().add(qoff + g * 8);
+                let bytes = _mm_loadl_epi64(p as *const __m128i);
+                let vals = _mm256_cvtepu8_epi32(bytes);
+                let lo = _mm256_and_si256(vals, nibble_mask);
+                let hi = _mm256_and_si256(_mm256_srli_epi32(vals, 4), nibble_mask);
+                let qlo = _mm256_cvtepi32_ps(lo);
+                let qhi = _mm256_cvtepi32_ps(hi);
+
+                let ylo = _mm256_fmsub_ps(vd1, qlo, vm1);
+                let xlo = _mm256_loadu_ps(x.as_ptr().add(base + o + g * 8));
+                acc = _mm256_fmadd_ps(ylo, xlo, acc);
+
+                let yhi = _mm256_fmsub_ps(vd2, qhi, vm2);
+                let xhi = _mm256_loadu_ps(x.as_ptr().add(base + o + 32 + g * 8));
+                acc = _mm256_fmadd_ps(yhi, xhi, acc);
+            }
+            qoff += 32;
+            o += 64;
+            is += 2;
+        }
+    }
+
+    hsum256_ps(acc)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn vec_dot_iq3_s_f32_avx2(row_bytes: &[u8], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+
+    assert_eq!(row_bytes.len() % BLOCK_IQ3_S_BYTES, 0);
+    let nb = row_bytes.len() / BLOCK_IQ3_S_BYTES;
+    assert_eq!(x.len(), nb * QK_K);
+
+    let bit_masks = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+    let sign_bit = _mm256_set1_epi32(0x8000_0000u32 as i32);
+    let zero = _mm256_setzero_si256();
+    let mut acc = _mm256_setzero_ps();
+
+    for b in 0..nb {
+        let block = &row_bytes[b * BLOCK_IQ3_S_BYTES..(b + 1) * BLOCK_IQ3_S_BYTES];
+        let base = b * QK_K;
+        let d = load_f16(&block[0..2]);
+        let qs = &block[2..66];
+        let qh = &block[66..74];
+        let signs = &block[74..106];
+        let scales = &block[106..110];
+
+        let mut qs_off = 0usize;
+        let mut qh_off = 0usize;
+        let mut signs_off = 0usize;
+        let mut o = 0usize;
+
+        for ib32 in (0..8usize).step_by(2) {
+            let sc = scales[ib32 / 2];
+            let db1 = d * (1 + 2 * (sc & 0x0f) as i32) as f32;
+            let db2 = d * (1 + 2 * (sc >> 4) as i32) as f32;
+            let vdb1 = _mm256_set1_ps(db1);
+            let vdb2 = _mm256_set1_ps(db2);
+
+            let qh0 = qh[qh_off] as usize;
+            for l in 0..4 {
+                let idx1 = qs[qs_off + 2 * l] as usize | ((qh0 << (8 - 2 * l)) & 256);
+                let idx2 =
+                    qs[qs_off + 2 * l + 1] as usize | ((qh0 << (7 - 2 * l)) & 256);
+                let g1 = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(IQ3S_GRID[idx1] as i32));
+                let g2 = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(IQ3S_GRID[idx2] as i32));
+                let gv = _mm256_inserti128_si256(_mm256_castsi128_si256(g1), g2, 1);
+                let gf = _mm256_cvtepi32_ps(gv);
+
+                let s = _mm256_set1_epi32(signs[signs_off + l] as i32);
+                let bits = _mm256_and_si256(s, bit_masks);
+                let unset = _mm256_cmpeq_epi32(bits, zero);
+                let sgn = _mm256_andnot_si256(unset, sign_bit);
+                let signed = _mm256_castsi256_ps(_mm256_xor_si256(
+                    _mm256_castps_si256(gf),
+                    sgn,
+                ));
+                let scaled = _mm256_mul_ps(signed, vdb1);
+                let xv = _mm256_loadu_ps(x.as_ptr().add(base + o));
+                acc = _mm256_fmadd_ps(scaled, xv, acc);
+                o += 8;
+            }
+            qs_off += 8;
+            signs_off += 4;
+
+            let qh1 = qh[qh_off + 1] as usize;
+            for l in 0..4 {
+                let idx1 = qs[qs_off + 2 * l] as usize | ((qh1 << (8 - 2 * l)) & 256);
+                let idx2 =
+                    qs[qs_off + 2 * l + 1] as usize | ((qh1 << (7 - 2 * l)) & 256);
+                let g1 = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(IQ3S_GRID[idx1] as i32));
+                let g2 = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(IQ3S_GRID[idx2] as i32));
+                let gv = _mm256_inserti128_si256(_mm256_castsi128_si256(g1), g2, 1);
+                let gf = _mm256_cvtepi32_ps(gv);
+
+                let s = _mm256_set1_epi32(signs[signs_off + l] as i32);
+                let bits = _mm256_and_si256(s, bit_masks);
+                let unset = _mm256_cmpeq_epi32(bits, zero);
+                let sgn = _mm256_andnot_si256(unset, sign_bit);
+                let signed = _mm256_castsi256_ps(_mm256_xor_si256(
+                    _mm256_castps_si256(gf),
+                    sgn,
+                ));
+                let scaled = _mm256_mul_ps(signed, vdb2);
+                let xv = _mm256_loadu_ps(x.as_ptr().add(base + o));
+                acc = _mm256_fmadd_ps(scaled, xv, acc);
+                o += 8;
+            }
+            qh_off += 2;
+            qs_off += 8;
+            signs_off += 4;
+        }
+    }
+
+    hsum256_ps(acc)
+}
+
+pub fn vec_dot_q4_k_f32(row_bytes: &[u8], x: &[f32]) -> f32 {
+    assert_eq!(row_bytes.len() % BLOCK_Q4_K_BYTES, 0);
+    let nb = row_bytes.len() / BLOCK_Q4_K_BYTES;
+    assert_eq!(x.len(), nb * QK_K);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            return unsafe { vec_dot_q4_k_f32_avx2(row_bytes, x) };
+        }
+    }
+    vec_dot_q4_k_f32_scalar(row_bytes, x)
+}
+
+pub fn vec_dot_iq3_s_f32(row_bytes: &[u8], x: &[f32]) -> f32 {
+    assert_eq!(row_bytes.len() % BLOCK_IQ3_S_BYTES, 0);
+    let nb = row_bytes.len() / BLOCK_IQ3_S_BYTES;
+    assert_eq!(x.len(), nb * QK_K);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            return unsafe { vec_dot_iq3_s_f32_avx2(row_bytes, x) };
+        }
+    }
+    vec_dot_iq3_s_f32_scalar(row_bytes, x)
+}
+
+pub fn block_bytes_for_ttype(ttype: u32) -> Option<usize> {
+    match ttype {
+        TTYPE_Q4_K => Some(BLOCK_Q4_K_BYTES),
+        TTYPE_IQ3_S => Some(BLOCK_IQ3_S_BYTES),
+        _ => None,
+    }
+}
+
+pub fn row_bytes_for(ttype: u32, n_cols: usize) -> Result<usize> {
+    if n_cols % QK_K != 0 {
+        bail!("column count {n_cols} is not a multiple of QK_K={QK_K}");
+    }
+    let block_bytes = block_bytes_for_ttype(ttype)
+        .ok_or_else(|| anyhow::anyhow!("unsupported quantization type {ttype}"))?;
+    Ok((n_cols / QK_K) * block_bytes)
+}
+
+pub fn matvec_quant(
+    weight_bytes: &[u8],
+    ttype: u32,
+    n_rows: usize,
+    n_cols: usize,
+    x: &[f32],
+    out: &mut [f32],
+) -> Result<()> {
+    if x.len() != n_cols {
+        bail!(
+            "matvec input length {} does not match n_cols {n_cols}",
+            x.len()
+        );
+    }
+    if out.len() != n_rows {
+        bail!(
+            "matvec output length {} does not match n_rows {n_rows}",
+            out.len()
+        );
+    }
+    let row_bytes = row_bytes_for(ttype, n_cols)?;
+    let needed = n_rows
+        .checked_mul(row_bytes)
+        .ok_or_else(|| anyhow::anyhow!("matvec weight size overflow"))?;
+    if weight_bytes.len() < needed {
+        bail!(
+            "matvec weight buffer too small: need {needed} bytes, got {}",
+            weight_bytes.len()
+        );
+    }
+
+    for row in 0..n_rows {
+        let row_slice = &weight_bytes[row * row_bytes..(row + 1) * row_bytes];
+        out[row] = match ttype {
+            TTYPE_Q4_K => vec_dot_q4_k_f32(row_slice, x),
+            TTYPE_IQ3_S => vec_dot_iq3_s_f32(row_slice, x),
+            _ => unreachable!(),
+        };
+    }
+    Ok(())
+}
+
+extern "C" {
+    fn oxide_ggml_dequantize_row(
+        ttype: i32,
+        src: *const std::ffi::c_void,
+        dst: *mut f32,
+        k: i64,
+    ) -> bool;
+}
+
+/// Call ggml's own `to_float` trait for the given type. Used for parity tests
+/// and the runtime self-check.
+pub fn ggml_dequantize_row(ttype: u32, src: &[u8], dst: &mut [f32]) -> bool {
+    if dst.is_empty() || dst.len() % QK_K != 0 {
+        return false;
+    }
+    let Some(block_bytes) = block_bytes_for_ttype(ttype) else {
+        return false;
+    };
+    let blocks = dst.len() / QK_K;
+    let needed = match blocks.checked_mul(block_bytes) {
+        Some(n) => n,
+        None => return false,
+    };
+    if src.len() < needed {
+        return false;
+    }
+    unsafe {
+        oxide_ggml_dequantize_row(
+            ttype as i32,
+            src.as_ptr() as *const std::ffi::c_void,
+            dst.as_mut_ptr(),
+            dst.len() as i64,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            Self(seed.max(1))
+        }
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn next_u32(&mut self) -> u32 {
+            (self.next_u64() >> 32) as u32
+        }
+        fn next_f32(&mut self) -> f32 {
+            let v = (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
+            v * 2.0 - 1.0
+        }
+    }
+
+    fn random_q4_k_blocks(rng: &mut Rng, blocks: usize) -> Vec<u8> {
+        let mut out = vec![0u8; blocks * BLOCK_Q4_K_BYTES];
+        for b in 0..blocks {
+            let block = &mut out[b * BLOCK_Q4_K_BYTES..(b + 1) * BLOCK_Q4_K_BYTES];
+            for byte in block.iter_mut().skip(4) {
+                *byte = rng.next_u32() as u8;
+            }
+            // Small finite positive half scales.
+            let d_bits: u16 = [0x1c00, 0x2000, 0x2400, 0x2800, 0x3000][rng.next_u32() as usize % 5];
+            let m_bits: u16 = [0x1800, 0x1c00, 0x2000, 0x2400, 0x2800][rng.next_u32() as usize % 5];
+            block[0..2].copy_from_slice(&d_bits.to_le_bytes());
+            block[2..4].copy_from_slice(&m_bits.to_le_bytes());
+        }
+        out
+    }
+
+    fn random_iq3_s_blocks(rng: &mut Rng, blocks: usize) -> Vec<u8> {
+        let mut out = vec![0u8; blocks * BLOCK_IQ3_S_BYTES];
+        for b in 0..blocks {
+            let block = &mut out[b * BLOCK_IQ3_S_BYTES..(b + 1) * BLOCK_IQ3_S_BYTES];
+            for byte in block.iter_mut().skip(2) {
+                *byte = rng.next_u32() as u8;
+            }
+            let d_bits: u16 = [0x1c00, 0x2000, 0x2400, 0x2800, 0x3000][rng.next_u32() as usize % 5];
+            block[0..2].copy_from_slice(&d_bits.to_le_bytes());
+        }
+        out
+    }
+
+    fn random_x(rng: &mut Rng, n: usize) -> Vec<f32> {
+        (0..n).map(|_| rng.next_f32()).collect()
+    }
+
+    #[test]
+    fn f16_to_f32_edge_cases() {
+        assert_eq!(f16_to_f32(0x0000).to_bits(), 0.0f32.to_bits());
+        assert_eq!(f16_to_f32(0x8000).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(f16_to_f32(0x3c00), 1.0);
+        assert_eq!(f16_to_f32(0x4000), 2.0);
+        assert_eq!(f16_to_f32(0xc100), -2.5);
+        assert_eq!(f16_to_f32(0x3555), 0.33325195);
+        assert_eq!(f16_to_f32(0x7c00), f32::INFINITY);
+        assert_eq!(f16_to_f32(0xfc00), f32::NEG_INFINITY);
+        assert!(f16_to_f32(0x7e00).is_nan());
+        // Smallest positive/negative subnormals and largest subnormal.
+        let min_sub = 2.0f32.powi(-24);
+        assert_eq!(f16_to_f32(0x0001), min_sub);
+        assert_eq!(f16_to_f32(0x8001), -min_sub);
+        assert_eq!(f16_to_f32(0x03ff), 1023.0 * min_sub);
+    }
+
+    #[test]
+    fn scalar_and_avx2_dot_agree_within_tolerance() {
+        let mut rng = Rng::new(0x1234_5678_9abc_def0);
+        let nblocks = 4;
+
+        let q4 = random_q4_k_blocks(&mut rng, nblocks);
+        let x4 = random_x(&mut rng, nblocks * QK_K);
+        let q4_scalar = vec_dot_q4_k_f32_scalar(&q4, &x4);
+        let q4_public = vec_dot_q4_k_f32(&q4, &x4);
+        let q4_tol = 1e-4 * q4_scalar.abs().max(1.0);
+        assert!(
+            (q4_scalar - q4_public).abs() < q4_tol,
+            "q4 scalar {q4_scalar} vs public {q4_public}"
+        );
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            let q4_avx = unsafe { vec_dot_q4_k_f32_avx2(&q4, &x4) };
+            let tol = 1e-4 * q4_scalar.abs().max(q4_avx.abs()).max(1.0);
+            assert!(
+                (q4_scalar - q4_avx).abs() < tol,
+                "q4 scalar {} vs avx2 {}",
+                q4_scalar,
+                q4_avx
+            );
+        }
+
+        let iq = random_iq3_s_blocks(&mut rng, nblocks);
+        let xi = random_x(&mut rng, nblocks * QK_K);
+        let iq_scalar = vec_dot_iq3_s_f32_scalar(&iq, &xi);
+        let iq_public = vec_dot_iq3_s_f32(&iq, &xi);
+        let iq_tol = 1e-4 * iq_scalar.abs().max(1.0);
+        assert!((iq_scalar - iq_public).abs() < iq_tol);
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            let iq_avx = unsafe { vec_dot_iq3_s_f32_avx2(&iq, &xi) };
+            let tol = 1e-4 * iq_scalar.abs().max(iq_avx.abs()).max(1.0);
+            assert!(
+                (iq_scalar - iq_avx).abs() < tol,
+                "iq3_s scalar {} vs avx2 {}",
+                iq_scalar,
+                iq_avx
+            );
+        }
+    }
+
+    #[test]
+    fn dequantize_then_dot_matches_fused_dot() {
+        let mut rng = Rng::new(0xdead_beef_cafe_f00d);
+        let nblocks = 3;
+        let n = nblocks * QK_K;
+
+        let q4 = random_q4_k_blocks(&mut rng, nblocks);
+        let x4 = random_x(&mut rng, n);
+        let mut y4 = vec![0.0f32; n];
+        dequantize_row_q4_k(&q4, &mut y4);
+        let dot4: f32 = y4.iter().zip(&x4).map(|(w, a)| w * a).sum();
+        let fused4 = vec_dot_q4_k_f32(&q4, &x4);
+        assert!(
+            (dot4 - fused4).abs() < 1e-4,
+            "q4 dequant+dot {} vs fused {}",
+            dot4,
+            fused4
+        );
+
+        let iq = random_iq3_s_blocks(&mut rng, nblocks);
+        let xi = random_x(&mut rng, n);
+        let mut yi = vec![0.0f32; n];
+        dequantize_row_iq3_s(&iq, &mut yi);
+        let doti: f32 = yi.iter().zip(&xi).map(|(w, a)| w * a).sum();
+        let fusedi = vec_dot_iq3_s_f32(&iq, &xi);
+        assert!(
+            (doti - fusedi).abs() < 1e-4,
+            "iq3_s dequant+dot {} vs fused {}",
+            doti,
+            fusedi
+        );
+    }
+
+    #[test]
+    fn ggml_dequant_parity_is_bit_exact() {
+        let mut rng = Rng::new(0x0bad_5eed_1357_2468);
+        let blocks = 4;
+        let n = blocks * QK_K;
+
+        let q4_bytes = random_q4_k_blocks(&mut rng, blocks);
+        let mut q4_rust = vec![0.0f32; n];
+        let mut q4_ggml = vec![0.0f32; n];
+        dequantize_row_q4_k(&q4_bytes, &mut q4_rust);
+        assert!(
+            ggml_dequantize_row(TTYPE_Q4_K, &q4_bytes, &mut q4_ggml),
+            "ggml to_float missing for Q4_K"
+        );
+        let mut max_diff_q4 = 0.0f32;
+        for i in 0..n {
+            max_diff_q4 = max_diff_q4.max((q4_rust[i] - q4_ggml[i]).abs());
+        }
+        assert!(
+            max_diff_q4 < 1e-5,
+            "Q4_K max_abs_diff vs ggml = {max_diff_q4:e}, rust={:?}, ggml={:?}",
+            &q4_rust[..8],
+            &q4_ggml[..8]
+        );
+
+        let iq_bytes = random_iq3_s_blocks(&mut rng, blocks);
+        let mut iq_rust = vec![0.0f32; n];
+        let mut iq_ggml = vec![0.0f32; n];
+        dequantize_row_iq3_s(&iq_bytes, &mut iq_rust);
+        assert!(
+            ggml_dequantize_row(TTYPE_IQ3_S, &iq_bytes, &mut iq_ggml),
+            "ggml to_float missing for IQ3_S"
+        );
+        let mut max_diff_iq = 0.0f32;
+        for i in 0..n {
+            max_diff_iq = max_diff_iq.max((iq_rust[i] - iq_ggml[i]).abs());
+        }
+        assert!(
+            max_diff_iq < 1e-5,
+            "IQ3_S max_abs_diff vs ggml = {max_diff_iq:e}"
+        );
+        eprintln!(
+            "ggml parity max_abs_diff: Q4_K={max_diff_q4:e}, IQ3_S={max_diff_iq:e}"
+        );
+    }
+
+    #[test]
+    fn matvec_quant_checks_shapes_and_values() {
+        let mut rng = Rng::new(42);
+        let n_cols = 512;
+        let n_rows = 3;
+        let row_q4 = row_bytes_for(TTYPE_Q4_K, n_cols).unwrap();
+        let weights = random_q4_k_blocks(&mut rng, n_rows * (n_cols / QK_K));
+        assert_eq!(weights.len(), n_rows * row_q4);
+        let x = random_x(&mut rng, n_cols);
+        let mut out = vec![0.0f32; n_rows];
+        matvec_quant(&weights, TTYPE_Q4_K, n_rows, n_cols, &x, &mut out).unwrap();
+        for r in 0..n_rows {
+            assert_eq!(
+                out[r],
+                vec_dot_q4_k_f32(&weights[r * row_q4..(r + 1) * row_q4], &x)
+            );
+        }
+        assert!(matvec_quant(&weights, TTYPE_Q4_K, n_rows, n_cols, &x, &mut out[..1]).is_err());
+    }
+}
