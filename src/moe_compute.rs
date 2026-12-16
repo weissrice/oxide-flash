@@ -1352,6 +1352,9 @@ pub struct OxfLiveMoeBackend {
     pub sqes: u64,
     pub calls: u64,
     pub tokens_processed: u64,
+    pub drop_miss_weight: f32,
+    pub dropped_tail_misses: u64,
+    pub total_routed_slots: u64,
 }
 
 impl OxfLiveMoeBackend {
@@ -1360,6 +1363,7 @@ impl OxfLiveMoeBackend {
         oxf_path: &Path,
         cache_mb: usize,
         threads: usize,
+        drop_miss_weight: f32,
     ) -> Result<Self> {
         let oxf = OxfFile::open_header(oxf_path)
             .with_context(|| format!("failed to open .oxf header {}", oxf_path.display()))?;
@@ -1385,6 +1389,9 @@ impl OxfLiveMoeBackend {
             sqes: 0,
             calls: 0,
             tokens_processed: 0,
+            drop_miss_weight,
+            dropped_tail_misses: 0,
+            total_routed_slots: 0,
         })
     }
 
@@ -1428,21 +1435,45 @@ impl OxfLiveMoeBackend {
             let w_tok = &weights[t * n_used..(t + 1) * n_used];
 
             let mut active_keys: Vec<ExpertKey> = Vec::with_capacity(n_used);
+            let mut active_weights: Vec<f32> = Vec::with_capacity(n_used);
             let mut staged: Vec<(ExpertKey, AlignedBuf, usize, u64, usize)> = Vec::new();
             let mut uncached_fallback: Vec<(ExpertKey, AlignedBuf, usize)> = Vec::new();
 
-            for &raw_id in ids_tok {
+            // Keep at least 1 expert (the strongest) even if drop_miss_weight is aggressive.
+            let mut best_idx = 0usize;
+            for (i, &w) in w_tok.iter().enumerate() {
+                if w > w_tok[best_idx] {
+                    best_idx = i;
+                }
+            }
+
+            let mut dropped_any = false;
+            for (k_idx, &raw_id) in ids_tok.iter().enumerate() {
                 if raw_id < 0 {
                     continue;
                 }
+                self.total_routed_slots += 1;
                 let key = ExpertKey {
                     layer,
                     expert: raw_id as u32,
                 };
-                active_keys.push(key);
+                let w = w_tok[k_idx];
                 if self.cache.get_slice(&key).is_some() {
+                    active_keys.push(key);
+                    active_weights.push(w);
                     continue;
                 }
+                // Cache-Aware Elastic Top-K: drop weak tail experts that are SSD misses.
+                if self.drop_miss_weight > 0.0
+                    && k_idx != best_idx
+                    && w < self.drop_miss_weight
+                {
+                    self.dropped_tail_misses += 1;
+                    dropped_any = true;
+                    continue;
+                }
+                active_keys.push(key);
+                active_weights.push(w);
                 // Avoid duplicate reads if same expert appears twice
                 if staged.iter().any(|(k, _, _, _, _)| *k == key) {
                     continue;
@@ -1456,6 +1487,16 @@ impl OxfLiveMoeBackend {
                 let read_len = slot.padded_len as usize;
                 let buf = self.cache.checkout_slot(read_len)?;
                 staged.push((key, buf, payload_len, slot.offset, read_len));
+            }
+
+            if dropped_any {
+                let w_sum: f32 = active_weights.iter().sum();
+                if w_sum > 1e-8 {
+                    let inv = 1.0 / w_sum;
+                    for w in &mut active_weights {
+                        *w *= inv;
+                    }
+                }
             }
 
             if !staged.is_empty() {
@@ -1490,20 +1531,14 @@ impl OxfLiveMoeBackend {
             }
 
             let comp_t0 = Instant::now();
-            let mut entries: Vec<ExpertInput> = Vec::with_capacity(n_used);
-            for (k_idx, &raw_id) in ids_tok.iter().enumerate() {
-                if raw_id < 0 {
-                    continue;
-                }
-                let key = ExpertKey {
-                    layer,
-                    expert: raw_id as u32,
-                };
+            let mut entries: Vec<ExpertInput> = Vec::with_capacity(active_keys.len());
+            for (idx, &key) in active_keys.iter().enumerate() {
+                let w = active_weights[idx];
                 if let Some(slice) = self.cache.peek_slice(&key) {
                     entries.push(ExpertInput {
                         addr: slice.as_ptr() as usize,
                         len: slice.len(),
-                        weight: w_tok[k_idx],
+                        weight: w,
                     });
                 } else if let Some((_, buf, payload_len)) =
                     uncached_fallback.iter().find(|(k, _, _)| *k == key)
@@ -1511,7 +1546,7 @@ impl OxfLiveMoeBackend {
                     entries.push(ExpertInput {
                         addr: buf.as_slice().as_ptr() as usize,
                         len: *payload_len,
-                        weight: w_tok[k_idx],
+                        weight: w,
                     });
                 }
             }

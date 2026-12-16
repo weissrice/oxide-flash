@@ -89,6 +89,9 @@ enum Commands {
         /// Stream overflow MoE layers directly from a packed .oxf file using pure-Rust AVX2+FMA compute
         #[arg(long, value_name = "PATH")]
         oxf: Option<PathBuf>,
+        /// Cache-Aware Elastic Top-K: drop SSD-miss tail experts with normalized weight below this threshold (0 = off)
+        #[arg(long, default_value_t = 0.0)]
+        drop_miss_weight: f32,
     },
     /// Pack routed experts into a page-aligned .oxf file
     Pack {
@@ -250,6 +253,7 @@ fn main() -> Result<()> {
             profile,
             save_profile,
             oxf,
+            drop_miss_weight,
         } => {
             let params = engine::InferenceParams {
                 prompt,
@@ -265,6 +269,7 @@ fn main() -> Result<()> {
                 profile,
                 save_profile,
                 oxf,
+                drop_miss_weight,
             };
             engine::run_inference(&model, &params)
         }

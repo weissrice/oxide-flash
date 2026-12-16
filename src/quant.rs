@@ -557,6 +557,174 @@ pub unsafe fn vec_dot_iq3_s_f32_avx2(row_bytes: &[u8], x: &[f32]) -> f32 {
     hsum256_ps(acc)
 }
 
+/// Quantized activation block (256 weights -> 256 i8 + f32 scale) for fast AVX2
+/// integer dot products (`_mm256_maddubs_epi16` + `_mm256_madd_epi16`).
+#[derive(Clone, Copy)]
+pub struct BlockQ8K {
+    pub d: f32,
+    pub qs: [i8; QK_K],
+}
+
+pub fn quantize_row_q8_k(x: &[f32], dst: &mut Vec<BlockQ8K>) {
+    assert_eq!(x.len() % QK_K, 0);
+    let nb = x.len() / QK_K;
+    dst.clear();
+    dst.reserve(nb);
+    for b in 0..nb {
+        let slice = &x[b * QK_K..(b + 1) * QK_K];
+        let mut amax = 0.0f32;
+        for &v in slice {
+            let a = v.abs();
+            if a > amax {
+                amax = a;
+            }
+        }
+        if amax == 0.0 {
+            dst.push(BlockQ8K {
+                d: 0.0,
+                qs: [0i8; QK_K],
+            });
+            continue;
+        }
+        let inv = 127.0 / amax;
+        let mut qs = [0i8; QK_K];
+        for (i, &v) in slice.iter().enumerate() {
+            // Clamp to -127..=127 so `-(-128)` never overflows in `_mm256_sign_epi8`.
+            qs[i] = (v * inv).round().clamp(-127.0, 127.0) as i8;
+        }
+        dst.push(BlockQ8K {
+            d: amax / 127.0,
+            qs,
+        });
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn hsum256_epi32(v: std::arch::x86_64::__m256i) -> i32 {
+    use std::arch::x86_64::*;
+    let hi = _mm256_extracti128_si256(v, 1);
+    let lo = _mm256_castsi256_si128(v);
+    let sum128 = _mm_add_epi32(lo, hi);
+    let sum64 = _mm_add_epi32(sum128, _mm_srli_si128(sum128, 8));
+    let sum32 = _mm_add_epi32(sum64, _mm_srli_si128(sum64, 4));
+    _mm_cvtsi128_si32(sum32)
+}
+
+/// High-throughput AVX2 int8 dot product for `IQ3_S` x `Q8_K`:
+/// processes 32 weights per iteration using `_mm256_maddubs_epi16` +
+/// `_mm256_madd_epi16` with zero float math inside the sub-block loop.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub unsafe fn vec_dot_iq3_s_q8_k_avx2(row_bytes: &[u8], x_q8: &[BlockQ8K]) -> f32 {
+    use std::arch::x86_64::*;
+
+    debug_assert_eq!(row_bytes.len(), x_q8.len() * BLOCK_IQ3_S_BYTES);
+    let nb = x_q8.len();
+
+    let bit_mask = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
+    let ones_8 = _mm256_set1_epi8(1);
+    let ones_16 = _mm256_set1_epi16(1);
+    let mut total = 0.0f32;
+
+    for b in 0..nb {
+        let block = row_bytes.as_ptr().add(b * BLOCK_IQ3_S_BYTES);
+        let xq = x_q8.get_unchecked(b);
+        let d_x = xq.d;
+        if d_x == 0.0 {
+            continue;
+        }
+        let d_w = load_f16(std::slice::from_raw_parts(block, 2));
+        if d_w == 0.0 {
+            continue;
+        }
+
+        let qs = block.add(2);
+        let qh = block.add(66);
+        let signs = block.add(74);
+        let scales = block.add(106);
+        let x_ptr = xq.qs.as_ptr();
+
+        let mut qs_off = 0usize;
+        let mut qh_off = 0usize;
+        let mut signs_off = 0usize;
+        let mut o = 0usize;
+        let mut block_acc = _mm256_setzero_si256();
+
+        for ib32 in 0..4usize {
+            let sc = *scales.add(ib32);
+            let sc1 = 1 + 2 * (sc & 0x0f) as i32;
+            let sc2 = 1 + 2 * (sc >> 4) as i32;
+
+            // Sub-block 0 (32 weights)
+            let qh0 = *qh.add(qh_off) as usize;
+            let q_u8_0 = _mm256_setr_epi32(
+                *IQ3S_GRID.get_unchecked(*qs.add(qs_off) as usize | ((qh0 << 8) & 256)) as i32,
+                *IQ3S_GRID.get_unchecked(*qs.add(qs_off + 1) as usize | ((qh0 << 7) & 256)) as i32,
+                *IQ3S_GRID.get_unchecked(*qs.add(qs_off + 2) as usize | ((qh0 << 6) & 256)) as i32,
+                *IQ3S_GRID.get_unchecked(*qs.add(qs_off + 3) as usize | ((qh0 << 5) & 256)) as i32,
+                *IQ3S_GRID.get_unchecked(*qs.add(qs_off + 4) as usize | ((qh0 << 4) & 256)) as i32,
+                *IQ3S_GRID.get_unchecked(*qs.add(qs_off + 5) as usize | ((qh0 << 3) & 256)) as i32,
+                *IQ3S_GRID.get_unchecked(*qs.add(qs_off + 6) as usize | ((qh0 << 2) & 256)) as i32,
+                *IQ3S_GRID.get_unchecked(*qs.add(qs_off + 7) as usize | ((qh0 << 1) & 256)) as i32,
+            );
+            let s0_vec = _mm256_setr_epi64x(
+                (*signs.add(signs_off) as u64).wrapping_mul(0x0101_0101_0101_0101u64) as i64,
+                (*signs.add(signs_off + 1) as u64).wrapping_mul(0x0101_0101_0101_0101u64) as i64,
+                (*signs.add(signs_off + 2) as u64).wrapping_mul(0x0101_0101_0101_0101u64) as i64,
+                (*signs.add(signs_off + 3) as u64).wrapping_mul(0x0101_0101_0101_0101u64) as i64,
+            );
+            let is_neg0 = _mm256_cmpeq_epi8(_mm256_and_si256(s0_vec, bit_mask), bit_mask);
+            let sign0 = _mm256_or_si256(is_neg0, ones_8);
+            let x0 = _mm256_loadu_si256(x_ptr.add(o) as *const __m256i);
+            let x0_signed = _mm256_sign_epi8(x0, sign0);
+            let prod0 = _mm256_maddubs_epi16(q_u8_0, x0_signed);
+            let sum0 = _mm256_madd_epi16(prod0, ones_16);
+            block_acc = _mm256_add_epi32(block_acc, _mm256_mullo_epi32(sum0, _mm256_set1_epi32(sc1)));
+
+            qs_off += 8;
+            signs_off += 4;
+            o += 32;
+
+            // Sub-block 1 (32 weights)
+            let qh1 = *qh.add(qh_off + 1) as usize;
+            let q_u8_1 = _mm256_setr_epi32(
+                *IQ3S_GRID.get_unchecked(*qs.add(qs_off) as usize | ((qh1 << 8) & 256)) as i32,
+                *IQ3S_GRID.get_unchecked(*qs.add(qs_off + 1) as usize | ((qh1 << 7) & 256)) as i32,
+                *IQ3S_GRID.get_unchecked(*qs.add(qs_off + 2) as usize | ((qh1 << 6) & 256)) as i32,
+                *IQ3S_GRID.get_unchecked(*qs.add(qs_off + 3) as usize | ((qh1 << 5) & 256)) as i32,
+                *IQ3S_GRID.get_unchecked(*qs.add(qs_off + 4) as usize | ((qh1 << 4) & 256)) as i32,
+                *IQ3S_GRID.get_unchecked(*qs.add(qs_off + 5) as usize | ((qh1 << 3) & 256)) as i32,
+                *IQ3S_GRID.get_unchecked(*qs.add(qs_off + 6) as usize | ((qh1 << 2) & 256)) as i32,
+                *IQ3S_GRID.get_unchecked(*qs.add(qs_off + 7) as usize | ((qh1 << 1) & 256)) as i32,
+            );
+            let s1_vec = _mm256_setr_epi64x(
+                (*signs.add(signs_off) as u64).wrapping_mul(0x0101_0101_0101_0101u64) as i64,
+                (*signs.add(signs_off + 1) as u64).wrapping_mul(0x0101_0101_0101_0101u64) as i64,
+                (*signs.add(signs_off + 2) as u64).wrapping_mul(0x0101_0101_0101_0101u64) as i64,
+                (*signs.add(signs_off + 3) as u64).wrapping_mul(0x0101_0101_0101_0101u64) as i64,
+            );
+            let is_neg1 = _mm256_cmpeq_epi8(_mm256_and_si256(s1_vec, bit_mask), bit_mask);
+            let sign1 = _mm256_or_si256(is_neg1, ones_8);
+            let x1 = _mm256_loadu_si256(x_ptr.add(o) as *const __m256i);
+            let x1_signed = _mm256_sign_epi8(x1, sign1);
+            let prod1 = _mm256_maddubs_epi16(q_u8_1, x1_signed);
+            let sum1 = _mm256_madd_epi16(prod1, ones_16);
+            block_acc = _mm256_add_epi32(block_acc, _mm256_mullo_epi32(sum1, _mm256_set1_epi32(sc2)));
+
+            qh_off += 2;
+            qs_off += 8;
+            signs_off += 4;
+            o += 32;
+        }
+
+        total += d_w * d_x * (hsum256_epi32(block_acc) as f32);
+    }
+
+    total
+}
+
 pub fn vec_dot_q4_k_f32(row_bytes: &[u8], x: &[f32]) -> f32 {
     assert_eq!(row_bytes.len() % BLOCK_Q4_K_BYTES, 0);
     let nb = row_bytes.len() / BLOCK_Q4_K_BYTES;
@@ -629,6 +797,17 @@ pub fn matvec_quant(
             "matvec weight buffer too small: need {needed} bytes, got {}",
             weight_bytes.len()
         );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if ttype == TTYPE_IQ3_S && is_x86_feature_detected!("avx2") {
+        let mut x_q8 = Vec::with_capacity(n_cols / QK_K);
+        quantize_row_q8_k(x, &mut x_q8);
+        for row in 0..n_rows {
+            let row_slice = &weight_bytes[row * row_bytes..(row + 1) * row_bytes];
+            out[row] = unsafe { vec_dot_iq3_s_q8_k_avx2(row_slice, &x_q8) };
+        }
+        return Ok(());
     }
 
     for row in 0..n_rows {

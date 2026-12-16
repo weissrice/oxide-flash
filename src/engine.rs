@@ -576,6 +576,7 @@ pub struct InferenceParams {
     pub profile: bool,
     pub save_profile: Option<PathBuf>,
     pub oxf: Option<PathBuf>,
+    pub drop_miss_weight: f32,
 }
 
 pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
@@ -596,6 +597,7 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
                 oxf_path,
                 params.cache_mb,
                 params.threads.max(1) as usize,
+                params.drop_miss_weight,
             )
             .with_context(|| format!("failed to open .oxf backend {}", oxf_path.display()))?,
         )
@@ -790,6 +792,17 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
             oxf.compute_time.as_secs_f64() * 1000.0,
             oxf.calls
         );
+        if oxf.drop_miss_weight > 0.0 {
+            let drop_pct = if oxf.total_routed_slots > 0 {
+                oxf.dropped_tail_misses as f64 * 100.0 / oxf.total_routed_slots as f64
+            } else {
+                0.0
+            };
+            println!(
+                "  elastic top-k (drop_miss_weight={:.3}): dropped {} / {} slots ({:.2}%)",
+                oxf.drop_miss_weight, oxf.dropped_tail_misses, oxf.total_routed_slots, drop_pct
+            );
+        }
     } else {
         println!(
             "  MoE cache: {:.1}% hit ({} hits, {} misses), {} evictions, {:.1} MiB used / {} MiB budget, estimated NVMe read: {:.2} MiB",
