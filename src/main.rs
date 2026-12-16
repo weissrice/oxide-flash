@@ -67,6 +67,9 @@ enum Commands {
         /// Cache-aware router logit nudge
         #[arg(long, default_value_t = 0.0)]
         beta: f32,
+        /// Scale-invariant relative router nudge (fraction of k-th expert probability, works across any expert count)
+        #[arg(long, default_value_t = 0.0)]
+        beta_rel: f32,
         /// Number of CPU threads
         #[arg(long, default_value_t = 6)]
         threads: i32,
@@ -94,9 +97,9 @@ enum Commands {
         /// Cache-Aware Elastic Top-K: drop SSD-miss tail experts with normalized weight below this threshold (0 = off)
         #[arg(long, default_value_t = 0.0)]
         drop_miss_weight: f32,
-        /// Tier-1 GPU VRAM expert cache budget in MiB for fused CUDA IQ3_S/Q4_K SwiGLU execution (0 = pure-Rust CPU AVX2)
-        #[arg(long, default_value_t = 0)]
-        vram_cache_mb: usize,
+        /// Tier-1 GPU VRAM expert cache budget in MiB or 'auto' (0 = pure-Rust CPU AVX2)
+        #[arg(long, default_value = "0")]
+        vram_cache_mb: engine::VramCacheBudget,
         /// Pre-warm Tier-1 VRAM and Tier-2 RAM caches at startup using a co-activation profile (.prof)
         #[arg(long, value_name = "PATH")]
         prewarm_profile: Option<PathBuf>,
@@ -126,15 +129,18 @@ enum Commands {
         /// Pre-warm Tier-1 VRAM and Tier-2 RAM caches at startup using a co-activation profile (.prof)
         #[arg(long, value_name = "PATH")]
         prewarm_profile: Option<PathBuf>,
-        /// Tier-1 GPU VRAM expert cache budget in MiB for fused CUDA IQ3_S/Q4_K SwiGLU execution (0 = pure-Rust CPU AVX2)
-        #[arg(long, default_value_t = 0)]
-        vram_cache_mb: usize,
+        /// Tier-1 GPU VRAM expert cache budget in MiB or 'auto' (0 = pure-Rust CPU AVX2)
+        #[arg(long, default_value = "0")]
+        vram_cache_mb: engine::VramCacheBudget,
         /// Expert cache size in MiB
         #[arg(long, default_value_t = 256)]
         cache_mb: usize,
         /// Cache-aware router logit nudge
         #[arg(long, default_value_t = 0.0)]
         beta: f32,
+        /// Scale-invariant relative router nudge (fraction of k-th expert probability, works across any expert count)
+        #[arg(long, default_value_t = 0.0)]
+        beta_rel: f32,
         /// Cache-Aware Elastic Top-K: drop SSD-miss tail experts with normalized weight below this threshold (0 = off)
         #[arg(long, default_value_t = 0.0)]
         drop_miss_weight: f32,
@@ -307,6 +313,7 @@ fn main() -> Result<()> {
             cpu_layers,
             cache_mb,
             beta,
+            beta_rel,
             threads,
             n_ctx,
             ssd_stream,
@@ -327,6 +334,7 @@ fn main() -> Result<()> {
                 cpu_layers,
                 cache_mb,
                 beta,
+                beta_rel,
                 threads,
                 n_ctx,
                 ssd_stream,
@@ -353,6 +361,7 @@ fn main() -> Result<()> {
             vram_cache_mb,
             cache_mb,
             beta,
+            beta_rel,
             drop_miss_weight,
             threads,
             n_ctx,
@@ -362,6 +371,7 @@ fn main() -> Result<()> {
                 cpu_layers,
                 cache_mb,
                 beta,
+                beta_rel,
                 threads,
                 n_ctx,
                 ssd_stream: false,

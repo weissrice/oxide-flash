@@ -83,6 +83,7 @@ struct OxideEngine {
     std::unordered_set<const void *> seen_tensors;
     int32_t external_moe_first_layer = -1;
     int32_t mtp_drafts = 0;
+    std::vector<llama_token> last_tokens;
 };
 
 static bool oxide_parse_expert_tensor_name(const char * name, int32_t & layer, int32_t & kind) {
@@ -850,11 +851,6 @@ extern "C" int32_t oxide_engine_generate_sampled(OxideEngine * eng,
     };
 
     try {
-        llama_kv_cache_clear(eng->ctx);
-        if (eng->ctx_mtp) {
-            llama_kv_cache_clear(eng->ctx_mtp);
-        }
-
         const int32_t prompt_len = static_cast<int32_t>(std::strlen(prompt));
         std::vector<llama_token> tokens(static_cast<size_t>(prompt_len) + 8);
         int32_t n_prompt = llama_tokenize(eng->model, prompt, prompt_len,
@@ -876,16 +872,39 @@ extern "C" int32_t oxide_engine_generate_sampled(OxideEngine * eng,
             return -4;
         }
 
+        // Multi-turn KV prefix reuse: keep the longest common prefix in the KV cache
+        // (capped at n_prompt - 1 so we always decode >= 1 token to obtain logits).
+        int32_t n_common = 0;
+        const int32_t max_common = std::min<int32_t>(
+            n_prompt - 1, static_cast<int32_t>(eng->last_tokens.size()));
+        while (n_common < max_common &&
+               tokens[static_cast<size_t>(n_common)] == eng->last_tokens[static_cast<size_t>(n_common)]) {
+            ++n_common;
+        }
+        if (n_common > 0 && llama_kv_cache_seq_rm(eng->ctx, 0, n_common, -1)) {
+            if (eng->ctx_mtp) {
+                llama_kv_cache_clear(eng->ctx_mtp);
+            }
+        } else {
+            n_common = 0;
+            llama_kv_cache_clear(eng->ctx);
+            if (eng->ctx_mtp) {
+                llama_kv_cache_clear(eng->ctx_mtp);
+            }
+        }
+        eng->last_tokens.clear();
+
         const int32_t max_batch = std::max<int32_t>(1, std::min<int32_t>(128, n_ctx));
         llama_batch batch = llama_batch_init(max_batch, 0, 1);
 
         auto pp_start = std::chrono::steady_clock::now();
-        int32_t pos = 0;
+        int32_t pos = n_common;
+        const int32_t n_prompt_eval = n_prompt - n_common;
         while (pos < n_prompt) {
             if (cancelled()) {
                 auto pp_end = std::chrono::steady_clock::now();
                 llama_batch_free(batch);
-                write_stats(n_prompt, 0,
+                write_stats(n_prompt_eval, 0,
                             std::chrono::duration<double, std::milli>(pp_end - pp_start).count(),
                             0.0);
                 return 0;
@@ -1055,6 +1074,9 @@ extern "C" int32_t oxide_engine_generate_sampled(OxideEngine * eng,
             return true;
         };
 
+        std::vector<llama_token> decoded_tokens = tokens;
+        decoded_tokens.reserve(static_cast<size_t>(n_prompt + std::max<int32_t>(0, max_tokens)));
+
         auto tg_start = std::chrono::steady_clock::now();
         for (int32_t i = 0; i < max_tokens; ++i) {
             if (cancelled()) {
@@ -1081,6 +1103,7 @@ extern "C" int32_t oxide_engine_generate_sampled(OxideEngine * eng,
                 llama_batch_free(batch);
                 return -6;
             }
+            decoded_tokens.push_back(cur);
             logits = llama_get_logits_ith(eng->ctx, -1);
             if (!logits) {
                 llama_batch_free(batch);
@@ -1090,8 +1113,11 @@ extern "C" int32_t oxide_engine_generate_sampled(OxideEngine * eng,
         }
         auto tg_end = std::chrono::steady_clock::now();
 
+        if (!cancelled()) {
+            eng->last_tokens = std::move(decoded_tokens);
+        }
         llama_batch_free(batch);
-        write_stats(n_prompt, n_gen, pp_ms,
+        write_stats(n_prompt_eval, n_gen, pp_ms,
                     std::chrono::duration<double, std::milli>(tg_end - tg_start).count());
         return 0;
     } catch (...) {

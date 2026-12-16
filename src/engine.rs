@@ -510,6 +510,11 @@ extern "C" fn on_external_moe_cb(
     let ids_slice = unsafe { std::slice::from_raw_parts(topk_ids, k * nt) };
     let probs_slice = unsafe { std::slice::from_raw_parts(weights, n_expert * nt) };
     let out_slice = unsafe { std::slice::from_raw_parts_mut(out, h * nt) };
+    if ctrl.profile {
+        for t in 0..nt {
+            ctrl.profiler.record(layer as u32, &ids_slice[t * k..(t + 1) * k]);
+        }
+    }
     match backend.forward_layer(
         layer as u32,
         x_slice,
@@ -604,12 +609,50 @@ pub fn parse_proc_io(io: &str) -> (u64, u64) {
     (read_bytes, rchar)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VramCacheBudget {
+    Disabled,
+    FixedMb(usize),
+    Auto,
+}
+
+impl std::str::FromStr for VramCacheBudget {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            Ok(Self::Auto)
+        } else {
+            let mb: usize = trimmed
+                .parse()
+                .map_err(|_| format!("invalid --vram-cache-mb '{s}': expected integer MiB or 'auto'"))?;
+            if mb == 0 {
+                Ok(Self::Disabled)
+            } else {
+                Ok(Self::FixedMb(mb))
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for VramCacheBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Disabled => write!(f, "0"),
+            Self::FixedMb(mb) => write!(f, "{mb}"),
+            Self::Auto => write!(f, "auto"),
+        }
+    }
+}
+
 pub struct InferenceParams {
     pub prompt: String,
     pub max_tokens: i32,
     pub cpu_layers: u32,
     pub cache_mb: usize,
     pub beta: f32,
+    pub beta_rel: f32,
     pub threads: i32,
     pub n_ctx: i32,
     pub ssd_stream: bool,
@@ -619,7 +662,7 @@ pub struct InferenceParams {
     pub save_profile: Option<PathBuf>,
     pub oxf: Option<PathBuf>,
     pub drop_miss_weight: f32,
-    pub vram_cache_mb: usize,
+    pub vram_cache_mb: VramCacheBudget,
     pub prewarm_profile: Option<PathBuf>,
     pub mtp_drafts: i32,
     pub lora: Option<PathBuf>,
@@ -631,6 +674,7 @@ pub struct RunParams {
     pub cpu_layers: u32,
     pub cache_mb: usize,
     pub beta: f32,
+    pub beta_rel: f32,
     pub threads: i32,
     pub n_ctx: i32,
     pub ssd_stream: bool,
@@ -640,7 +684,7 @@ pub struct RunParams {
     pub save_profile: Option<PathBuf>,
     pub oxf: Option<PathBuf>,
     pub drop_miss_weight: f32,
-    pub vram_cache_mb: usize,
+    pub vram_cache_mb: VramCacheBudget,
     pub prewarm_profile: Option<PathBuf>,
     pub mtp_drafts: i32,
     pub lora: Option<PathBuf>,
@@ -652,6 +696,7 @@ impl RunParams {
             cpu_layers: params.cpu_layers,
             cache_mb: params.cache_mb,
             beta: params.beta,
+            beta_rel: params.beta_rel,
             threads: params.threads,
             n_ctx: params.n_ctx,
             ssd_stream: params.ssd_stream,
@@ -849,19 +894,10 @@ impl LoadedEngine {
                 params.cache_mb,
                 params.threads.max(1) as usize,
                 params.drop_miss_weight,
-                params.vram_cache_mb,
+                0,
             )
             .with_context(|| format!("failed to open .oxf backend {}", oxf_path.display()))?;
-            if let Some(ref prof_path) = params.prewarm_profile {
-                let (v_loaded, r_loaded, ms) = backend.prewarm_from_profile(prof_path)?;
-                println!(
-                    "  prewarm: {} VRAM + {} RAM hot experts loaded from {} in {:.1} ms",
-                    v_loaded,
-                    r_loaded,
-                    prof_path.display(),
-                    ms
-                );
-            }
+            backend.beta_rel = params.beta_rel;
             Some(backend)
         } else {
             None
@@ -953,6 +989,42 @@ impl LoadedEngine {
         };
         if engine.is_null() {
             bail!("failed to initialize llama engine for {}", path.display());
+        }
+
+        // Allocate Tier-1 VRAM expert cache AFTER the base model + KV cache + LoRA
+        // are resident in GPU VRAM so `auto` sees exact remaining free VRAM.
+        if let Some(ref mut backend) = controller.oxf_backend {
+            let target_mb = match params.vram_cache_mb {
+                VramCacheBudget::Disabled => 0,
+                VramCacheBudget::FixedMb(mb) => mb,
+                VramCacheBudget::Auto => {
+                    let free_bytes = crate::cuda_moe::cuda_free_vram_bytes();
+                    let free_mb = free_bytes / (1024 * 1024);
+                    let headroom_mb = if params.mtp_drafts > 0 { 512 } else { 320 };
+                    let auto_mb = free_mb.saturating_sub(headroom_mb);
+                    auto_mb
+                }
+            };
+            if target_mb > 0 {
+                let slots = backend.init_vram(target_mb)?;
+                if params.vram_cache_mb == VramCacheBudget::Auto {
+                    let free_mb = crate::cuda_moe::cuda_free_vram_bytes() / (1024 * 1024);
+                    println!(
+                        "  auto VRAM cache: {} MiB ({} slots, {} MiB free remaining)",
+                        target_mb, slots, free_mb
+                    );
+                }
+            }
+            if let Some(ref prof_path) = params.prewarm_profile {
+                let (v_loaded, r_loaded, ms) = backend.prewarm_from_profile(prof_path)?;
+                println!(
+                    "  prewarm: {} VRAM + {} RAM hot experts loaded from {} in {:.1} ms",
+                    v_loaded,
+                    r_loaded,
+                    prof_path.display(),
+                    ms
+                );
+            }
         }
 
         Ok(Self {

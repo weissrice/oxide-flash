@@ -1995,8 +1995,15 @@ pub struct OxfLiveMoeBackend {
     pub cache: AlignedExpertCache,
     pub vram: Option<VramExpertPool>,
     cache_bytes: usize,
+    max_expert_bytes: usize,
+    max_hidden: usize,
+    max_inter: usize,
     geoms: HashMap<u32, MoeGeometry>,
     pool: MoeThreadPool,
+    /// Persistent TinyLFU frequency table (`num_layers * expert_count`, ~20 KB)
+    /// that survives RAM cache eviction so genuinely hot experts earn VRAM admission.
+    expert_freq: Vec<u16>,
+    freq_routes: u64,
     /// Previous token's selected experts per layer, used for non-blocking
     /// cross-layer `io_uring` lookahead prefetch during decode.
     last_layer_experts: HashMap<u32, Vec<u32>>,
@@ -2008,6 +2015,7 @@ pub struct OxfLiveMoeBackend {
     pub calls: u64,
     pub tokens_processed: u64,
     pub drop_miss_weight: f32,
+    pub beta_rel: f32,
     pub dropped_tail_misses: u64,
     pub total_routed_slots: u64,
     pub prefetch_submitted: u64,
@@ -2066,6 +2074,7 @@ impl OxfLiveMoeBackend {
             max_expert_bytes = max_expert_bytes_all;
         }
         let num_layers = oxf.header.num_layers as usize;
+        let expert_count = oxf.header.expert_count as usize;
         let cache_bytes = cache_mb.saturating_mul(1024 * 1024);
         let pool = MoeThreadPool::new(threads.max(1), max_hidden, max_inter);
         let vram = if vram_cache_mb > 0 {
@@ -2084,8 +2093,13 @@ impl OxfLiveMoeBackend {
             cache: AlignedExpertCache::new(cache_bytes),
             vram,
             cache_bytes,
+            max_expert_bytes,
+            max_hidden,
+            max_inter,
             geoms,
             pool,
+            expert_freq: vec![0u16; num_layers.saturating_mul(expert_count)],
+            freq_routes: 0,
             last_layer_experts: HashMap::with_capacity(num_layers),
             inflight_prefetch: None,
             io_time: Duration::ZERO,
@@ -2095,10 +2109,81 @@ impl OxfLiveMoeBackend {
             calls: 0,
             tokens_processed: 0,
             drop_miss_weight,
+            beta_rel: 0.0,
             dropped_tail_misses: 0,
             total_routed_slots: 0,
             prefetch_submitted: 0,
         })
+    }
+
+    /// Initialize (or re-initialize) Tier-1 VRAM expert cache after the base model
+    /// has been loaded into GPU VRAM. Returns the number of allocated VRAM slots.
+    pub fn init_vram(&mut self, vram_cache_mb: usize) -> Result<usize> {
+        if vram_cache_mb == 0 {
+            self.vram = None;
+            return Ok(0);
+        }
+        let pool = VramExpertPool::new(
+            vram_cache_mb,
+            self.max_expert_bytes,
+            self.max_hidden,
+            self.max_inter,
+        )?;
+        let slots = pool.num_slots();
+        self.vram = Some(pool);
+        Ok(slots)
+    }
+
+    #[inline]
+    fn freq_index(&self, key: ExpertKey) -> Option<usize> {
+        let rel_layer = key.layer.checked_sub(self.oxf.header.first_layer)? as usize;
+        let idx = rel_layer * (self.oxf.header.expert_count as usize) + (key.expert as usize);
+        if idx < self.expert_freq.len() {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn record_freq(&mut self, key: ExpertKey) -> u16 {
+        if let Some(idx) = self.freq_index(key) {
+            let v = self.expert_freq[idx].saturating_add(1);
+            self.expert_freq[idx] = v;
+            v
+        } else {
+            1
+        }
+    }
+
+    fn maybe_age_freq(&mut self) {
+        self.freq_routes = self.freq_routes.saturating_add(1);
+        let period = 256u64.saturating_mul((self.oxf.header.num_layers as u64).max(1));
+        if self.freq_routes % period == 0 {
+            for f in &mut self.expert_freq {
+                *f >>= 1;
+            }
+            if let Some(ref mut vram) = self.vram {
+                vram.decay_hits();
+            }
+        }
+    }
+
+    #[inline]
+    fn effective_beta(probs_tok: &[f32], orig_ids: &[i32], beta: f32, beta_rel: f32) -> f32 {
+        if beta_rel <= 0.0 {
+            return beta;
+        }
+        let mut kth_prob = f32::INFINITY;
+        for &id in orig_ids {
+            if id >= 0 && (id as usize) < probs_tok.len() {
+                kth_prob = kth_prob.min(probs_tok[id as usize]);
+            }
+        }
+        if !kth_prob.is_finite() {
+            kth_prob = 0.0;
+        }
+        beta + beta_rel * kth_prob
     }
 
     pub fn is_cached(&self, key: &ExpertKey) -> bool {
@@ -2205,9 +2290,13 @@ impl OxfLiveMoeBackend {
                 // Outlier experts larger than a VRAM slot fall back to the RAM tier.
                 let fits_vram = payload_len <= self.vram.as_ref().map_or(0, |v| v.slot_bytes());
                 if to_vram && fits_vram {
+                    let freq_idx = self.freq_index(key);
                     if let Some(ref mut vram) = self.vram {
-                        let _ = vram.upload_expert(key, &buf.as_slice()[..payload_len], &[], 6)?;
+                        let _ = vram.upload_expert(key, &buf.as_slice()[..payload_len], &[], 3)?;
                         vram_loaded += 1;
+                    }
+                    if let Some(idx) = freq_idx {
+                        self.expert_freq[idx] = self.expert_freq[idx].max(3);
                     }
                     self.cache.recycle(buf);
                 } else {
@@ -2325,7 +2414,8 @@ impl OxfLiveMoeBackend {
 
         let mut nudge_changed = 0u64;
         let mut nudge_total = 0u64;
-        let mut nudged_buf: Vec<f32> = if beta > 0.0 {
+        let use_nudge = beta > 0.0 || self.beta_rel > 0.0;
+        let mut nudged_buf: Vec<f32> = if use_nudge {
             vec![0.0f32; n_expert]
         } else {
             Vec::new()
@@ -2343,14 +2433,15 @@ impl OxfLiveMoeBackend {
 
             let mut selected_ids: Vec<i32> = Vec::with_capacity(n_used);
             let mut norm_weights: Vec<f32> = Vec::with_capacity(n_used);
-            if beta > 0.0 {
+            let eff_beta = Self::effective_beta(probs_tok, orig_ids, beta, self.beta_rel);
+            if eff_beta > 0.0 {
                 nudged_buf.copy_from_slice(probs_tok);
                 for (eid, val) in nudged_buf.iter_mut().enumerate() {
                     let key = ExpertKey {
                         layer,
                         expert: eid as u32,
                     };
-                    let bonus = self.nudge_bonus(&key, beta);
+                    let bonus = self.nudge_bonus(&key, eff_beta);
                     if bonus > 0.0 {
                         *val += bonus;
                     }
@@ -2367,6 +2458,15 @@ impl OxfLiveMoeBackend {
             } else {
                 selected_ids.extend_from_slice(orig_ids);
             }
+            for &id in &selected_ids {
+                if id >= 0 {
+                    self.record_freq(ExpertKey {
+                        layer,
+                        expert: id as u32,
+                    });
+                }
+            }
+            self.maybe_age_freq();
 
             let mut w_sum = 0.0f32;
             for &id in &selected_ids {
@@ -2508,6 +2608,16 @@ impl OxfLiveMoeBackend {
         let mut cpu_per_tok: Vec<Vec<ExpertInput>> = vec![Vec::new(); n_tokens];
 
         {
+            let first_layer = self.oxf.header.first_layer;
+            let expert_count = self.oxf.header.expert_count as usize;
+            let expert_freq = &self.expert_freq;
+            let freq_of = |key: ExpertKey| -> u16 {
+                key.layer
+                    .checked_sub(first_layer)
+                    .and_then(|rl| expert_freq.get(rl as usize * expert_count + key.expert as usize))
+                    .copied()
+                    .unwrap_or(1)
+            };
             let vram = self.vram.as_mut().unwrap();
             for t in 0..n_tokens {
                 for (idx, &key) in tok_keys[t].iter().enumerate() {
@@ -2518,7 +2628,9 @@ impl OxfLiveMoeBackend {
                         vram.vram_hits += 1;
                         continue;
                     }
+                    let freq = freq_of(key);
                     if let Some(slot) = vram.get_slot(&key) {
+                        vram.set_hits(&key, freq);
                         unique_keys.push(key);
                         unique_slots.push(slot);
                         unique_tok_masks.push(1u16 << t);
@@ -2526,15 +2638,16 @@ impl OxfLiveMoeBackend {
                         tw[t] = w;
                         unique_tok_weights.push(tw);
                     } else {
-                        let ram_hits = self.cache.entry_hits(&key);
-                        let promote = match vram.min_unprotected_hits(&all_protected) {
-                            None => true,
-                            Some(min_vram_hits) => ram_hits > min_vram_hits.saturating_add(1),
-                        };
+                        // Prefill TinyLFU admission: avoid flooding VRAM with 1-hit wonders.
+                        let promote = freq >= 2
+                            && match vram.min_unprotected_hits(&all_protected) {
+                                None => true,
+                                Some(min_vram_hits) => freq > min_vram_hits.saturating_add(1),
+                            };
                         if let Some(slice) = self.cache.peek_slice(&key) {
                             if promote && slice.len() <= vram.slot_bytes() {
                                 let slot =
-                                    vram.upload_expert(key, slice, &all_protected, ram_hits)?;
+                                    vram.upload_expert(key, slice, &all_protected, freq)?;
                                 self.cache.remove_and_recycle(&key);
                                 unique_keys.push(key);
                                 unique_slots.push(slot);
@@ -2674,7 +2787,8 @@ impl OxfLiveMoeBackend {
 
         let mut nudge_changed = 0u64;
         let mut nudge_total = 0u64;
-        let mut nudged_buf: Vec<f32> = if beta > 0.0 {
+        let use_nudge = beta > 0.0 || self.beta_rel > 0.0;
+        let mut nudged_buf: Vec<f32> = if use_nudge {
             vec![0.0f32; n_expert]
         } else {
             Vec::new()
@@ -2692,14 +2806,15 @@ impl OxfLiveMoeBackend {
 
             selected_ids.clear();
             norm_weights.clear();
-            if beta > 0.0 {
+            let eff_beta = Self::effective_beta(probs_tok, orig_ids, beta, self.beta_rel);
+            if eff_beta > 0.0 {
                 nudged_buf.copy_from_slice(probs_tok);
                 for (eid, val) in nudged_buf.iter_mut().enumerate() {
                     let key = ExpertKey {
                         layer,
                         expert: eid as u32,
                     };
-                    let bonus = self.nudge_bonus(&key, beta);
+                    let bonus = self.nudge_bonus(&key, eff_beta);
                     if bonus > 0.0 {
                         *val += bonus;
                     }
@@ -2716,6 +2831,15 @@ impl OxfLiveMoeBackend {
             } else {
                 selected_ids.extend_from_slice(orig_ids);
             }
+            for &id in &selected_ids {
+                if id >= 0 {
+                    self.record_freq(ExpertKey {
+                        layer,
+                        expert: id as u32,
+                    });
+                }
+            }
+            self.maybe_age_freq();
 
             let mut w_sum = 0.0f32;
             for &id in &selected_ids {
@@ -2869,20 +2993,33 @@ impl OxfLiveMoeBackend {
                 let mut gpu_weights: Vec<f32> = Vec::with_capacity(active_keys.len());
                 let mut cpu_entries: Vec<ExpertInput> = Vec::with_capacity(active_keys.len());
 
+                let first_layer = self.oxf.header.first_layer;
+                let expert_count = self.oxf.header.expert_count as usize;
+                let expert_freq = &self.expert_freq;
+                let freq_of = |key: ExpertKey| -> u16 {
+                    key.layer
+                        .checked_sub(first_layer)
+                        .and_then(|rl| {
+                            expert_freq.get(rl as usize * expert_count + key.expert as usize)
+                        })
+                        .copied()
+                        .unwrap_or(1)
+                };
                 for (idx, &key) in active_keys.iter().enumerate() {
                     let w = active_weights[idx];
+                    let freq = freq_of(key);
                     if let Some(slot) = vram.get_slot(&key) {
+                        vram.set_hits(&key, freq);
                         gpu_slots.push(slot);
                         gpu_weights.push(w);
                     } else {
-                        let ram_hits = self.cache.entry_hits(&key);
                         let promote = match vram.min_unprotected_hits(&active_keys) {
                             None => true, // Free VRAM slot available -> warm-fill immediately
-                            Some(min_vram_hits) => ram_hits > min_vram_hits.saturating_add(1),
+                            Some(min_vram_hits) => freq > min_vram_hits.saturating_add(1),
                         };
                         if let Some(slice) = self.cache.peek_slice(&key) {
                             if promote && slice.len() <= vram.slot_bytes() {
-                                let slot = vram.upload_expert(key, slice, &active_keys, ram_hits)?;
+                                let slot = vram.upload_expert(key, slice, &active_keys, freq)?;
                                 // Exclusive 2-tier cache: now that `key` lives in Tier-1 VRAM,
                                 // free its duplicate copy from Tier-2 RAM so RAM holds ~400
                                 // additional UNIQUE warm experts (960 MiB effective cache!).
@@ -2950,5 +3087,37 @@ impl OxfLiveMoeBackend {
             }
         }
         Ok((nudge_changed, nudge_total))
+    }
+}
+
+#[cfg(test)]
+mod m15_tests {
+    use super::*;
+
+    #[test]
+    fn effective_beta_scales_with_kth_probability_across_expert_counts() {
+        // 112-expert distribution where k-th prob is 0.08
+        let mut p112 = vec![0.005f32; 112];
+        let ids112 = [0, 1, 2, 3];
+        p112[0] = 0.25;
+        p112[1] = 0.15;
+        p112[2] = 0.10;
+        p112[3] = 0.08;
+        let eb112 = OxfLiveMoeBackend::effective_beta(&p112, &ids112, 0.0, 0.5);
+        assert!((eb112 - 0.04).abs() < 1e-6, "got {eb112}");
+
+        // 256-expert distribution where k-th prob is 0.02 (4x smaller)
+        let mut p256 = vec![0.002f32; 256];
+        let ids256 = [10, 20, 30, 40];
+        p256[10] = 0.08;
+        p256[20] = 0.05;
+        p256[30] = 0.03;
+        p256[40] = 0.02;
+        let eb256 = OxfLiveMoeBackend::effective_beta(&p256, &ids256, 0.0, 0.5);
+        assert!((eb256 - 0.01).abs() < 1e-6, "got {eb256}");
+
+        // Additive with explicit beta
+        let eb_combo = OxfLiveMoeBackend::effective_beta(&p256, &ids256, 0.005, 0.5);
+        assert!((eb_combo - 0.015).abs() < 1e-6, "got {eb_combo}");
     }
 }

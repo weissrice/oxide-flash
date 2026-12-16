@@ -236,13 +236,12 @@ __device__ __forceinline__ float dot_row_iq4_xs_q8_1_dp4a(
 
     for (int b = 0; b < n_blocks; ++b) {
         const uint8_t* blk = row_ptr + (size_t)b * BLOCK_IQ4_XS_BYTES;
-        const float d = load_f16_le(blk);
-        if (d == 0.0f) continue;
-
-        const uint16_t scales_h = (uint16_t)blk[2] | ((uint16_t)blk[3] << 8);
-        const uint8_t* scales_l = blk + 4;
-        const int ls = ((scales_l[ib >> 1] >> (4 * (ib & 1))) & 0x0F)
-                     | (((scales_h >> (2 * ib)) & 3) << 4);
+        const uint64_t hdr = *reinterpret_cast<const uint64_t*>(blk);
+        const uint16_t d_bits = (uint16_t)(hdr & 0xFFFFu);
+        const float d = __half2float(*reinterpret_cast<const __half*>(&d_bits));
+        const uint32_t scales_h = (uint32_t)((hdr >> 16) & 0xFFFFu);
+        const uint32_t scales_l = (uint32_t)(hdr >> 32);
+        const int ls = (int)(((scales_l >> (4 * ib)) & 0x0Fu) | (((scales_h >> (2 * ib)) & 3u) << 4));
         const float dl = d * (float)(ls - 32);
 
         const uint32_t q4 = *reinterpret_cast<const uint32_t*>(blk + 8 + ib * 16 + quad * 4);
@@ -531,13 +530,12 @@ __device__ __forceinline__ void dot_row_iq4_xs_q8_1_dp4a_4way(
 
     for (int b = 0; b < n_blocks; ++b) {
         const uint8_t* blk = row_ptr + (size_t)b * BLOCK_IQ4_XS_BYTES;
-        const float d = load_f16_le(blk);
-        if (d == 0.0f) continue;
-
-        const uint16_t scales_h = (uint16_t)blk[2] | ((uint16_t)blk[3] << 8);
-        const uint8_t* scales_l = blk + 4;
-        const int ls = ((scales_l[ib >> 1] >> (4 * (ib & 1))) & 0x0F)
-                     | (((scales_h >> (2 * ib)) & 3) << 4);
+        const uint64_t hdr = *reinterpret_cast<const uint64_t*>(blk);
+        const uint16_t d_bits = (uint16_t)(hdr & 0xFFFFu);
+        const float d = __half2float(*reinterpret_cast<const __half*>(&d_bits));
+        const uint32_t scales_h = (uint32_t)((hdr >> 16) & 0xFFFFu);
+        const uint32_t scales_l = (uint32_t)(hdr >> 32);
+        const int ls = (int)(((scales_l >> (4 * ib)) & 0x0Fu) | (((scales_h >> (2 * ib)) & 3u) << 4));
         const float dl = d * (float)(ls - 32);
 
         const uint32_t q4 = *reinterpret_cast<const uint32_t*>(blk + 8 + ib * 16 + quad * 4);
@@ -1263,6 +1261,15 @@ bool oxide_cuda_moe_finish_batched(
         memcpy(out_batched_host, ctx->h_out, total * sizeof(float));
     }
     return true;
+}
+
+size_t oxide_cuda_free_vram_bytes() {
+    size_t free_bytes = 0;
+    size_t total_bytes = 0;
+    if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+        return 0;
+    }
+    return free_bytes;
 }
 
 } // extern "C"

@@ -229,6 +229,7 @@ impl AlignedExpertCache {
         self.entries.contains_key(key)
     }
 
+    #[allow(dead_code)]
     pub fn entry_hits(&self, key: &ExpertKey) -> u16 {
         self.entries.get(key).map_or(0, |e| e.hits)
     }

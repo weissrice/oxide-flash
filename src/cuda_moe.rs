@@ -91,6 +91,13 @@ extern "C" {
         hidden_dim: i32,
         accumulate: bool,
     ) -> bool;
+
+    fn oxide_cuda_free_vram_bytes() -> usize;
+}
+
+/// Query currently free GPU VRAM in bytes (0 if CUDA is unavailable).
+pub fn cuda_free_vram_bytes() -> usize {
+    unsafe { oxide_cuda_free_vram_bytes() }
 }
 
 struct VramEntry {
@@ -181,6 +188,20 @@ impl VramExpertPool {
 
     pub fn contains(&self, key: &ExpertKey) -> bool {
         self.entries.contains_key(key)
+    }
+
+    /// Halve all tracked VRAM hit counts to match TinyLFU periodic aging.
+    pub fn decay_hits(&mut self) {
+        for entry in self.entries.values_mut() {
+            entry.hits >>= 1;
+        }
+    }
+
+    /// Synchronize a resident VRAM entry's hit count with persistent TinyLFU frequency.
+    pub fn set_hits(&mut self, key: &ExpertKey, hits: u16) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.hits = hits;
+        }
     }
 
     /// Return the lowest `(hits)` among unprotected VRAM slots (or `None` if a
