@@ -72,6 +72,7 @@ struct OxideEngine {
     llama_model * model = nullptr;
     llama_context * ctx = nullptr;
     llama_context * ctx_mtp = nullptr;
+    llama_lora_adapter * lora_adapter = nullptr;
     OxideMoeCallbacks cbs{};
     std::string cpu_moe_regex;
     std::vector<llama_model_tensor_buft_override> overrides;
@@ -203,7 +204,8 @@ extern "C" OxideEngine * oxide_engine_create(const char * model_path,
                                              bool defer_experts,
                                              int32_t external_moe_first_layer,
                                              int32_t mtp_drafts,
-                                             OxideMoeCallbacks cbs) {
+                                             OxideMoeCallbacks cbs,
+                                             const char * lora_path) {
     if (!model_path || model_path[0] == '\0') {
         return nullptr;
     }
@@ -226,6 +228,10 @@ extern "C" OxideEngine * oxide_engine_create(const char * model_path,
         mparams.repack_tensors = false;
         mparams.merge_up_gate_exps = false;
         mparams.external_moe_first_layer = external_moe_first_layer;
+        if (external_moe_first_layer >= 0) {
+            mparams.use_mmap = true;
+            mparams.defer_ple = true;
+        }
         mparams.mtp = eng->mtp_drafts > 0;
 
         if (cpu_moe_regex && cpu_moe_regex[0] != '\0') {
@@ -286,6 +292,26 @@ extern "C" OxideEngine * oxide_engine_create(const char * model_path,
             llama_set_mtp_op_type(eng->ctx_mtp, MTP_OP_NONE);
         }
 
+        if (lora_path && lora_path[0] != '\0') {
+            eng->lora_adapter = llama_lora_adapter_init(eng->model, lora_path);
+            if (!eng->lora_adapter) {
+                if (eng->ctx_mtp) llama_free(eng->ctx_mtp);
+                llama_free(eng->ctx);
+                llama_free_model(eng->model);
+                delete eng;
+                return nullptr;
+            }
+            if (llama_lora_adapter_set(eng->ctx, eng->lora_adapter, 1.0f) != 0 ||
+                (eng->ctx_mtp && llama_lora_adapter_set(eng->ctx_mtp, eng->lora_adapter, 1.0f) != 0)) {
+                llama_lora_adapter_free(eng->lora_adapter);
+                if (eng->ctx_mtp) llama_free(eng->ctx_mtp);
+                llama_free(eng->ctx);
+                llama_free_model(eng->model);
+                delete eng;
+                return nullptr;
+            }
+        }
+
         return eng;
     } catch (...) {
         return nullptr;
@@ -295,6 +321,12 @@ extern "C" OxideEngine * oxide_engine_create(const char * model_path,
 extern "C" void oxide_engine_destroy(OxideEngine * eng) {
     if (!eng) {
         return;
+    }
+    if (eng->lora_adapter) {
+        if (eng->ctx_mtp) llama_lora_adapter_remove(eng->ctx_mtp, eng->lora_adapter);
+        if (eng->ctx) llama_lora_adapter_remove(eng->ctx, eng->lora_adapter);
+        llama_lora_adapter_free(eng->lora_adapter);
+        eng->lora_adapter = nullptr;
     }
     if (eng->ctx_mtp) {
         llama_free(eng->ctx_mtp);

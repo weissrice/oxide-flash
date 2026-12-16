@@ -454,16 +454,13 @@ mod tests {
             let slices = [
                 FileSlice {
                     offset: 13,
-                    len: 1000,
-                },
+                    len: 1000, shard_index: 0 },
                 FileSlice {
                     offset: 5000,
-                    len: 150,
-                },
+                    len: 150, shard_index: 0 },
                 FileSlice {
                     offset: 7001,
-                    len: 900,
-                },
+                    len: 900, shard_index: 0 },
             ];
             let mut scratch = Vec::new();
             let total = reader.read_slices(&slices, &mut scratch)?;

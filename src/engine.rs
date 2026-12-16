@@ -68,6 +68,7 @@ extern "C" {
         external_moe_first_layer: i32,
         mtp_drafts: i32,
         cbs: OxideMoeCallbacks,
+        lora_path: *const c_char,
     ) -> *mut OxideEngine;
 
     fn oxide_engine_generate(
@@ -606,6 +607,7 @@ pub struct InferenceParams {
     pub vram_cache_mb: usize,
     pub prewarm_profile: Option<PathBuf>,
     pub mtp_drafts: i32,
+    pub lora: Option<PathBuf>,
 }
 
 pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
@@ -702,6 +704,13 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
         .with_context(|| format!("model path contains NUL: {}", path.display()))?;
     let regex_c = CString::new(cpu_regex.as_str()).context("cpu layer regex contains NUL")?;
     let prompt_c = CString::new(params.prompt.as_bytes()).context("prompt contains NUL")?;
+    let lora_c = match params.lora {
+        Some(ref lora_path) => Some(
+            CString::new(lora_path.as_os_str().as_bytes())
+                .with_context(|| format!("lora path contains NUL: {}", lora_path.display()))?,
+        ),
+        None => None,
+    };
 
     let mut controller =
         LiveMoeController::from_model(&model, params.cache_mb, first_cpu_layer, params.beta);
@@ -749,6 +758,7 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
             external_moe_first_layer,
             params.mtp_drafts,
             cbs,
+            lora_c.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
         )
     };
     if engine.is_null() {

@@ -3,7 +3,7 @@
 use crate::cache::{select_top_k, AlignedExpertCache, ExpertCache, ExpertKey};
 use crate::cuda_moe::VramExpertPool;
 use crate::engine::KernelTelemetry;
-use crate::gguf::{FileSlice, GgufModel, TensorInfo};
+use crate::gguf::{FileSlice, GgufModel, MetaValue, TensorInfo};
 use crate::io::{AlignedBuf, DirectReadTarget, DirectUringReader, RING_DEPTH};
 use crate::oxf::{coalesce_slices, OxfFile, OxfSlot};
 use crate::profile::load_profile;
@@ -40,6 +40,26 @@ fn expected_expert_lengths(geom: &MoeGeometry) -> Result<(usize, usize, usize)> 
     let up = checked_rows_bytes(geom.up_ttype, geom.inter_dim, geom.hidden_dim)?;
     let down = checked_rows_bytes(geom.down_ttype, geom.hidden_dim, geom.inter_dim)?;
     Ok((gate, up, down))
+}
+
+/// Number of trailing MTP (NextN) layers declared by `{arch}.nextn_predict_layers`.
+fn nextn_predict_layers(model: &GgufModel) -> u32 {
+    let key = format!("{}.nextn_predict_layers", model.info.arch);
+    model
+        .metadata
+        .get(&key)
+        .and_then(|v| match v {
+            MetaValue::U8(x) => Some(*x as u32),
+            MetaValue::U16(x) => Some(*x as u32),
+            MetaValue::U32(x) => Some(*x),
+            MetaValue::U64(x) => Some(*x as u32),
+            MetaValue::I8(x) if *x >= 0 => Some(*x as u32),
+            MetaValue::I16(x) if *x >= 0 => Some(*x as u32),
+            MetaValue::I32(x) if *x >= 0 => Some(*x as u32),
+            MetaValue::I64(x) if *x >= 0 => Some(*x as u32),
+            _ => None,
+        })
+        .unwrap_or(0)
 }
 
 #[inline]
@@ -1638,8 +1658,7 @@ pub fn run_bench_moe(
         .ok_or_else(|| anyhow!(".oxf is missing layer {check_layer}, expert 0"))?;
     let check_slice = FileSlice {
         offset: check_slot.offset,
-        len: check_slot.padded_len as u64,
-    };
+        len: check_slot.padded_len as u64, shard_index: 0 };
     reader.read_slices(&[check_slice], &mut scratch)?;
     let payload_len = check_slot.payload_len() as usize;
     let check_blob = &scratch[0].as_slice()[..payload_len];
@@ -1803,8 +1822,7 @@ pub fn run_bench_moe(
                     if slot.padded_len > 0 {
                         slices.push(FileSlice {
                             offset: slot.offset,
-                            len: slot.padded_len as u64,
-                        });
+                            len: slot.padded_len as u64, shard_index: 0 });
                     }
                 }
             }
@@ -1878,8 +1896,7 @@ pub fn run_bench_moe(
                         .ok_or_else(|| anyhow!(".oxf is missing layer {layer}, expert {expert}"))?;
                     let slice = FileSlice {
                         offset: slot.offset,
-                        len: slot.padded_len as u64,
-                    };
+                        len: slot.padded_len as u64, shard_index: 0 };
                     stats.sqes += 1;
                     stats.blocks += 1;
                     let io_start = Instant::now();
@@ -2027,13 +2044,26 @@ impl OxfLiveMoeBackend {
         let mut max_hidden = 0usize;
         let mut max_inter = 0usize;
         let mut max_expert_bytes = 0usize;
+        let mut max_expert_bytes_all = 0usize;
+        // Exclude trailing MTP/NextN layers from VRAM slot sizing: a larger-quant
+        // MTP expert (e.g. Q8_0 blk.40) must not inflate the slot size for every
+        // main layer (observable in `nvidia-smi` as doubled VRAM consumption).
+        let nextn = nextn_predict_layers(model).min(end - first);
+        let main_end = end - nextn;
         for layer in first..end {
             let g = geometry_for_layer(model, layer)?;
             let (gl, ul, dl) = expected_expert_lengths(&g)?;
-            max_expert_bytes = max_expert_bytes.max(gl + ul + dl);
+            let expert_bytes = gl + ul + dl;
+            max_expert_bytes_all = max_expert_bytes_all.max(expert_bytes);
+            if layer < main_end {
+                max_expert_bytes = max_expert_bytes.max(expert_bytes);
+            }
             max_hidden = max_hidden.max(g.hidden_dim);
             max_inter = max_inter.max(g.inter_dim);
             geoms.insert(layer, g);
+        }
+        if max_expert_bytes == 0 {
+            max_expert_bytes = max_expert_bytes_all;
         }
         let num_layers = oxf.header.num_layers as usize;
         let cache_bytes = cache_mb.saturating_mul(1024 * 1024);
@@ -2172,7 +2202,9 @@ impl OxfLiveMoeBackend {
             let _ = self.reader.wait_direct_reads(submitted)?;
 
             for (key, buf, payload_len, _, _, to_vram) in batch {
-                if to_vram {
+                // Outlier experts larger than a VRAM slot fall back to the RAM tier.
+                let fits_vram = payload_len <= self.vram.as_ref().map_or(0, |v| v.slot_bytes());
+                if to_vram && fits_vram {
                     if let Some(ref mut vram) = self.vram {
                         let _ = vram.upload_expert(key, &buf.as_slice()[..payload_len], &[], 6)?;
                         vram_loaded += 1;
@@ -2500,7 +2532,7 @@ impl OxfLiveMoeBackend {
                             Some(min_vram_hits) => ram_hits > min_vram_hits.saturating_add(1),
                         };
                         if let Some(slice) = self.cache.peek_slice(&key) {
-                            if promote {
+                            if promote && slice.len() <= vram.slot_bytes() {
                                 let slot =
                                     vram.upload_expert(key, slice, &all_protected, ram_hits)?;
                                 self.cache.remove_and_recycle(&key);
@@ -2849,7 +2881,7 @@ impl OxfLiveMoeBackend {
                             Some(min_vram_hits) => ram_hits > min_vram_hits.saturating_add(1),
                         };
                         if let Some(slice) = self.cache.peek_slice(&key) {
-                            if promote {
+                            if promote && slice.len() <= vram.slot_bytes() {
                                 let slot = vram.upload_expert(key, slice, &active_keys, ram_hits)?;
                                 // Exclusive 2-tier cache: now that `key` lives in Tier-1 VRAM,
                                 // free its duplicate copy from Tier-2 RAM so RAM holds ~400

@@ -511,8 +511,7 @@ fn replay_oxf_plan(
             if slot.padded_len > 0 {
                 slices.push(FileSlice {
                     offset: slot.offset,
-                    len: slot.padded_len as u64,
-                });
+                    len: slot.padded_len as u64, shard_index: 0 });
             }
         }
         if !slices.is_empty() {

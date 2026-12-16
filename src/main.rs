@@ -102,6 +102,9 @@ enum Commands {
         /// Native MTP speculative drafting depth (0 = off, 1..4 = draft N tokens via NextN layer)
         #[arg(long, default_value_t = 0)]
         mtp_drafts: i32,
+        /// Path to a GGUF LoRA adapter to apply with scale 1.0
+        #[arg(long, value_name = "PATH")]
+        lora: Option<PathBuf>,
     },
     /// Pack routed experts into a page-aligned .oxf file
     Pack {
@@ -188,6 +191,13 @@ fn inspect(path: &PathBuf) -> Result<()> {
         info.expert_count, info.expert_used_count
     );
     println!("  tensor count: {}", info.tensor_count);
+    if info.split_count > 1 {
+        println!(
+            "  shards: {} loaded / {} declared",
+            model.shard_paths.len(),
+            info.split_count
+        );
+    }
     if let Some(value) = model.metadata.get("general.name") {
         if let Some(name) = value.as_str_for_display() {
             println!("  general.name: {name}");
@@ -267,6 +277,7 @@ fn main() -> Result<()> {
             vram_cache_mb,
             prewarm_profile,
             mtp_drafts,
+            lora,
         } => {
             let params = engine::InferenceParams {
                 prompt,
@@ -286,6 +297,7 @@ fn main() -> Result<()> {
                 vram_cache_mb,
                 prewarm_profile,
                 mtp_drafts,
+                lora,
             };
             engine::run_inference(&model, &params)
         }

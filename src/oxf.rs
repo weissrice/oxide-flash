@@ -209,7 +209,9 @@ pub fn coalesce_slices(mut slices: Vec<FileSlice>, max_gap_bytes: u64) -> Vec<Fi
     for slice in slices {
         if let Some(last) = merged.last_mut() {
             let cur_end = last.offset.saturating_add(last.len);
-            if slice.offset <= cur_end.saturating_add(max_gap_bytes) {
+            if last.shard_index == slice.shard_index
+                && slice.offset <= cur_end.saturating_add(max_gap_bytes)
+            {
                 let next_end = slice.offset.saturating_add(slice.len);
                 last.len = next_end.max(cur_end) - last.offset;
                 continue;
@@ -309,6 +311,33 @@ fn copy_range(
         remaining -= chunk as u64;
     }
     Ok(())
+}
+
+/// Open (once) and return the GGUF shard that owns `shard_index`.
+///
+/// `shard_paths` is empty for callers that build a model without going through
+/// [`crate::gguf::load`], so fall back to the primary `gguf_path`.
+fn shard_file<'a>(
+    files: &'a mut Vec<Option<File>>,
+    model: &GgufModel,
+    gguf_path: &Path,
+    shard_index: u32,
+) -> Result<&'a mut File> {
+    let idx = shard_index as usize;
+    if files.len() <= idx {
+        files.resize_with(idx + 1, || None);
+    }
+    if files[idx].is_none() {
+        let path = model
+            .shard_paths
+            .get(idx)
+            .map(|p| p.as_path())
+            .unwrap_or(gguf_path);
+        let file = File::open(path)
+            .with_context(|| format!("failed to open source GGUF {}", path.display()))?;
+        files[idx] = Some(file);
+    }
+    Ok(files[idx].as_mut().expect("shard file was just opened"))
 }
 
 fn write_padding(dst: &mut impl Write, bytes: u64) -> Result<()> {
@@ -503,9 +532,10 @@ pub fn pack_oxf(
     // region so the first expert block starts exactly at `data_offset`.
     write_padding(&mut writer, data_offset - (table_offset + table_bytes))?;
 
-    // Stream expert tensors in slot order, fusing gate + up + down.
-    let mut src = File::open(gguf_path)
-        .with_context(|| format!("failed to open source GGUF {}", gguf_path.display()))?;
+    // Stream expert tensors in slot order, fusing gate + up + down. Shard
+    // files are opened lazily and cached so split GGUFs are read from the
+    // right file without reopening per tensor.
+    let mut shard_files: Vec<Option<File>> = Vec::new();
     let mut buf = vec![0u8; COPY_BUF_BYTES];
     let mut experts = 0u64;
     for plan in &plans {
@@ -514,9 +544,15 @@ pub fn pack_oxf(
                 .experts
                 .expert_slices(plan.layer, expert)
                 .ok_or_else(|| anyhow!("missing expert slices for layer {}, expert {expert}", plan.layer))?;
-            copy_range(&mut src, &mut writer, slices.gate.offset, slices.gate.len, &mut buf)?;
-            copy_range(&mut src, &mut writer, slices.up.offset, slices.up.len, &mut buf)?;
-            copy_range(&mut src, &mut writer, slices.down.offset, slices.down.len, &mut buf)?;
+            for slice in slices.as_array() {
+                let src = shard_file(
+                    &mut shard_files,
+                    model,
+                    gguf_path,
+                    slice.shard_index,
+                )?;
+                copy_range(src, &mut writer, slice.offset, slice.len, &mut buf)?;
+            }
             let padded = plan.slots[expert as usize].padded_len as u64;
             write_padding(&mut writer, padded - slices.total_len())?;
             experts += 1;
@@ -558,17 +594,17 @@ mod tests {
     #[test]
     fn coalesce_merges_adjacent_and_keeps_distant_slices() {
         let slices = vec![
-            FileSlice { offset: 0, len: 4096 },
-            FileSlice { offset: 4096, len: 4096 },
-            FileSlice { offset: 8192, len: 4096 },
-            FileSlice { offset: 65536, len: 4096 },
+            FileSlice { offset: 0, len: 4096, shard_index: 0 },
+            FileSlice { offset: 4096, len: 4096, shard_index: 0 },
+            FileSlice { offset: 8192, len: 4096, shard_index: 0 },
+            FileSlice { offset: 65536, len: 4096, shard_index: 0 },
         ];
         let merged = coalesce_slices(slices.clone(), 0);
         assert_eq!(
             merged,
             vec![
-                FileSlice { offset: 0, len: 12288 },
-                FileSlice { offset: 65536, len: 4096 },
+                FileSlice { offset: 0, len: 12288, shard_index: 0 },
+                FileSlice { offset: 65536, len: 4096, shard_index: 0 },
             ]
         );
 
@@ -578,19 +614,18 @@ mod tests {
             merged_gap,
             vec![FileSlice {
                 offset: 0,
-                len: 65536 + 4096
-            }]
+                len: 65536 + 4096, shard_index: 0 }]
         );
 
         // Sorting happens before merging, and empty slices are dropped.
         let unsorted = vec![
-            FileSlice { offset: 8192, len: 0 },
-            FileSlice { offset: 4096, len: 4096 },
-            FileSlice { offset: 0, len: 4096 },
+            FileSlice { offset: 8192, len: 0, shard_index: 0 },
+            FileSlice { offset: 4096, len: 4096, shard_index: 0 },
+            FileSlice { offset: 0, len: 4096, shard_index: 0 },
         ];
         assert_eq!(
             coalesce_slices(unsorted, 0),
-            vec![FileSlice { offset: 0, len: 8192 }]
+            vec![FileSlice { offset: 0, len: 8192, shard_index: 0 }]
         );
         assert!(coalesce_slices(Vec::new(), 0).is_empty());
     }
@@ -773,8 +808,7 @@ mod tests {
             let slot = oxf.slot(layer, expert).expect("slot exists");
             slices.push(FileSlice {
                 offset: slot.offset,
-                len: slot.padded_len as u64,
-            });
+                len: slot.padded_len as u64, shard_index: 0 });
         }
         slices
     }
