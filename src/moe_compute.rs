@@ -1,6 +1,7 @@
 //! Pure-Rust SwiGLU MoE forward pass over packed `.oxf` expert blobs.
 
 use crate::cache::{select_top_k, AlignedExpertCache, ExpertCache, ExpertKey};
+use crate::cuda_moe::VramExpertPool;
 use crate::engine::KernelTelemetry;
 use crate::gguf::{FileSlice, GgufModel, TensorInfo};
 use crate::io::{AlignedBuf, DirectReadTarget, DirectUringReader, RING_DEPTH};
@@ -1687,6 +1688,7 @@ pub struct OxfLiveMoeBackend {
     pub oxf: OxfFile,
     reader: DirectUringReader,
     pub cache: AlignedExpertCache,
+    pub vram: Option<VramExpertPool>,
     cache_bytes: usize,
     geoms: HashMap<u32, MoeGeometry>,
     pool: MoeThreadPool,
@@ -1725,6 +1727,7 @@ impl OxfLiveMoeBackend {
         cache_mb: usize,
         threads: usize,
         drop_miss_weight: f32,
+        vram_cache_mb: usize,
     ) -> Result<Self> {
         let oxf = OxfFile::open_header(oxf_path)
             .with_context(|| format!("failed to open .oxf header {}", oxf_path.display()))?;
@@ -1735,8 +1738,11 @@ impl OxfLiveMoeBackend {
         let end = first + oxf.header.num_layers;
         let mut max_hidden = 0usize;
         let mut max_inter = 0usize;
+        let mut max_expert_bytes = 0usize;
         for layer in first..end {
             let g = geometry_for_layer(model, layer)?;
+            let (gl, ul, dl) = expected_expert_lengths(&g)?;
+            max_expert_bytes = max_expert_bytes.max(gl + ul + dl);
             max_hidden = max_hidden.max(g.hidden_dim);
             max_inter = max_inter.max(g.inter_dim);
             geoms.insert(layer, g);
@@ -1744,10 +1750,21 @@ impl OxfLiveMoeBackend {
         let num_layers = oxf.header.num_layers as usize;
         let cache_bytes = cache_mb.saturating_mul(1024 * 1024);
         let pool = MoeThreadPool::new(threads.max(1), max_hidden, max_inter);
+        let vram = if vram_cache_mb > 0 {
+            Some(VramExpertPool::new(
+                vram_cache_mb,
+                max_expert_bytes,
+                max_hidden,
+                max_inter,
+            )?)
+        } else {
+            None
+        };
         Ok(Self {
             oxf,
             reader,
             cache: AlignedExpertCache::new(cache_bytes),
+            vram,
             cache_bytes,
             geoms,
             pool,
@@ -1764,6 +1781,10 @@ impl OxfLiveMoeBackend {
             total_routed_slots: 0,
             prefetch_submitted: 0,
         })
+    }
+
+    pub fn is_cached(&self, key: &ExpertKey) -> bool {
+        self.vram.as_ref().is_some_and(|v| v.contains(key)) || self.cache.contains(key)
     }
 
     pub fn first_layer(&self) -> u32 {
@@ -1812,7 +1833,7 @@ impl OxfLiveMoeBackend {
                 layer: next_layer,
                 expert: eid,
             };
-            if self.cache.contains(&key) || staged.iter().any(|(k, _, _)| *k == key) {
+            if self.is_cached(&key) || staged.iter().any(|(k, _, _)| *k == key) {
                 continue;
             }
             if let Some(slot) = self.oxf.slot(next_layer, eid) {
@@ -1896,6 +1917,15 @@ impl OxfLiveMoeBackend {
                     expert: raw_id as u32,
                 };
                 let w = w_tok[k_idx];
+                // Tier-1 VRAM hit: zero NVMe I/O and zero PCIe upload!
+                if let Some(ref mut vram) = self.vram {
+                    if vram.contains(&key) {
+                        active_keys.push(key);
+                        active_weights.push(w);
+                        continue;
+                    }
+                }
+                // Tier-2 Host RAM hit: zero NVMe I/O!
                 if self.cache.get_slice(&key).is_some() {
                     active_keys.push(key);
                     active_weights.push(w);
@@ -1984,26 +2014,91 @@ impl OxfLiveMoeBackend {
             }
 
             let comp_t0 = Instant::now();
-            let mut entries: Vec<ExpertInput> = Vec::with_capacity(active_keys.len());
-            for (idx, &key) in active_keys.iter().enumerate() {
-                let w = active_weights[idx];
-                if let Some(slice) = self.cache.peek_slice(&key) {
-                    entries.push(ExpertInput {
-                        addr: slice.as_ptr() as usize,
-                        len: slice.len(),
-                        weight: w,
-                    });
-                } else if let Some((_, buf, payload_len)) =
-                    uncached_fallback.iter().find(|(k, _, _)| *k == key)
-                {
-                    entries.push(ExpertInput {
-                        addr: buf.as_slice().as_ptr() as usize,
-                        len: *payload_len,
-                        weight: w,
-                    });
+            if let Some(ref mut vram) = self.vram {
+                // Split-Brain Heterogeneous GPU+CPU Execution:
+                // 1. VRAM-resident experts (and hot experts promoted when VRAM has free slots
+                //    or ram_hits >= 2) run asynchronously on the RTX 4050 CUDA kernel.
+                // 2. Cold/1-hit RAM experts run SIMULTANEOUSLY on the 8-thread AVX2 CPU pool,
+                //    completely eliminating pageable PCIe thrashing & VRAM eviction of hot experts!
+                let (gate_len, up_len, _) = expected_expert_lengths(&geom)?;
+                let mut gpu_slots: Vec<u32> = Vec::with_capacity(active_keys.len());
+                let mut gpu_weights: Vec<f32> = Vec::with_capacity(active_keys.len());
+                let mut cpu_entries: Vec<ExpertInput> = Vec::with_capacity(active_keys.len());
+
+                for (idx, &key) in active_keys.iter().enumerate() {
+                    let w = active_weights[idx];
+                    if let Some(slot) = vram.get_slot(&key) {
+                        gpu_slots.push(slot);
+                        gpu_weights.push(w);
+                    } else {
+                        let ram_hits = self.cache.entry_hits(&key);
+                        let promote = match vram.min_unprotected_hits(&active_keys) {
+                            None => true, // Free VRAM slot available -> warm-fill immediately
+                            Some(min_vram_hits) => ram_hits > min_vram_hits.saturating_add(1),
+                        };
+                        if let Some(slice) = self.cache.peek_slice(&key) {
+                            if promote {
+                                let slot = vram.upload_expert(key, slice, &active_keys, ram_hits)?;
+                                // Exclusive 2-tier cache: now that `key` lives in Tier-1 VRAM,
+                                // free its duplicate copy from Tier-2 RAM so RAM holds ~400
+                                // additional UNIQUE warm experts (960 MiB effective cache!).
+                                self.cache.remove_and_recycle(&key);
+                                gpu_slots.push(slot);
+                                gpu_weights.push(w);
+                            } else {
+                                cpu_entries.push(ExpertInput {
+                                    addr: slice.as_ptr() as usize,
+                                    len: slice.len(),
+                                    weight: w,
+                                });
+                            }
+                        } else if let Some((_, buf, payload_len)) =
+                            uncached_fallback.iter().find(|(k, _, _)| *k == key)
+                        {
+                            cpu_entries.push(ExpertInput {
+                                addr: buf.as_slice().as_ptr() as usize,
+                                len: *payload_len,
+                                weight: w,
+                            });
+                        }
+                    }
                 }
+
+                // Launch RTX 4050 asynchronously FIRST...
+                let launched_gpu = !gpu_slots.is_empty();
+                if launched_gpu {
+                    vram.launch_async(&gpu_slots, &gpu_weights, x_tok, &geom, gate_len, up_len)?;
+                }
+                // ...while GPU computes VRAM experts, run CPU experts in parallel!
+                if !cpu_entries.is_empty() {
+                    self.pool.run(&cpu_entries, &geom, x_tok, out_tok)?;
+                }
+                // Join GPU stream and accumulate GPU output into out_tok!
+                if launched_gpu {
+                    vram.finish(out_tok, !cpu_entries.is_empty())?;
+                }
+            } else {
+                let mut entries: Vec<ExpertInput> = Vec::with_capacity(active_keys.len());
+                for (idx, &key) in active_keys.iter().enumerate() {
+                    let w = active_weights[idx];
+                    if let Some(slice) = self.cache.peek_slice(&key) {
+                        entries.push(ExpertInput {
+                            addr: slice.as_ptr() as usize,
+                            len: slice.len(),
+                            weight: w,
+                        });
+                    } else if let Some((_, buf, payload_len)) =
+                        uncached_fallback.iter().find(|(k, _, _)| *k == key)
+                    {
+                        entries.push(ExpertInput {
+                            addr: buf.as_slice().as_ptr() as usize,
+                            len: *payload_len,
+                            weight: w,
+                        });
+                    }
+                }
+                self.pool.run(&entries, &geom, x_tok, out_tok)?;
             }
-            self.pool.run(&entries, &geom, x_tok, out_tok)?;
             self.compute_time += comp_t0.elapsed();
 
             for (_, buf, _) in uncached_fallback {

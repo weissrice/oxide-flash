@@ -288,7 +288,7 @@ impl LiveMoeController {
                         layer: layer_u,
                         expert: expert as u32,
                     };
-                    if oxf.cache.contains(&key) {
+                    if oxf.is_cached(&key) {
                         *logit += self.beta;
                     }
                 }
@@ -577,6 +577,7 @@ pub struct InferenceParams {
     pub save_profile: Option<PathBuf>,
     pub oxf: Option<PathBuf>,
     pub drop_miss_weight: f32,
+    pub vram_cache_mb: usize,
 }
 
 pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
@@ -598,6 +599,7 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
                 params.cache_mb,
                 params.threads.max(1) as usize,
                 params.drop_miss_weight,
+                params.vram_cache_mb,
             )
             .with_context(|| format!("failed to open .oxf backend {}", oxf_path.display()))?,
         )
@@ -784,14 +786,39 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
             oxf.cache.used_bytes() as f64 / MIB,
             params.cache_mb
         );
+        let compute_label = if oxf.vram.is_some() {
+            "CUDA VRAM compute+PCIe"
+        } else {
+            "pure-Rust AVX2 compute"
+        };
         println!(
-            "  .oxf timing: I/O {:.1} ms ({:.2} MiB, {} SQEs) | pure-Rust AVX2 compute {:.1} ms ({} layer calls)",
+            "  .oxf timing: I/O {:.1} ms ({:.2} MiB, {} SQEs) | {} {:.1} ms ({} layer calls)",
             oxf.io_time.as_secs_f64() * 1000.0,
             oxf.bytes_read as f64 / MIB,
             oxf.sqes,
+            compute_label,
             oxf.compute_time.as_secs_f64() * 1000.0,
             oxf.calls
         );
+        if let Some(ref vram) = oxf.vram {
+            let v_tot = vram.vram_hits + vram.vram_misses;
+            let v_hit_pct = if v_tot > 0 {
+                vram.vram_hits as f64 * 100.0 / v_tot as f64
+            } else {
+                0.0
+            };
+            println!(
+                "  Tier-1 VRAM cache: {:.1}% hit ({} hits, {} misses), {} uploads ({:.1} MiB PCIe), {} evictions, {} slots ({:.1} MiB)",
+                v_hit_pct,
+                vram.vram_hits,
+                vram.vram_misses,
+                vram.vram_uploads,
+                vram.vram_bytes_uploaded as f64 / MIB,
+                vram.vram_evictions,
+                vram.num_slots(),
+                vram.allocated_mib()
+            );
+        }
         if oxf.drop_miss_weight > 0.0 {
             let drop_pct = if oxf.total_routed_slots > 0 {
                 oxf.dropped_tail_misses as f64 * 100.0 / oxf.total_routed_slots as f64

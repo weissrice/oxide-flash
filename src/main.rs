@@ -1,5 +1,6 @@
 mod bench;
 mod cache;
+mod cuda_moe;
 mod engine;
 mod gguf;
 mod io;
@@ -92,6 +93,9 @@ enum Commands {
         /// Cache-Aware Elastic Top-K: drop SSD-miss tail experts with normalized weight below this threshold (0 = off)
         #[arg(long, default_value_t = 0.0)]
         drop_miss_weight: f32,
+        /// Tier-1 GPU VRAM expert cache budget in MiB for fused CUDA IQ3_S/Q4_K SwiGLU execution (0 = pure-Rust CPU AVX2)
+        #[arg(long, default_value_t = 0)]
+        vram_cache_mb: usize,
     },
     /// Pack routed experts into a page-aligned .oxf file
     Pack {
@@ -254,6 +258,7 @@ fn main() -> Result<()> {
             save_profile,
             oxf,
             drop_miss_weight,
+            vram_cache_mb,
         } => {
             let params = engine::InferenceParams {
                 prompt,
@@ -270,6 +275,7 @@ fn main() -> Result<()> {
                 save_profile,
                 oxf,
                 drop_miss_weight,
+                vram_cache_mb,
             };
             engine::run_inference(&model, &params)
         }

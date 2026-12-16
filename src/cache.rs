@@ -229,6 +229,23 @@ impl AlignedExpertCache {
         self.entries.contains_key(key)
     }
 
+    pub fn entry_hits(&self, key: &ExpertKey) -> u16 {
+        self.entries.get(key).map_or(0, |e| e.hits)
+    }
+
+    /// Remove an entry from the host RAM cache and recycle its `AlignedBuf`
+    /// slot (used when promoting an expert to Tier-1 VRAM for an exclusive
+    /// 2-tier cache with zero duplicate storage).
+    pub fn remove_and_recycle(&mut self, key: &ExpertKey) -> bool {
+        if let Some(removed) = self.entries.remove(key) {
+            self.used_bytes -= removed.payload_len;
+            self.free_pool.push(removed.buf);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Access an expert payload, counting a hit/miss and refreshing LRU
     /// recency + frequency. Returns the logical `payload_len` bytes (not the page padding).
     pub fn get_slice(&mut self, key: &ExpertKey) -> Option<&[u8]> {

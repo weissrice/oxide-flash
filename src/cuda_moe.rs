@@ -1,0 +1,420 @@
+//! Safe Rust wrapper and scan-resistant Tier-1 VRAM Expert Cache for the
+//! fused CUDA `IQ3_S`/`Q4_K` SwiGLU MoE kernel (`csrc/cuda_moe.cu`).
+
+use crate::cache::ExpertKey;
+use crate::moe_compute::MoeGeometry;
+use crate::quant::IQ3S_GRID;
+use anyhow::{anyhow, bail, Result};
+use std::collections::HashMap;
+use std::ffi::c_void;
+
+extern "C" {
+    fn oxide_cuda_moe_create(
+        iq3s_grid_512: *const u32,
+        num_slots: usize,
+        max_expert_bytes: usize,
+        max_hidden: usize,
+        max_inter: usize,
+    ) -> *mut c_void;
+
+    fn oxide_cuda_moe_destroy(ctx: *mut c_void);
+
+    fn oxide_cuda_moe_upload_slot(
+        ctx: *mut c_void,
+        slot_idx: usize,
+        host_data: *const u8,
+        bytes: usize,
+    ) -> bool;
+
+    fn oxide_cuda_moe_launch_async(
+        ctx: *mut c_void,
+        slot_indices: *const u32,
+        weights: *const f32,
+        k: i32,
+        x_host: *const f32,
+        hidden_dim: i32,
+        inter_dim: i32,
+        gate_ttype: u32,
+        up_ttype: u32,
+        down_ttype: u32,
+        gate_len: usize,
+        up_len: usize,
+    ) -> bool;
+
+    fn oxide_cuda_moe_finish(
+        ctx: *mut c_void,
+        out_host: *mut f32,
+        hidden_dim: i32,
+        accumulate: bool,
+    ) -> bool;
+
+    fn oxide_cuda_moe_forward(
+        ctx: *mut c_void,
+        slot_indices: *const u32,
+        weights: *const f32,
+        k: i32,
+        x_host: *const f32,
+        out_host: *mut f32,
+        hidden_dim: i32,
+        inter_dim: i32,
+        gate_ttype: u32,
+        up_ttype: u32,
+        down_ttype: u32,
+        gate_len: usize,
+        up_len: usize,
+    ) -> bool;
+}
+
+struct VramEntry {
+    slot: u32,
+    last_used: u64,
+    hits: u16,
+}
+
+/// Tier-1 GPU VRAM slab cache + fused CUDA SwiGLU MoE executor.
+pub struct VramExpertPool {
+    ctx: *mut c_void,
+    num_slots: usize,
+    slot_bytes: usize,
+    tick: u64,
+    entries: HashMap<ExpertKey, VramEntry>,
+    free_slots: Vec<u32>,
+    pub vram_hits: u64,
+    pub vram_misses: u64,
+    pub vram_uploads: u64,
+    pub vram_evictions: u64,
+    pub vram_bytes_uploaded: u64,
+}
+
+unsafe impl Send for VramExpertPool {}
+
+impl VramExpertPool {
+    pub fn new(
+        vram_budget_mb: usize,
+        max_expert_bytes: usize,
+        max_hidden: usize,
+        max_inter: usize,
+    ) -> Result<Self> {
+        let aligned_slot = (max_expert_bytes + 255) & !255;
+        let budget_bytes = vram_budget_mb.saturating_mul(1024 * 1024);
+        let num_slots = budget_bytes / aligned_slot.max(1);
+        if num_slots < 8 {
+            bail!(
+                "vram-cache-mb ({vram_budget_mb} MiB) too small: fits only {num_slots} expert slots (need >= 8)"
+            );
+        }
+
+        let ctx = unsafe {
+            oxide_cuda_moe_create(
+                IQ3S_GRID.as_ptr(),
+                num_slots,
+                max_expert_bytes,
+                max_hidden,
+                max_inter,
+            )
+        };
+        if ctx.is_null() {
+            bail!(
+                "oxide_cuda_moe_create failed (requested {} slots x {:.2} MiB = {:.1} MiB VRAM)",
+                num_slots,
+                aligned_slot as f64 / (1024.0 * 1024.0),
+                (num_slots * aligned_slot) as f64 / (1024.0 * 1024.0)
+            );
+        }
+
+        let free_slots = (0..num_slots as u32).rev().collect();
+        Ok(Self {
+            ctx,
+            num_slots,
+            slot_bytes: aligned_slot,
+            tick: 0,
+            entries: HashMap::with_capacity(num_slots),
+            free_slots,
+            vram_hits: 0,
+            vram_misses: 0,
+            vram_uploads: 0,
+            vram_evictions: 0,
+            vram_bytes_uploaded: 0,
+        })
+    }
+
+    pub fn num_slots(&self) -> usize {
+        self.num_slots
+    }
+
+    pub fn allocated_mib(&self) -> f64 {
+        (self.num_slots * self.slot_bytes) as f64 / (1024.0 * 1024.0)
+    }
+
+    pub fn contains(&self, key: &ExpertKey) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    /// Return the lowest `(hits)` among unprotected VRAM slots (or `None` if a
+    /// free slot is still available). Used for LFU-gated promotion so cold/warm
+    /// RAM experts never ping-pong evict hotter VRAM experts.
+    pub fn min_unprotected_hits(&self, protected: &[ExpertKey]) -> Option<u16> {
+        if !self.free_slots.is_empty() {
+            return None;
+        }
+        self.entries
+            .iter()
+            .filter(|(k, _)| !protected.contains(k))
+            .map(|(_, e)| e.hits)
+            .min()
+    }
+
+    /// Look up an expert in Tier-1 VRAM. Updates recency & frequency on hit.
+    pub fn get_slot(&mut self, key: &ExpertKey) -> Option<u32> {
+        if let Some(entry) = self.entries.get_mut(key) {
+            self.tick = self.tick.wrapping_add(1);
+            entry.last_used = self.tick;
+            entry.hits = entry.hits.saturating_add(1);
+            self.vram_hits += 1;
+            Some(entry.slot)
+        } else {
+            self.vram_misses += 1;
+            None
+        }
+    }
+
+    /// Upload an expert blob from host RAM into a VRAM slot (evicting the
+    /// coldest unprotected VRAM entry if the slab is full).
+    pub fn upload_expert(
+        &mut self,
+        key: ExpertKey,
+        blob: &[u8],
+        protected: &[ExpertKey],
+        initial_hits: u16,
+    ) -> Result<u32> {
+        if let Some(entry) = self.entries.get_mut(&key) {
+            self.tick = self.tick.wrapping_add(1);
+            entry.last_used = self.tick;
+            return Ok(entry.slot);
+        }
+
+        let slot = if let Some(s) = self.free_slots.pop() {
+            s
+        } else {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(k, _)| !protected.contains(k))
+                .min_by_key(|(_, e)| (e.hits, e.last_used))
+                .map(|(k, _)| *k)
+                .ok_or_else(|| anyhow!("no evictable VRAM slot available"))?;
+            let evicted = self.entries.remove(&victim).expect("victim existed");
+            self.vram_evictions += 1;
+            evicted.slot
+        };
+
+        let ok = unsafe {
+            oxide_cuda_moe_upload_slot(self.ctx, slot as usize, blob.as_ptr(), blob.len())
+        };
+        if !ok {
+            self.free_slots.push(slot);
+            bail!("oxide_cuda_moe_upload_slot failed for slot {slot}");
+        }
+
+        self.tick = self.tick.wrapping_add(1);
+        self.entries.insert(
+            key,
+            VramEntry {
+                slot,
+                last_used: self.tick,
+                hits: initial_hits,
+            },
+        );
+        self.vram_uploads += 1;
+        self.vram_bytes_uploaded += blob.len() as u64;
+        Ok(slot)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_async(
+        &mut self,
+        slot_indices: &[u32],
+        weights: &[f32],
+        x: &[f32],
+        geom: &MoeGeometry,
+        gate_len: usize,
+        up_len: usize,
+    ) -> Result<()> {
+        if slot_indices.is_empty() {
+            return Ok(());
+        }
+        let ok = unsafe {
+            oxide_cuda_moe_launch_async(
+                self.ctx,
+                slot_indices.as_ptr(),
+                weights.as_ptr(),
+                slot_indices.len() as i32,
+                x.as_ptr(),
+                geom.hidden_dim as i32,
+                geom.inter_dim as i32,
+                geom.gate_ttype,
+                geom.up_ttype,
+                geom.down_ttype,
+                gate_len,
+                up_len,
+            )
+        };
+        if !ok {
+            bail!("oxide_cuda_moe_launch_async failed");
+        }
+        Ok(())
+    }
+
+    pub fn finish(&mut self, out: &mut [f32], accumulate: bool) -> Result<()> {
+        let ok = unsafe {
+            oxide_cuda_moe_finish(self.ctx, out.as_mut_ptr(), out.len() as i32, accumulate)
+        };
+        if !ok {
+            bail!("oxide_cuda_moe_finish failed");
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_layer(
+        &mut self,
+        slot_indices: &[u32],
+        weights: &[f32],
+        x: &[f32],
+        out: &mut [f32],
+        geom: &MoeGeometry,
+        gate_len: usize,
+        up_len: usize,
+    ) -> Result<()> {
+        if slot_indices.is_empty() {
+            out.fill(0.0);
+            return Ok(());
+        }
+        let ok = unsafe {
+            oxide_cuda_moe_forward(
+                self.ctx,
+                slot_indices.as_ptr(),
+                weights.as_ptr(),
+                slot_indices.len() as i32,
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                geom.hidden_dim as i32,
+                geom.inter_dim as i32,
+                geom.gate_ttype,
+                geom.up_ttype,
+                geom.down_ttype,
+                gate_len,
+                up_len,
+            )
+        };
+        if !ok {
+            bail!("oxide_cuda_moe_forward failed");
+        }
+        Ok(())
+    }
+}
+
+impl Drop for VramExpertPool {
+    fn drop(&mut self) {
+        if !self.ctx.is_null() {
+            unsafe {
+                oxide_cuda_moe_destroy(self.ctx);
+            }
+            self.ctx = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::moe_compute::forward_expert;
+    use crate::quant::{row_bytes_for, TTYPE_IQ3_S, TTYPE_Q4_K};
+
+    fn make_fake_blob(seed: u64, bytes: usize) -> Vec<u8> {
+        let mut state = seed;
+        let mut out = vec![0u8; bytes];
+        for b in &mut out {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = (state >> 56) as u8;
+        }
+        out
+    }
+
+    fn set_safe_f16_scales(blob: &mut [u8], block_bytes: usize, has_dmin: bool) {
+        // Set f16 scale = 0x2c00 (0.0625) so random blocks never produce NaN/Inf.
+        let mut off = 0usize;
+        while off + block_bytes <= blob.len() {
+            blob[off] = 0x00;
+            blob[off + 1] = 0x2c;
+            if has_dmin {
+                blob[off + 2] = 0x00;
+                blob[off + 3] = 0x28; // 0.03125
+            }
+            off += block_bytes;
+        }
+    }
+
+    #[test]
+    fn cuda_moe_matches_cpu_for_iq3_s_and_q4_k() -> Result<()> {
+        let hidden = 512usize;
+        let inter = 256usize;
+        for &(ttype, blk_bytes, has_dmin) in &[
+            (TTYPE_IQ3_S, 110usize, false),
+            (TTYPE_Q4_K, 144usize, true),
+        ] {
+            let geom = MoeGeometry {
+                hidden_dim: hidden,
+                inter_dim: inter,
+                gate_ttype: ttype,
+                up_ttype: ttype,
+                down_ttype: ttype,
+            };
+            let gate_len = inter * row_bytes_for(ttype, hidden)?;
+            let up_len = inter * row_bytes_for(ttype, hidden)?;
+            let down_len = hidden * row_bytes_for(ttype, inter)?;
+            let total = gate_len + up_len + down_len;
+
+            let mut blob0 = make_fake_blob(0x1111_2222_3333_4444 + ttype as u64, total);
+            let mut blob1 = make_fake_blob(0x5555_6666_7777_8888 + ttype as u64, total);
+            set_safe_f16_scales(&mut blob0[..gate_len], blk_bytes, has_dmin);
+            set_safe_f16_scales(&mut blob0[gate_len..gate_len + up_len], blk_bytes, has_dmin);
+            set_safe_f16_scales(&mut blob0[gate_len + up_len..], blk_bytes, has_dmin);
+            set_safe_f16_scales(&mut blob1[..gate_len], blk_bytes, has_dmin);
+            set_safe_f16_scales(&mut blob1[gate_len..gate_len + up_len], blk_bytes, has_dmin);
+            set_safe_f16_scales(&mut blob1[gate_len + up_len..], blk_bytes, has_dmin);
+
+            let x: Vec<f32> = (0..hidden)
+                .map(|i| ((i as f32 * 0.037).sin()) * 0.5)
+                .collect();
+            let weights = [0.65f32, 0.35f32];
+
+            let mut cpu_out = vec![0.0f32; hidden];
+            forward_expert(&blob0, &geom, &x, weights[0], &mut cpu_out)?;
+            forward_expert(&blob1, &geom, &x, weights[1], &mut cpu_out)?;
+
+            let mut pool = VramExpertPool::new(16, total, hidden, inter)?;
+            let k0 = ExpertKey { layer: 20, expert: 0 };
+            let k1 = ExpertKey { layer: 20, expert: 1 };
+            let s0 = pool.upload_expert(k0, &blob0, &[], 0)?;
+            let s1 = pool.upload_expert(k1, &blob1, &[k0], 0)?;
+
+            let mut gpu_out = vec![0.0f32; hidden];
+            pool.forward_layer(&[s0, s1], &weights, &x, &mut gpu_out, &geom, gate_len, up_len)?;
+
+            let mut max_diff = 0.0f32;
+            let mut max_mag = 0.0f32;
+            for i in 0..hidden {
+                max_diff = max_diff.max((cpu_out[i] - gpu_out[i]).abs());
+                max_mag = max_mag.max(cpu_out[i].abs());
+            }
+            let rel = max_diff / max_mag.max(1e-3);
+            assert!(
+                rel < 3e-2,
+                "CUDA vs CPU mismatch for ttype={ttype}: max_diff={max_diff:.5}, max_mag={max_mag:.5}, rel={rel:.5}"
+            );
+        }
+        Ok(())
+    }
+}
