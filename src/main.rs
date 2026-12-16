@@ -3,6 +3,7 @@ mod cache;
 mod engine;
 mod gguf;
 mod io;
+mod oxf;
 mod profile;
 
 use anyhow::{Context, Result};
@@ -80,6 +81,42 @@ enum Commands {
         /// Print expert co-activation profile summary
         #[arg(long, default_value_t = false)]
         profile: bool,
+        /// Save the co-activation profile (permutations + traces) to PATH
+        #[arg(long, value_name = "PATH")]
+        save_profile: Option<PathBuf>,
+    },
+    /// Pack routed experts into a page-aligned .oxf file
+    Pack {
+        /// Path to the GGUF model file
+        model: PathBuf,
+        /// Output .oxf path
+        #[arg(long)]
+        out: PathBuf,
+        /// Optional co-activation profile (.prof) used to order experts
+        #[arg(long)]
+        profile_file: Option<PathBuf>,
+        /// Number of trailing layers to pack
+        #[arg(long, default_value_t = 21)]
+        layers: usize,
+    },
+    /// Head-to-head GGUF vs packed .oxf io_uring O_DIRECT benchmark
+    BenchOxf {
+        /// Path to the GGUF model file
+        model: PathBuf,
+        /// Path to the packed .oxf file
+        oxf: PathBuf,
+        /// Optional co-activation profile (.prof) with real replay traces
+        #[arg(long)]
+        profile_file: Option<PathBuf>,
+        /// Expert cache size in MiB
+        #[arg(long, default_value_t = 256)]
+        cache_mb: usize,
+        /// Number of simulated tokens
+        #[arg(long, default_value_t = 40)]
+        steps: usize,
+        /// Cache-aware router logit nudge
+        #[arg(long, default_value_t = 0.015)]
+        beta: f32,
     },
 }
 
@@ -181,6 +218,7 @@ fn main() -> Result<()> {
             madvise_evict,
             prefetch,
             profile,
+            save_profile,
         } => {
             let params = engine::InferenceParams {
                 prompt,
@@ -194,8 +232,74 @@ fn main() -> Result<()> {
                 madvise_evict,
                 prefetch,
                 profile,
+                save_profile,
             };
             engine::run_inference(&model, &params)
         }
+        Commands::Pack {
+            model,
+            out,
+            profile_file,
+            layers,
+        } => pack(&model, &out, profile_file.as_deref(), layers),
+        Commands::BenchOxf {
+            model,
+            oxf,
+            profile_file,
+            cache_mb,
+            steps,
+            beta,
+        } => {
+            let gguf_model = gguf::load(&model)
+                .with_context(|| format!("failed to load {}", model.display()))?;
+            bench::run_bench_oxf(
+                &gguf_model,
+                &model,
+                &oxf,
+                profile_file.as_deref(),
+                cache_mb,
+                steps,
+                beta,
+            )
+        }
     }
+}
+
+fn pack(
+    model_path: &PathBuf,
+    out_path: &PathBuf,
+    profile_path: Option<&std::path::Path>,
+    layers: usize,
+) -> Result<()> {
+    let model = gguf::load(model_path)
+        .with_context(|| format!("failed to load {}", model_path.display()))?;
+    let saved = match profile_path {
+        Some(path) => Some(
+            profile::load_profile(path)
+                .with_context(|| format!("failed to load profile {}", path.display()))?,
+        ),
+        None => None,
+    };
+    let stats = oxf::pack_oxf(&model, model_path, out_path, layers, saved.as_ref())?;
+    println!("oxide-flash pack");
+    println!("  model: {}", model_path.display());
+    println!("  out:   {}", out_path.display());
+    println!(
+        "  layers: {}..{} ({} layers), experts packed: {}",
+        stats.first_layer,
+        stats.first_layer + stats.num_layers,
+        stats.num_layers,
+        stats.experts
+    );
+    println!(
+        "  bytes written: {} ({:.2} MiB) in {:.3} s ({:.1} MB/s)",
+        stats.bytes_written,
+        stats.bytes_written as f64 / (1024.0 * 1024.0),
+        stats.elapsed.as_secs_f64(),
+        stats.mb_per_sec
+    );
+    if let Some(path) = profile_path {
+        println!("  profile: {}", path.display());
+    }
+    Ok(())
 }

@@ -7,7 +7,7 @@ use std::ffi::CString;
 use std::io::{self, Write};
 use std::os::raw::{c_char, c_void};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
 
 /// Callbacks exposed by the C++ bridge.
@@ -506,6 +506,7 @@ pub struct InferenceParams {
     pub madvise_evict: bool,
     pub prefetch: bool,
     pub profile: bool,
+    pub save_profile: Option<PathBuf>,
 }
 
 pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
@@ -525,7 +526,7 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
     let ssd_stream = params.ssd_stream;
     let madvise_evict = params.madvise_evict && ssd_stream;
     let prefetch = params.prefetch && ssd_stream;
-    let profile = params.profile;
+    let profile = params.profile || params.save_profile.is_some();
     if (params.madvise_evict || params.prefetch) && !ssd_stream {
         eprintln!(
             "warning: --madvise-evict/--prefetch require --ssd-stream (host mmap expert tensors); ignoring"
@@ -702,6 +703,18 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
     }
     if profile {
         print!("{}", controller.profiler.summary(5));
+    }
+    if let Some(save_path) = &params.save_profile {
+        controller
+            .profiler
+            .save_profile(
+                save_path,
+                first_cpu_layer,
+                total_layers,
+                model.info.expert_count,
+            )
+            .with_context(|| format!("failed to save profile to {}", save_path.display()))?;
+        println!("  profile saved: {}", save_path.display());
     }
 
     Ok(())
