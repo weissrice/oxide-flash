@@ -170,6 +170,9 @@ pub struct AlignedCacheEntry {
     pub buf: AlignedBuf,
     pub payload_len: usize,
     pub last_used: u64,
+    /// Frequency counter (capped in eviction scoring) so 1-hit scans cannot
+    /// evict repeatedly-used "sticky" experts.
+    pub hits: u16,
 }
 
 /// Zero-copy, allocation-free expert cache backed by page-aligned buffers.
@@ -227,14 +230,20 @@ impl AlignedExpertCache {
     }
 
     /// Access an expert payload, counting a hit/miss and refreshing LRU
-    /// recency. Returns the logical `payload_len` bytes (not the page padding).
+    /// recency + frequency. Returns the logical `payload_len` bytes (not the page padding).
     pub fn get_slice(&mut self, key: &ExpertKey) -> Option<&[u8]> {
         if !self.entries.contains_key(key) {
             self.misses += 1;
             return None;
         }
         self.hits += 1;
-        self.peek_slice(key)
+        let tick = self.tick.wrapping_add(1);
+        self.tick = tick;
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = tick;
+        entry.hits = entry.hits.saturating_add(1);
+        let len = entry.payload_len.min(entry.buf.len());
+        Some(&entry.buf.as_slice()[..len])
     }
 
     /// Like [`AlignedExpertCache::get_slice`], but only refreshes LRU recency
@@ -315,11 +324,14 @@ impl AlignedExpertCache {
         }
 
         while self.used_bytes + charged > self.max_bytes {
+            // Scan-resistant 2-tier frequency-aware LRU: prefer evicting
+            // low-hit (0-hit / 1-hit) entries before sticky hot experts, while
+            // capping the tier at 3 so stale experts can still age out.
             let victim = self
                 .entries
                 .iter()
                 .filter(|(candidate, _)| !protected.contains(candidate))
-                .min_by_key(|(_, entry)| entry.last_used)
+                .min_by_key(|(_, entry)| (entry.hits.min(3), entry.last_used))
                 .map(|(candidate, _)| *candidate);
             match victim {
                 Some(victim_key) => {
@@ -341,6 +353,7 @@ impl AlignedExpertCache {
                 buf,
                 payload_len: charged,
                 last_used: tick,
+                hits: 0,
             },
         );
         self.used_bytes += charged;

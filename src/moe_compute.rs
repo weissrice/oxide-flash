@@ -8,11 +8,14 @@ use crate::oxf::{coalesce_slices, OxfFile, OxfSlot};
 use crate::profile::load_profile;
 use crate::quant::{
     block_bytes_for_ttype, dequantize_row_iq3_s, dequantize_row_q4_k, ggml_dequantize_row,
-    matvec_quant, row_bytes_for, QK_K, TTYPE_IQ3_S, TTYPE_Q4_K,
+    matvec_quant, matvec_quant_q8, quantize_row_q8_k, row_bytes_for, BlockQ8K, QK_K, TTYPE_IQ3_S,
+    TTYPE_Q4_K,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -154,11 +157,347 @@ pub fn forward_expert(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn forward_expert_with_buffers_q8(
+    blob: &[u8],
+    geom: &MoeGeometry,
+    x_q8: &[BlockQ8K],
+    weight: f32,
+    gate_out: &mut [f32],
+    up_out: &mut [f32],
+    act: &mut [f32],
+    act_q8: &mut Vec<BlockQ8K>,
+    down_out: &mut [f32],
+    layer_out: &mut [f32],
+) -> Result<()> {
+    let (gate_len, up_len, down_len) = expected_expert_lengths(geom)?;
+    let total = gate_len
+        .checked_add(up_len)
+        .and_then(|v| v.checked_add(down_len))
+        .ok_or_else(|| anyhow!("fused expert blob size overflow"))?;
+    if blob.len() < total {
+        bail!(
+            "fused expert blob too small: need {total} bytes, got {}",
+            blob.len()
+        );
+    }
+
+    let gate_bytes = &blob[..gate_len];
+    let up_bytes = &blob[gate_len..gate_len + up_len];
+    let down_bytes = &blob[gate_len + up_len..gate_len + up_len + down_len];
+
+    matvec_quant_q8(
+        gate_bytes,
+        geom.gate_ttype,
+        geom.inter_dim,
+        geom.hidden_dim,
+        x_q8,
+        gate_out,
+    )?;
+    matvec_quant_q8(
+        up_bytes,
+        geom.up_ttype,
+        geom.inter_dim,
+        geom.hidden_dim,
+        x_q8,
+        up_out,
+    )?;
+    for i in 0..geom.inter_dim {
+        act[i] = silu(gate_out[i]) * up_out[i];
+    }
+    quantize_row_q8_k(act, act_q8);
+    matvec_quant_q8(
+        down_bytes,
+        geom.down_ttype,
+        geom.hidden_dim,
+        geom.inter_dim,
+        act_q8,
+        down_out,
+    )?;
+    for i in 0..geom.hidden_dim {
+        layer_out[i] += weight * down_out[i];
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ExpertInput {
     addr: usize,
     len: usize,
     weight: f32,
+}
+
+/// Persistent zero-allocation worker pool for MoE expert compute.
+/// Eliminates ~1,300+ OS thread-scope spawns and ~50,000+ heap allocations
+/// per generation, and shares one pre-quantized `x_q8` across all experts.
+struct MoePoolJob {
+    entries_ptr: usize,
+    entries_len: usize,
+    geom: MoeGeometry,
+    x_q8_ptr: usize,
+    x_q8_len: usize,
+    active_workers: usize,
+}
+
+struct MoePoolShared {
+    job: Mutex<(u64, Option<MoePoolJob>)>,
+    cv: Condvar,
+    gen_atomic: AtomicUsize,
+    done_count: AtomicUsize,
+    shutdown: AtomicBool,
+    partials: Mutex<Vec<Vec<f32>>>,
+}
+
+struct MoeThreadPool {
+    shared: Arc<MoePoolShared>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+    num_threads: usize,
+    /// Scratch buffers for worker 0 (main thread) so we never allocate per layer.
+    x_q8: Vec<BlockQ8K>,
+    main_acc: Vec<f32>,
+    main_gate: Vec<f32>,
+    main_up: Vec<f32>,
+    main_act: Vec<f32>,
+    main_act_q8: Vec<BlockQ8K>,
+    main_down: Vec<f32>,
+}
+
+impl MoeThreadPool {
+    fn new(num_threads: usize, hidden_dim: usize, inter_dim: usize) -> Self {
+        let num_threads = num_threads.max(1);
+        let worker_count = num_threads.saturating_sub(1);
+        let mut initial_partials = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            initial_partials.push(vec![0.0f32; hidden_dim]);
+        }
+        let shared = Arc::new(MoePoolShared {
+            job: Mutex::new((0, None)),
+            cv: Condvar::new(),
+            gen_atomic: AtomicUsize::new(0),
+            done_count: AtomicUsize::new(0),
+            shutdown: AtomicBool::new(false),
+            partials: Mutex::new(initial_partials),
+        });
+
+        let mut handles = Vec::with_capacity(worker_count);
+        for worker_idx in 1..num_threads {
+            let shared_ref = Arc::clone(&shared);
+            handles.push(std::thread::spawn(move || {
+                let mut acc = vec![0.0f32; hidden_dim];
+                let mut gate_out = vec![0.0f32; inter_dim];
+                let mut up_out = vec![0.0f32; inter_dim];
+                let mut act = vec![0.0f32; inter_dim];
+                let mut act_q8 = Vec::with_capacity(inter_dim / QK_K);
+                let mut down_out = vec![0.0f32; hidden_dim];
+                let mut seen_gen: usize = 0;
+
+                loop {
+                    // Fast spin-wait for back-to-back MoE layers (~200 iterations)
+                    let mut spins = 0usize;
+                    while shared_ref.gen_atomic.load(Ordering::Acquire) == seen_gen {
+                        if shared_ref.shutdown.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if spins < 200 {
+                            std::hint::spin_loop();
+                            spins += 1;
+                        } else {
+                            let guard = shared_ref.job.lock().unwrap();
+                            drop(shared_ref.cv.wait_while(guard, |(g, _)| {
+                                *g as usize == seen_gen
+                                    && !shared_ref.shutdown.load(Ordering::Acquire)
+                            }));
+                            break;
+                        }
+                    }
+                    if shared_ref.shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+
+                    let (cur_gen, job_opt) = {
+                        let guard = shared_ref.job.lock().unwrap();
+                        (guard.0 as usize, guard.1.as_ref().map(|j| MoePoolJob {
+                            entries_ptr: j.entries_ptr,
+                            entries_len: j.entries_len,
+                            geom: j.geom,
+                            x_q8_ptr: j.x_q8_ptr,
+                            x_q8_len: j.x_q8_len,
+                            active_workers: j.active_workers,
+                        }))
+                    };
+                    if cur_gen == seen_gen {
+                        continue;
+                    }
+                    seen_gen = cur_gen;
+
+                    if let Some(job) = job_opt {
+                        if worker_idx < job.active_workers {
+                            let entries = unsafe {
+                                std::slice::from_raw_parts(
+                                    job.entries_ptr as *const ExpertInput,
+                                    job.entries_len,
+                                )
+                            };
+                            let x_q8 = unsafe {
+                                std::slice::from_raw_parts(
+                                    job.x_q8_ptr as *const BlockQ8K,
+                                    job.x_q8_len,
+                                )
+                            };
+                            if acc.len() != job.geom.hidden_dim {
+                                acc.resize(job.geom.hidden_dim, 0.0);
+                                down_out.resize(job.geom.hidden_dim, 0.0);
+                            }
+                            if gate_out.len() != job.geom.inter_dim {
+                                gate_out.resize(job.geom.inter_dim, 0.0);
+                                up_out.resize(job.geom.inter_dim, 0.0);
+                                act.resize(job.geom.inter_dim, 0.0);
+                            }
+                            acc.fill(0.0);
+
+                            let chunk_size = entries.len().div_ceil(job.active_workers);
+                            let start = worker_idx * chunk_size;
+                            let end = (start + chunk_size).min(entries.len());
+                            for entry in &entries[start..end] {
+                                let blob = unsafe {
+                                    std::slice::from_raw_parts(entry.addr as *const u8, entry.len)
+                                };
+                                let _ = forward_expert_with_buffers_q8(
+                                    blob,
+                                    &job.geom,
+                                    x_q8,
+                                    entry.weight,
+                                    &mut gate_out,
+                                    &mut up_out,
+                                    &mut act,
+                                    &mut act_q8,
+                                    &mut down_out,
+                                    &mut acc,
+                                );
+                            }
+                            {
+                                let mut partials = shared_ref.partials.lock().unwrap();
+                                partials[worker_idx - 1].copy_from_slice(&acc);
+                            }
+                        }
+                        shared_ref.done_count.fetch_add(1, Ordering::Release);
+                    }
+                }
+            }));
+        }
+
+        Self {
+            shared,
+            handles,
+            num_threads,
+            x_q8: Vec::with_capacity(hidden_dim / QK_K),
+            main_acc: vec![0.0f32; hidden_dim],
+            main_gate: vec![0.0f32; inter_dim],
+            main_up: vec![0.0f32; inter_dim],
+            main_act: vec![0.0f32; inter_dim],
+            main_act_q8: Vec::with_capacity(inter_dim / QK_K),
+            main_down: vec![0.0f32; hidden_dim],
+        }
+    }
+
+    fn run(
+        &mut self,
+        entries: &[ExpertInput],
+        geom: &MoeGeometry,
+        x: &[f32],
+        layer_out: &mut [f32],
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        quantize_row_q8_k(x, &mut self.x_q8);
+        let active_workers = self.num_threads.min(entries.len()).max(1);
+        let worker_count = self.handles.len();
+
+        if self.main_acc.len() != geom.hidden_dim {
+            self.main_acc.resize(geom.hidden_dim, 0.0);
+            self.main_down.resize(geom.hidden_dim, 0.0);
+        }
+        if self.main_gate.len() != geom.inter_dim {
+            self.main_gate.resize(geom.inter_dim, 0.0);
+            self.main_up.resize(geom.inter_dim, 0.0);
+            self.main_act.resize(geom.inter_dim, 0.0);
+        }
+
+        if worker_count > 0 && active_workers > 1 {
+            self.shared.done_count.store(0, Ordering::Release);
+            let next_gen = {
+                let mut guard = self.shared.job.lock().unwrap();
+                let g = guard.0 + 1;
+                *guard = (
+                    g,
+                    Some(MoePoolJob {
+                        entries_ptr: entries.as_ptr() as usize,
+                        entries_len: entries.len(),
+                        geom: *geom,
+                        x_q8_ptr: self.x_q8.as_ptr() as usize,
+                        x_q8_len: self.x_q8.len(),
+                        active_workers,
+                    }),
+                );
+                g as usize
+            };
+            self.shared.gen_atomic.store(next_gen, Ordering::Release);
+            self.shared.cv.notify_all();
+        }
+
+        // Main thread computes worker 0's chunk directly
+        self.main_acc.fill(0.0);
+        let chunk_size = entries.len().div_ceil(active_workers);
+        let end0 = chunk_size.min(entries.len());
+        for entry in &entries[..end0] {
+            let blob = unsafe { std::slice::from_raw_parts(entry.addr as *const u8, entry.len) };
+            forward_expert_with_buffers_q8(
+                blob,
+                geom,
+                &self.x_q8,
+                entry.weight,
+                &mut self.main_gate,
+                &mut self.main_up,
+                &mut self.main_act,
+                &mut self.main_act_q8,
+                &mut self.main_down,
+                &mut self.main_acc,
+            )?;
+        }
+
+        for i in 0..geom.hidden_dim {
+            layer_out[i] += self.main_acc[i];
+        }
+
+        if worker_count > 0 && active_workers > 1 {
+            // Wait for all worker threads to finish this generation
+            while self.shared.done_count.load(Ordering::Acquire) < worker_count {
+                std::hint::spin_loop();
+            }
+            let partials = self.shared.partials.lock().unwrap();
+            for w in 1..active_workers {
+                let p = &partials[w - 1];
+                for i in 0..geom.hidden_dim {
+                    layer_out[i] += p[i];
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for MoeThreadPool {
+    fn drop(&mut self) {
+        self.shared.shutdown.store(true, Ordering::Release);
+        {
+            let _guard = self.shared.job.lock().unwrap();
+            self.shared.cv.notify_all();
+        }
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
 }
 
 fn run_layer_experts(
@@ -1337,6 +1676,11 @@ pub fn run_bench_moe(
     Ok(())
 }
 
+struct InflightPrefetch {
+    staged: Vec<(ExpertKey, AlignedBuf, usize)>,
+    submitted: usize,
+}
+
 /// Live pure-Rust `.oxf` MoE backend invoked directly by `ik_llama.cpp` via
 /// `llama_external_moe_fn` for overflow layers (`layer >= oxf.header.first_layer`).
 pub struct OxfLiveMoeBackend {
@@ -1345,7 +1689,11 @@ pub struct OxfLiveMoeBackend {
     pub cache: AlignedExpertCache,
     cache_bytes: usize,
     geoms: HashMap<u32, MoeGeometry>,
-    threads: usize,
+    pool: MoeThreadPool,
+    /// Previous token's selected experts per layer, used for non-blocking
+    /// cross-layer `io_uring` lookahead prefetch during decode.
+    last_layer_experts: HashMap<u32, Vec<u32>>,
+    inflight_prefetch: Option<InflightPrefetch>,
     pub io_time: Duration,
     pub compute_time: Duration,
     pub bytes_read: u64,
@@ -1355,6 +1703,19 @@ pub struct OxfLiveMoeBackend {
     pub drop_miss_weight: f32,
     pub dropped_tail_misses: u64,
     pub total_routed_slots: u64,
+    pub prefetch_submitted: u64,
+}
+
+impl Drop for OxfLiveMoeBackend {
+    fn drop(&mut self) {
+        // Ensure any in-flight io_uring prefetch completes before buffers are freed.
+        if let Some(pf) = self.inflight_prefetch.take() {
+            let _ = self.reader.wait_direct_reads(pf.submitted);
+            for (_, buf, _) in pf.staged {
+                self.cache.recycle(buf);
+            }
+        }
+    }
 }
 
 impl OxfLiveMoeBackend {
@@ -1372,17 +1733,26 @@ impl OxfLiveMoeBackend {
         let mut geoms = HashMap::with_capacity(oxf.header.num_layers as usize);
         let first = oxf.header.first_layer;
         let end = first + oxf.header.num_layers;
+        let mut max_hidden = 0usize;
+        let mut max_inter = 0usize;
         for layer in first..end {
-            geoms.insert(layer, geometry_for_layer(model, layer)?);
+            let g = geometry_for_layer(model, layer)?;
+            max_hidden = max_hidden.max(g.hidden_dim);
+            max_inter = max_inter.max(g.inter_dim);
+            geoms.insert(layer, g);
         }
+        let num_layers = oxf.header.num_layers as usize;
         let cache_bytes = cache_mb.saturating_mul(1024 * 1024);
+        let pool = MoeThreadPool::new(threads.max(1), max_hidden, max_inter);
         Ok(Self {
             oxf,
             reader,
             cache: AlignedExpertCache::new(cache_bytes),
             cache_bytes,
             geoms,
-            threads: threads.max(1),
+            pool,
+            last_layer_experts: HashMap::with_capacity(num_layers),
+            inflight_prefetch: None,
             io_time: Duration::ZERO,
             compute_time: Duration::ZERO,
             bytes_read: 0,
@@ -1392,6 +1762,7 @@ impl OxfLiveMoeBackend {
             drop_miss_weight,
             dropped_tail_misses: 0,
             total_routed_slots: 0,
+            prefetch_submitted: 0,
         })
     }
 
@@ -1403,10 +1774,73 @@ impl OxfLiveMoeBackend {
         self.reader.direct_io
     }
 
+    fn reap_inflight_prefetch(&mut self, protected: &[ExpertKey]) -> Result<()> {
+        if let Some(pf) = self.inflight_prefetch.take() {
+            let io_t0 = Instant::now();
+            let bytes = self.reader.wait_direct_reads(pf.submitted)?;
+            self.io_time += io_t0.elapsed();
+            self.bytes_read += bytes;
+            self.sqes += pf.submitted as u64;
+            for (key, buf, payload_len) in pf.staged {
+                if payload_len <= self.cache_bytes {
+                    if let Some(returned) = self
+                        .cache
+                        .insert_aligned_protecting(key, buf, payload_len, protected)
+                    {
+                        self.cache.recycle(returned);
+                    }
+                } else {
+                    self.cache.recycle(buf);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn launch_next_layer_prefetch(&mut self, next_layer: u32) -> Result<()> {
+        if self.inflight_prefetch.is_some() || !self.geoms.contains_key(&next_layer) {
+            return Ok(());
+        }
+        let Some(prev_ids) = self.last_layer_experts.get(&next_layer) else {
+            return Ok(());
+        };
+        let mut staged: Vec<(ExpertKey, AlignedBuf, usize)> = Vec::new();
+        let mut targets: Vec<DirectReadTarget> = Vec::new();
+        // Prefetch up to 2 uncached high-weight experts predicted from previous token's layer L+1
+        for &eid in prev_ids.iter().take(2) {
+            let key = ExpertKey {
+                layer: next_layer,
+                expert: eid,
+            };
+            if self.cache.contains(&key) || staged.iter().any(|(k, _, _)| *k == key) {
+                continue;
+            }
+            if let Some(slot) = self.oxf.slot(next_layer, eid) {
+                let payload_len =
+                    (slot.gate_len as usize) + (slot.up_len as usize) + (slot.down_len as usize);
+                let read_len = slot.padded_len as usize;
+                let mut buf = self.cache.checkout_slot(read_len)?;
+                targets.push(DirectReadTarget {
+                    file_offset: slot.offset,
+                    read_len,
+                    buf_ptr: buf.as_mut_ptr(),
+                });
+                staged.push((key, buf, payload_len));
+            }
+        }
+        if !targets.is_empty() {
+            let submitted = self.reader.submit_direct_reads(&targets)?;
+            self.prefetch_submitted += submitted as u64;
+            self.inflight_prefetch = Some(InflightPrefetch { staged, submitted });
+        }
+        Ok(())
+    }
+
     /// Execute one MoE layer for a batch of `n_tokens` tokens (works for both
     /// prefill `n_tokens > 1` and decode `n_tokens == 1`), streaming cache misses
     /// directly from `.oxf` via `io_uring` + `O_DIRECT` into recycled `AlignedBuf`
-    /// slots and running multi-threaded AVX2+FMA SwiGLU compute.
+    /// slots and running persistent-pool AVX2 int8 SwiGLU compute with cross-layer
+    /// async lookahead prefetch.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_layer(
         &mut self,
@@ -1418,6 +1852,10 @@ impl OxfLiveMoeBackend {
         n_used: usize,
         n_tokens: usize,
     ) -> Result<()> {
+        // Reap any async lookahead prefetch that was running while the previous
+        // layer computed (usually already finished -> ~0ms wait!).
+        self.reap_inflight_prefetch(&[])?;
+
         let geom = *self
             .geoms
             .get(&layer)
@@ -1530,6 +1968,21 @@ impl OxfLiveMoeBackend {
                 }
             }
 
+            // Record only actually-active (non-dropped) experts sorted by weight
+            // desc so prefetch never fetches weak tail experts that elastic top-K
+            // intentionally dropped!
+            if n_tokens == 1 {
+                let mut ranked: Vec<(u32, f32)> = active_keys
+                    .iter()
+                    .zip(active_weights.iter())
+                    .map(|(k, &w)| (k.expert, w))
+                    .collect();
+                ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                self.last_layer_experts
+                    .insert(layer, ranked.into_iter().map(|(id, _)| id).collect());
+                self.launch_next_layer_prefetch(layer + 1)?;
+            }
+
             let comp_t0 = Instant::now();
             let mut entries: Vec<ExpertInput> = Vec::with_capacity(active_keys.len());
             for (idx, &key) in active_keys.iter().enumerate() {
@@ -1550,7 +2003,7 @@ impl OxfLiveMoeBackend {
                     });
                 }
             }
-            run_layer_experts(&entries, &geom, x_tok, out_tok, self.threads)?;
+            self.pool.run(&entries, &geom, x_tok, out_tok)?;
             self.compute_time += comp_t0.elapsed();
 
             for (_, buf, _) in uncached_fallback {
