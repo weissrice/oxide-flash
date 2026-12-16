@@ -44,6 +44,11 @@ pub struct OxideGenStats {
     pub n_gen: i32,
     pub pp_ms: f64,
     pub tg_ms: f64,
+    pub mtp_drafted: i32,
+    pub mtp_accepted: i32,
+    pub mtp_rounds: i32,
+    pub mtp_ms: f64,
+    pub verify_ms: f64,
 }
 
 #[repr(C)]
@@ -61,6 +66,7 @@ extern "C" {
         use_mmap: bool,
         defer_experts: bool,
         external_moe_first_layer: i32,
+        mtp_drafts: i32,
         cbs: OxideMoeCallbacks,
     ) -> *mut OxideEngine;
 
@@ -599,6 +605,7 @@ pub struct InferenceParams {
     pub drop_miss_weight: f32,
     pub vram_cache_mb: usize,
     pub prewarm_profile: Option<PathBuf>,
+    pub mtp_drafts: i32,
 }
 
 pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
@@ -740,6 +747,7 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
             ssd_stream,
             ssd_stream,
             external_moe_first_layer,
+            params.mtp_drafts,
             cbs,
         )
     };
@@ -799,6 +807,25 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
         "  decode:  {} tok in {:.1} ms ({:.1} tok/s)",
         gen_stats.n_gen, gen_stats.tg_ms, tg_tps
     );
+    if gen_stats.mtp_rounds > 0 {
+        let acc_pct = if gen_stats.mtp_drafted > 0 {
+            100.0 * gen_stats.mtp_accepted as f64 / gen_stats.mtp_drafted as f64
+        } else {
+            0.0
+        };
+        let toks_per_round =
+            (gen_stats.mtp_accepted + gen_stats.mtp_rounds) as f64 / gen_stats.mtp_rounds as f64;
+        println!(
+            "  mtp:     rounds={} drafted={} accepted={} ({:.1}%, {:.2} tok/round), draft+upd={:.1} ms, verify={:.1} ms",
+            gen_stats.mtp_rounds,
+            gen_stats.mtp_drafted,
+            gen_stats.mtp_accepted,
+            acc_pct,
+            toks_per_round,
+            gen_stats.mtp_ms,
+            gen_stats.verify_ms,
+        );
+    }
     if let Some(ref oxf) = controller.oxf_backend {
         let total_acc = oxf.cache.hits + oxf.cache.misses;
         let oxf_hit_pct = if total_acc > 0 {

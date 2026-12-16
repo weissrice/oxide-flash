@@ -2270,6 +2270,319 @@ impl OxfLiveMoeBackend {
         Ok(())
     }
 
+    /// Batched multi-token Split-Brain GPU+CPU forward pass for `n_tokens` (up to 16).
+    /// Deduplicates NVMe misses across the entire batch, groups VRAM hits by unique
+    /// expert so each expert's weights are read ONCE from GDDR6 across all tokens in
+    /// the batch, and executes cold RAM experts simultaneously on the AVX2 CPU pool.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_layer_batched_vram(
+        &mut self,
+        layer: u32,
+        geom: MoeGeometry,
+        x: &[f32],
+        topk_ids: &[i32],
+        probs: &[f32],
+        out: &mut [f32],
+        n_used: usize,
+        n_expert: usize,
+        n_tokens: usize,
+        beta: f32,
+    ) -> Result<(u64, u64)> {
+        let h = geom.hidden_dim;
+        out.fill(0.0);
+
+        let mut nudge_changed = 0u64;
+        let mut nudge_total = 0u64;
+        let mut nudged_buf: Vec<f32> = if beta > 0.0 {
+            vec![0.0f32; n_expert]
+        } else {
+            Vec::new()
+        };
+
+        let mut tok_keys: Vec<Vec<ExpertKey>> = Vec::with_capacity(n_tokens);
+        let mut tok_weights: Vec<Vec<f32>> = Vec::with_capacity(n_tokens);
+        let mut all_protected: Vec<ExpertKey> = Vec::with_capacity(n_tokens * n_used);
+        let mut staged: Vec<(ExpertKey, AlignedBuf, usize, u64, usize)> = Vec::new();
+        let mut uncached_fallback: Vec<(ExpertKey, AlignedBuf, usize)> = Vec::new();
+
+        for t in 0..n_tokens {
+            let orig_ids = &topk_ids[t * n_used..(t + 1) * n_used];
+            let probs_tok = &probs[t * n_expert..(t + 1) * n_expert];
+
+            let mut selected_ids: Vec<i32> = Vec::with_capacity(n_used);
+            let mut norm_weights: Vec<f32> = Vec::with_capacity(n_used);
+            if beta > 0.0 {
+                nudged_buf.copy_from_slice(probs_tok);
+                for (eid, val) in nudged_buf.iter_mut().enumerate() {
+                    let key = ExpertKey {
+                        layer,
+                        expert: eid as u32,
+                    };
+                    let bonus = self.nudge_bonus(&key, beta);
+                    if bonus > 0.0 {
+                        *val += bonus;
+                    }
+                }
+                let picked = select_top_k(&nudged_buf, n_used);
+                for &eid in &picked {
+                    let id = eid as i32;
+                    if !orig_ids.contains(&id) {
+                        nudge_changed += 1;
+                    }
+                    selected_ids.push(id);
+                }
+                nudge_total += n_used as u64;
+            } else {
+                selected_ids.extend_from_slice(orig_ids);
+            }
+
+            let mut w_sum = 0.0f32;
+            for &id in &selected_ids {
+                let p = if id >= 0 && (id as usize) < n_expert {
+                    probs_tok[id as usize]
+                } else {
+                    0.0
+                };
+                norm_weights.push(p);
+                w_sum += p;
+            }
+            if w_sum > 1e-8 {
+                let inv = 1.0 / w_sum;
+                for w in &mut norm_weights {
+                    *w *= inv;
+                }
+            }
+
+            let mut best_idx = 0usize;
+            for (i, &w) in norm_weights.iter().enumerate() {
+                if w > norm_weights[best_idx] {
+                    best_idx = i;
+                }
+            }
+
+            let mut active_keys: Vec<ExpertKey> = Vec::with_capacity(n_used);
+            let mut active_weights: Vec<f32> = Vec::with_capacity(n_used);
+            let mut dropped_any = false;
+
+            for (k_idx, &raw_id) in selected_ids.iter().enumerate() {
+                if raw_id < 0 {
+                    continue;
+                }
+                self.total_routed_slots += 1;
+                let key = ExpertKey {
+                    layer,
+                    expert: raw_id as u32,
+                };
+                let w = norm_weights[k_idx];
+                if let Some(ref vram) = self.vram {
+                    if vram.contains(&key) {
+                        active_keys.push(key);
+                        active_weights.push(w);
+                        if !all_protected.contains(&key) {
+                            all_protected.push(key);
+                        }
+                        continue;
+                    }
+                }
+                if self.cache.get_slice(&key).is_some() {
+                    active_keys.push(key);
+                    active_weights.push(w);
+                    if !all_protected.contains(&key) {
+                        all_protected.push(key);
+                    }
+                    continue;
+                }
+                if self.drop_miss_weight > 0.0
+                    && k_idx != best_idx
+                    && w < self.drop_miss_weight
+                {
+                    self.dropped_tail_misses += 1;
+                    dropped_any = true;
+                    continue;
+                }
+                active_keys.push(key);
+                active_weights.push(w);
+                if !all_protected.contains(&key) {
+                    all_protected.push(key);
+                }
+                if staged.iter().any(|(k, _, _, _, _)| *k == key) {
+                    continue;
+                }
+                let slot = self
+                    .oxf
+                    .slot(layer, key.expert)
+                    .ok_or_else(|| anyhow!("missing .oxf slot ({layer}, {})", key.expert))?;
+                let payload_len =
+                    (slot.gate_len as usize) + (slot.up_len as usize) + (slot.down_len as usize);
+                let read_len = slot.padded_len as usize;
+                let buf = self.cache.checkout_slot(read_len)?;
+                staged.push((key, buf, payload_len, slot.offset, read_len));
+            }
+
+            if dropped_any {
+                let w_sum: f32 = active_weights.iter().sum();
+                if w_sum > 1e-8 {
+                    let inv = 1.0 / w_sum;
+                    for w in &mut active_weights {
+                        *w *= inv;
+                    }
+                }
+            }
+
+            tok_keys.push(active_keys);
+            tok_weights.push(active_weights);
+        }
+
+        // Single batched io_uring O_DIRECT read for all unique NVMe misses across the batch.
+        if !staged.is_empty() {
+            let io_t0 = Instant::now();
+            let mut offset = 0usize;
+            while offset < staged.len() {
+                let end = (offset + RING_DEPTH as usize).min(staged.len());
+                let targets: Vec<DirectReadTarget> = staged[offset..end]
+                    .iter_mut()
+                    .map(|(_, buf, _, file_offset, read_len)| DirectReadTarget {
+                        file_offset: *file_offset,
+                        read_len: *read_len,
+                        buf_ptr: buf.as_mut_ptr(),
+                    })
+                    .collect();
+                let submitted = self.reader.submit_direct_reads(&targets)?;
+                let bytes = self.reader.wait_direct_reads(submitted)?;
+                self.bytes_read += bytes;
+                self.sqes += submitted as u64;
+                offset = end;
+            }
+            self.io_time += io_t0.elapsed();
+
+            for (key, buf, payload_len, _, _) in staged {
+                if payload_len <= self.cache_bytes {
+                    self.cache
+                        .insert_aligned_protecting(key, buf, payload_len, &all_protected);
+                } else {
+                    uncached_fallback.push((key, buf, payload_len));
+                }
+            }
+        }
+
+        let comp_t0 = Instant::now();
+        let (gate_len, up_len, _) = expected_expert_lengths(&geom)?;
+
+        // Group VRAM-resident (and promoted) experts by unique expert key across all tokens.
+        let mut unique_keys: Vec<ExpertKey> = Vec::with_capacity(n_tokens * n_used);
+        let mut unique_slots: Vec<u32> = Vec::with_capacity(n_tokens * n_used);
+        let mut unique_tok_masks: Vec<u16> = Vec::with_capacity(n_tokens * n_used);
+        let mut unique_tok_weights: Vec<[f32; 16]> = Vec::with_capacity(n_tokens * n_used);
+        let mut cpu_per_tok: Vec<Vec<ExpertInput>> = vec![Vec::new(); n_tokens];
+
+        {
+            let vram = self.vram.as_mut().unwrap();
+            for t in 0..n_tokens {
+                for (idx, &key) in tok_keys[t].iter().enumerate() {
+                    let w = tok_weights[t][idx];
+                    if let Some(u_idx) = unique_keys.iter().position(|&k| k == key) {
+                        unique_tok_masks[u_idx] |= 1u16 << t;
+                        unique_tok_weights[u_idx][t] += w;
+                        vram.vram_hits += 1;
+                        continue;
+                    }
+                    if let Some(slot) = vram.get_slot(&key) {
+                        unique_keys.push(key);
+                        unique_slots.push(slot);
+                        unique_tok_masks.push(1u16 << t);
+                        let mut tw = [0.0f32; 16];
+                        tw[t] = w;
+                        unique_tok_weights.push(tw);
+                    } else {
+                        let ram_hits = self.cache.entry_hits(&key);
+                        let promote = match vram.min_unprotected_hits(&all_protected) {
+                            None => true,
+                            Some(min_vram_hits) => ram_hits > min_vram_hits.saturating_add(1),
+                        };
+                        if let Some(slice) = self.cache.peek_slice(&key) {
+                            if promote {
+                                let slot =
+                                    vram.upload_expert(key, slice, &all_protected, ram_hits)?;
+                                self.cache.remove_and_recycle(&key);
+                                unique_keys.push(key);
+                                unique_slots.push(slot);
+                                unique_tok_masks.push(1u16 << t);
+                                let mut tw = [0.0f32; 16];
+                                tw[t] = w;
+                                unique_tok_weights.push(tw);
+                            } else {
+                                cpu_per_tok[t].push(ExpertInput {
+                                    addr: slice.as_ptr() as usize,
+                                    len: slice.len(),
+                                    weight: w,
+                                });
+                            }
+                        } else if let Some((_, buf, len)) =
+                            uncached_fallback.iter().find(|(k, _, _)| *k == key)
+                        {
+                            cpu_per_tok[t].push(ExpertInput {
+                                addr: buf.as_ptr() as usize,
+                                len: *len,
+                                weight: w,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pack compact pair arrays in ascending bit order matching kernel's __ffs traversal.
+        let mut unique_pair_offs: Vec<u16> = Vec::with_capacity(unique_slots.len());
+        let mut pair_toks: Vec<u8> = Vec::with_capacity(n_tokens * n_used);
+        let mut pair_weights: Vec<f32> = Vec::with_capacity(n_tokens * n_used);
+        for (u_idx, &mask) in unique_tok_masks.iter().enumerate() {
+            unique_pair_offs.push(pair_toks.len() as u16);
+            let mut m = mask;
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                pair_toks.push(bit as u8);
+                pair_weights.push(unique_tok_weights[u_idx][bit]);
+                m &= m - 1;
+            }
+        }
+
+        let gpu_launched = !unique_slots.is_empty();
+        if gpu_launched {
+            self.vram.as_mut().unwrap().launch_batched_async(
+                &unique_slots,
+                &unique_tok_masks,
+                &unique_pair_offs,
+                &pair_toks,
+                &pair_weights,
+                x,
+                n_tokens,
+                &geom,
+                gate_len,
+                up_len,
+            )?;
+        }
+
+        let mut any_cpu = false;
+        for (t, entries) in cpu_per_tok.iter().enumerate() {
+            if !entries.is_empty() {
+                any_cpu = true;
+                let x_tok = &x[t * h..(t + 1) * h];
+                let out_tok = &mut out[t * h..(t + 1) * h];
+                self.pool.run(entries, &geom, x_tok, out_tok)?;
+            }
+        }
+
+        if gpu_launched {
+            self.vram
+                .as_mut()
+                .unwrap()
+                .finish_batched(out, n_tokens, h, any_cpu)?;
+        }
+        self.compute_time += comp_t0.elapsed();
+
+        Ok((nudge_changed, nudge_total))
+    }
+
     /// Execute one MoE layer for a batch of `n_tokens` tokens (works for both
     /// prefill `n_tokens > 1` and decode `n_tokens == 1`), streaming cache misses
     /// directly from `.oxf` via `io_uring` + `O_DIRECT` into recycled `AlignedBuf`
@@ -2299,6 +2612,33 @@ impl OxfLiveMoeBackend {
         let h = geom.hidden_dim;
         self.calls += 1;
         self.tokens_processed += n_tokens as u64;
+
+        if n_tokens > 1 && self.vram.is_some() {
+            const MAX_BATCH_T: usize = 16;
+            let mut total_changed = 0u64;
+            let mut total_slots = 0u64;
+            let mut t_start = 0usize;
+            while t_start < n_tokens {
+                let t_end = (t_start + MAX_BATCH_T).min(n_tokens);
+                let chunk_t = t_end - t_start;
+                let (c, s) = self.forward_layer_batched_vram(
+                    layer,
+                    geom,
+                    &x[t_start * h..t_end * h],
+                    &topk_ids[t_start * n_used..t_end * n_used],
+                    &probs[t_start * n_expert..t_end * n_expert],
+                    &mut out[t_start * h..t_end * h],
+                    n_used,
+                    n_expert,
+                    chunk_t,
+                    beta,
+                )?;
+                total_changed += c;
+                total_slots += s;
+                t_start = t_end;
+            }
+            return Ok((total_changed, total_slots));
+        }
 
         let mut nudge_changed = 0u64;
         let mut nudge_total = 0u64;

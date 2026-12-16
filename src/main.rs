@@ -99,6 +99,9 @@ enum Commands {
         /// Pre-warm Tier-1 VRAM and Tier-2 RAM caches at startup using a co-activation profile (.prof)
         #[arg(long, value_name = "PATH")]
         prewarm_profile: Option<PathBuf>,
+        /// Native MTP speculative drafting depth (0 = off, 1..4 = draft N tokens via NextN layer)
+        #[arg(long, default_value_t = 0)]
+        mtp_drafts: i32,
     },
     /// Pack routed experts into a page-aligned .oxf file
     Pack {
@@ -263,6 +266,7 @@ fn main() -> Result<()> {
             drop_miss_weight,
             vram_cache_mb,
             prewarm_profile,
+            mtp_drafts,
         } => {
             let params = engine::InferenceParams {
                 prompt,
@@ -281,6 +285,7 @@ fn main() -> Result<()> {
                 drop_miss_weight,
                 vram_cache_mb,
                 prewarm_profile,
+                mtp_drafts,
             };
             engine::run_inference(&model, &params)
         }
