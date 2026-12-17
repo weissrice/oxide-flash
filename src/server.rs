@@ -262,6 +262,10 @@ fn default_repeat_penalty() -> f32 {
     1.05
 }
 
+fn default_enable_thinking() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ChatRequest {
     #[serde(default)]
@@ -278,10 +282,16 @@ pub struct ChatRequest {
     pub repeat_penalty: f32,
     #[serde(default)]
     pub stream: bool,
+    #[serde(default = "default_enable_thinking")]
+    pub enable_thinking: bool,
 }
 
 /// Format OpenAI chat messages as a ChatML prompt ending in the assistant turn.
 pub fn format_chatml(messages: &[ChatMessage]) -> String {
+    format_chatml_with_thinking(messages, None)
+}
+
+pub fn format_chatml_with_thinking(messages: &[ChatMessage], enable_thinking: Option<bool>) -> String {
     let mut prompt = String::new();
     for message in messages {
         prompt.push_str("<|im_start|>");
@@ -290,7 +300,11 @@ pub fn format_chatml(messages: &[ChatMessage]) -> String {
         prompt.push_str(&message.content);
         prompt.push_str("<|im_end|>\n");
     }
-    prompt.push_str("<|im_start|>assistant\n");
+    match enable_thinking {
+        Some(true) => prompt.push_str("<|im_start|>assistant\n<think>\n"),
+        Some(false) => prompt.push_str("<|im_start|>assistant\n<think>\n\n</think>\n\n"),
+        None => prompt.push_str("<|im_start|>assistant\n"),
+    }
     prompt
 }
 
@@ -357,7 +371,7 @@ fn handle_chat(stream: &mut TcpStream, req: &HttpRequest, state: &ServerState) -
         return send_json(stream, 400, "Bad Request", &body.to_string());
     }
 
-    let prompt = format_chatml(&chat.messages);
+    let prompt = format_chatml_with_thinking(&chat.messages, Some(chat.enable_thinking));
     if chat.stream {
         handle_chat_stream(stream, &chat, &prompt, state)
     } else {
@@ -480,6 +494,11 @@ fn handle_chat_stream(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n{CORS_HEADERS}\r\n"
     )?;
     stream.flush()?;
+
+    if chat.enable_thinking {
+        let open_chunk = sse_content_chunk(&id, created, &state.model_name, "<think>\n");
+        let _ = write_sse_chunk(stream, &open_chunk);
+    }
 
     let mut write_failed = false;
     let report = {
