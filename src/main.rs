@@ -109,6 +109,9 @@ enum Commands {
         /// Path to a GGUF LoRA adapter to apply with scale 1.0
         #[arg(long, value_name = "PATH")]
         lora: Option<PathBuf>,
+        /// KV cache quantization type (f16, q8_0, q4_0, q4_1, q5_0, q5_1, iq4_nl)
+        #[arg(long, default_value = "f16")]
+        kv_type: String,
     },
     /// Serve an OpenAI-compatible HTTP API and embedded web chat UI
     Serve {
@@ -153,6 +156,9 @@ enum Commands {
         /// Number of trailing layers whose experts stay on CPU
         #[arg(long, default_value_t = 21)]
         cpu_layers: u32,
+        /// KV cache quantization type (f16, q8_0, q4_0, q4_1, q5_0, q5_1, iq4_nl)
+        #[arg(long, default_value = "f16")]
+        kv_type: String,
     },
     /// Pack routed experts into a page-aligned .oxf file
     Pack {
@@ -327,6 +333,7 @@ fn main() -> Result<()> {
             prewarm_profile,
             mtp_drafts,
             lora,
+            kv_type,
         } => {
             let params = engine::InferenceParams {
                 prompt,
@@ -348,6 +355,7 @@ fn main() -> Result<()> {
                 prewarm_profile,
                 mtp_drafts,
                 lora,
+                kv_type,
             };
             engine::run_inference(&model, &params)
         }
@@ -366,6 +374,7 @@ fn main() -> Result<()> {
             threads,
             n_ctx,
             cpu_layers,
+            kv_type,
         } => {
             let run_params = engine::RunParams {
                 cpu_layers,
@@ -385,6 +394,7 @@ fn main() -> Result<()> {
                 prewarm_profile,
                 mtp_drafts: 0,
                 lora,
+                kv_type,
             };
             server::serve(&model, &run_params, &host, port)
         }

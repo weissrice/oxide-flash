@@ -198,6 +198,17 @@ static int oxide_cb_eval(struct ggml_tensor * t, bool ask, void * user_data) {
     return 1;
 }
 
+static enum ggml_type oxide_parse_kv_type(const char * s) {
+    if (!s || s[0] == '\0' || std::strcmp(s, "f16") == 0) return GGML_TYPE_F16;
+    if (std::strcmp(s, "q8_0") == 0) return GGML_TYPE_Q8_0;
+    if (std::strcmp(s, "q4_0") == 0) return GGML_TYPE_Q4_0;
+    if (std::strcmp(s, "q4_1") == 0) return GGML_TYPE_Q4_1;
+    if (std::strcmp(s, "q5_0") == 0) return GGML_TYPE_Q5_0;
+    if (std::strcmp(s, "q5_1") == 0) return GGML_TYPE_Q5_1;
+    if (std::strcmp(s, "iq4_nl") == 0) return GGML_TYPE_IQ4_NL;
+    return GGML_TYPE_F16;
+}
+
 extern "C" OxideEngine * oxide_engine_create(const char * model_path,
                                              const char * cpu_moe_regex,
                                              int32_t n_gpu_layers,
@@ -208,7 +219,8 @@ extern "C" OxideEngine * oxide_engine_create(const char * model_path,
                                              int32_t external_moe_first_layer,
                                              int32_t mtp_drafts,
                                              OxideMoeCallbacks cbs,
-                                             const char * lora_path) {
+                                             const char * lora_path,
+                                             const char * kv_type) {
     if (!model_path || model_path[0] == '\0') {
         return nullptr;
     }
@@ -257,6 +269,12 @@ extern "C" OxideEngine * oxide_engine_create(const char * model_path,
         cparams.n_threads = static_cast<uint32_t>(n_threads);
         cparams.n_threads_batch = static_cast<uint32_t>(n_threads);
         cparams.flash_attn = true;
+        const enum ggml_type kv_t = oxide_parse_kv_type(kv_type);
+        cparams.type_k = kv_t;
+        cparams.type_v = kv_t;
+        if (kv_t != GGML_TYPE_F16) {
+            cparams.idx_type_k = GGML_TYPE_Q8_0;
+        }
         // When external_moe_first_layer >= 0, router nudging runs directly inside
         // external_moe_fn with zero GPU syncs; disabling cb_eval unlocks CUDA Graph
         // capture on all GPU-resident layers (0..external_moe_first_layer-1)!

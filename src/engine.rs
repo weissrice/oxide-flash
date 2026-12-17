@@ -70,6 +70,7 @@ extern "C" {
         mtp_drafts: i32,
         cbs: OxideMoeCallbacks,
         lora_path: *const c_char,
+        kv_type: *const c_char,
     ) -> *mut OxideEngine;
 
     fn oxide_engine_generate(
@@ -666,6 +667,7 @@ pub struct InferenceParams {
     pub prewarm_profile: Option<PathBuf>,
     pub mtp_drafts: i32,
     pub lora: Option<PathBuf>,
+    pub kv_type: String,
 }
 
 /// Engine-construction parameters shared by `run` and `serve`.
@@ -688,6 +690,7 @@ pub struct RunParams {
     pub prewarm_profile: Option<PathBuf>,
     pub mtp_drafts: i32,
     pub lora: Option<PathBuf>,
+    pub kv_type: String,
 }
 
 impl RunParams {
@@ -710,6 +713,7 @@ impl RunParams {
             prewarm_profile: params.prewarm_profile.clone(),
             mtp_drafts: params.mtp_drafts,
             lora: params.lora.clone(),
+            kv_type: params.kv_type.clone(),
         }
     }
 }
@@ -971,6 +975,8 @@ impl LoadedEngine {
             regex_c.as_ptr()
         };
 
+        let kv_type_c =
+            CString::new(params.kv_type.as_str()).context("kv_type contains NUL")?;
         let load_telemetry = KernelTelemetry::read();
         let engine = unsafe {
             oxide_engine_create(
@@ -985,6 +991,7 @@ impl LoadedEngine {
                 params.mtp_drafts,
                 cbs,
                 lora_c.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
+                kv_type_c.as_ptr(),
             )
         };
         if engine.is_null() {
