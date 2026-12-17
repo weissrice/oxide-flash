@@ -8,10 +8,11 @@ use crate::io::{AlignedBuf, DirectReadTarget, DirectUringReader, RING_DEPTH};
 use crate::oxf::{coalesce_slices, OxfFile, OxfSlot};
 use crate::profile::load_profile;
 use crate::quant::{
-    block_bytes_for_ttype, dequantize_row_iq3_s, dequantize_row_q3_k, dequantize_row_q4_k,
+    block_bytes_for_ttype, dequantize_row_iq2_s, dequantize_row_iq3_s, dequantize_row_iq3_xxs,
+    dequantize_row_iq4_nl, dequantize_row_q2_k, dequantize_row_q3_k, dequantize_row_q4_k,
     dequantize_row_q5_k, dequantize_row_q6_k, ggml_dequantize_row, matvec_quant, matvec_quant_q8,
-    quantize_row_q8_k, row_bytes_for, BlockQ8K, QK_K, TTYPE_IQ3_S, TTYPE_Q3_K, TTYPE_Q4_K,
-    TTYPE_Q5_K, TTYPE_Q6_K,
+    qk_for_ttype, quantize_row_q8_k, row_bytes_for, BlockQ8K, QK_K, TTYPE_IQ2_S, TTYPE_IQ3_S,
+    TTYPE_IQ3_XXS, TTYPE_IQ4_NL, TTYPE_Q2_K, TTYPE_Q3_K, TTYPE_Q4_K, TTYPE_Q5_K, TTYPE_Q6_K,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::HashMap;
@@ -987,6 +988,8 @@ fn check_tensor_parity(
     src: &[u8],
     expected_elements: usize,
 ) -> Result<ParityResult> {
+    let qk = qk_for_ttype(ttype)
+        .ok_or_else(|| anyhow!("{label}: unsupported quant type {ttype}"))?;
     let block_bytes = block_bytes_for_ttype(ttype)
         .ok_or_else(|| anyhow!("{label}: unsupported quant type {ttype}"))?;
     if src.len() % block_bytes != 0 {
@@ -995,7 +998,7 @@ fn check_tensor_parity(
             src.len()
         );
     }
-    let elements = (src.len() / block_bytes) * QK_K;
+    let elements = (src.len() / block_bytes) * qk;
     if elements != expected_elements {
         bail!(
             "{label}: quantized payload yields {elements} elements, expected {expected_elements}"
@@ -1005,11 +1008,15 @@ fn check_tensor_parity(
     let mut rust_out = vec![0.0f32; elements];
     let mut ggml_out = vec![0.0f32; elements];
     match ttype {
+        TTYPE_Q2_K => dequantize_row_q2_k(src, &mut rust_out),
         TTYPE_Q3_K => dequantize_row_q3_k(src, &mut rust_out),
         TTYPE_Q4_K => dequantize_row_q4_k(src, &mut rust_out),
         TTYPE_Q5_K => dequantize_row_q5_k(src, &mut rust_out),
         TTYPE_Q6_K => dequantize_row_q6_k(src, &mut rust_out),
         TTYPE_IQ3_S => dequantize_row_iq3_s(src, &mut rust_out),
+        TTYPE_IQ4_NL => dequantize_row_iq4_nl(src, &mut rust_out),
+        TTYPE_IQ3_XXS => dequantize_row_iq3_xxs(src, &mut rust_out),
+        TTYPE_IQ2_S => dequantize_row_iq2_s(src, &mut rust_out),
         _ => bail!("{label}: unsupported quant type {ttype}"),
     }
     if !ggml_dequantize_row(ttype, src, &mut ggml_out) {
