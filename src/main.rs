@@ -165,6 +165,9 @@ enum Commands {
         /// KV cache quantization type (f16, q8_0, q4_0, q4_1, q5_0, q5_1, iq4_nl)
         #[arg(long, default_value = "f16")]
         kv_type: String,
+        /// Native MTP speculative drafting depth (0 = off, 1..4 = draft N tokens via NextN layer)
+        #[arg(long, default_value_t = 0)]
+        mtp_drafts: i32,
     },
     /// Pack routed experts into a page-aligned .oxf file
     Pack {
@@ -435,6 +438,7 @@ fn main() -> Result<()> {
             n_ctx,
             cpu_layers,
             kv_type,
+            mtp_drafts,
         } => {
             let oxf = resolve_or_auto_pack_oxf(&model, oxf, !no_auto_pack)?;
             let run_params = engine::RunParams {
@@ -453,7 +457,7 @@ fn main() -> Result<()> {
                 drop_miss_weight,
                 vram_cache_mb,
                 prewarm_profile,
-                mtp_drafts: 0,
+                mtp_drafts,
                 lora,
                 kv_type,
             };

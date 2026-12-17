@@ -197,10 +197,12 @@ fn gencode_args(nvcc: &Path) -> Vec<String> {
 }
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(oxide_cuda)");
     println!("cargo:rerun-if-env-changed=IK_LLAMA_ROOT");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=OXIDE_CUDA_ARCHS");
+    println!("cargo:rerun-if-env-changed=OXIDE_DISABLE_CUDA");
 
     let ik_root = resolve_ik_llama_root();
     let include_dir = ik_root.join("include");
@@ -232,57 +234,63 @@ fn main() {
     }
 
     // Compile fused CUDA MoE kernel (csrc/cuda_moe.cu) when nvcc is available.
-    if let Some(cuda_root) = resolve_cuda_root() {
-        let nvcc = cuda_root.join("bin").join("nvcc");
-        let out_dir = env::var("OUT_DIR").expect("OUT_DIR not set");
-        let obj_path = format!("{out_dir}/cuda_moe.o");
-        let lib_path = format!("{out_dir}/liboxide_cuda_moe.a");
+    let disable_cuda = env::var("OXIDE_DISABLE_CUDA")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if !disable_cuda {
+        if let Some(cuda_root) = resolve_cuda_root() {
+            let nvcc = cuda_root.join("bin").join("nvcc");
+            let out_dir = env::var("OUT_DIR").expect("OUT_DIR not set");
+            let obj_path = format!("{out_dir}/cuda_moe.o");
+            let lib_path = format!("{out_dir}/liboxide_cuda_moe.a");
 
-        let mut command = Command::new(&nvcc);
-        command.args(["-O3", "-std=c++17"]);
-        for arg in gencode_args(&nvcc) {
-            command.arg(arg);
-        }
-        command.args([
-            "--compiler-options",
-            "-fPIC",
-            "-c",
-            "csrc/cuda_moe.cu",
-            "-o",
-            &obj_path,
-        ]);
-
-        let status = command.status().expect("failed to invoke nvcc");
-        assert!(status.success(), "nvcc failed to compile csrc/cuda_moe.cu");
-
-        let ar_status = Command::new("ar")
-            .args(["rcs", &lib_path, &obj_path])
-            .status()
-            .expect("failed to invoke ar");
-        assert!(ar_status.success(), "ar failed to archive liboxide_cuda_moe.a");
-
-        // Prefer lib64; some distributions only ship lib.
-        let cuda_lib_dir = {
-            let lib64 = cuda_root.join("lib64");
-            let lib = cuda_root.join("lib");
-            if lib64.is_dir() {
-                lib64
-            } else if lib.is_dir() {
-                lib
-            } else {
-                lib64
+            let mut command = Command::new(&nvcc);
+            command.args(["-O3", "-std=c++17"]);
+            for arg in gencode_args(&nvcc) {
+                command.arg(arg);
             }
-        };
+            command.args([
+                "--compiler-options",
+                "-fPIC",
+                "-c",
+                "csrc/cuda_moe.cu",
+                "-o",
+                &obj_path,
+            ]);
 
-        println!("cargo:rustc-link-search=native={out_dir}");
-        println!("cargo:rustc-link-lib=static=oxide_cuda_moe");
-        println!("cargo:rustc-link-search=native={}", cuda_lib_dir.display());
-        println!("cargo:rustc-link-lib=dylib=cudart");
-        println!(
-            "cargo:rustc-link-arg=-Wl,-rpath,{}",
-            cuda_lib_dir.display()
-        );
-        println!("cargo:rerun-if-changed=csrc/cuda_moe.cu");
+            let status = command.status().expect("failed to invoke nvcc");
+            assert!(status.success(), "nvcc failed to compile csrc/cuda_moe.cu");
+
+            let ar_status = Command::new("ar")
+                .args(["rcs", &lib_path, &obj_path])
+                .status()
+                .expect("failed to invoke ar");
+            assert!(ar_status.success(), "ar failed to archive liboxide_cuda_moe.a");
+
+            // Prefer lib64; some distributions only ship lib.
+            let cuda_lib_dir = {
+                let lib64 = cuda_root.join("lib64");
+                let lib = cuda_root.join("lib");
+                if lib64.is_dir() {
+                    lib64
+                } else if lib.is_dir() {
+                    lib
+                } else {
+                    lib64
+                }
+            };
+
+            println!("cargo:rustc-link-search=native={out_dir}");
+            println!("cargo:rustc-link-lib=static=oxide_cuda_moe");
+            println!("cargo:rustc-link-search=native={}", cuda_lib_dir.display());
+            println!("cargo:rustc-link-lib=dylib=cudart");
+            println!(
+                "cargo:rustc-link-arg=-Wl,-rpath,{}",
+                cuda_lib_dir.display()
+            );
+            println!("cargo:rerun-if-changed=csrc/cuda_moe.cu");
+            println!("cargo:rustc-cfg=oxide_cuda");
+        }
     }
 
     println!(

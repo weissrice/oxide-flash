@@ -1,5 +1,7 @@
 # oxide-flash
 
+[![CI](https://github.com/weissrice/oxide-flash/actions/workflows/ci.yml/badge.svg)](https://github.com/weissrice/oxide-flash/actions/workflows/ci.yml)
+
 **Run 16B–35B+ Mixture-of-Experts LLMs at 128K–256K context on a 6 GB VRAM / 8 GB RAM Linux laptop by streaming experts straight from NVMe.**
 
 oxide-flash keeps attention, shared weights, KV cache, and hot experts in RAM/VRAM while streaming only the cold routed experts from a packed `.oxf` file with `io_uring` + `O_DIRECT`. No OS page cache thrash, no dense-model VRAM requirements.
@@ -19,16 +21,35 @@ Hardware: AMD Ryzen 5 7535HS, 7.0 GiB usable RAM, NVIDIA RTX 4050 Laptop 6 GB VR
 - **Page-aligned `.oxf` packed expert format** — 4 KiB aligned contiguous gate/up/down slabs per expert, with optional activation-profile clustering to place co-activated experts next to each other on disk.
 - **Pure-Rust `io_uring` + `O_DIRECT` async NVMe streaming** — bypasses the OS page cache and pipelines reads with compute.
 - **Exclusive 3-tier NVMe → RAM → VRAM TinyLFU cache** — decaying persistent expert frequencies with `--vram-cache-mb auto` sizing.
-- **Custom multi-arch CUDA DP4A MoE kernels** — `sm_75`–`sm_120` plus PTX, 0 register spills; AVX2 CPU fallback supports Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, IQ3_S, and IQ4_XS.
+- **Custom multi-arch CUDA DP4A MoE kernels** — `sm_75`–`sm_120` plus PTX, 0 register spills; pure-Rust AVX2 CPU fallback for MoE inference.
 - **Elastic Top-K (`--drop-miss-weight`) & scale-invariant cache-aware routing (`--beta-rel`)** — trades a small amount of routing quality for fewer cold NVMe misses.
 - **Quantized KV cache (`--kv-type q4_0`, `q8_0`, `f16`, and more) & multi-turn KV prefix reuse** — long-context inference that fits constrained VRAM/RAM.
 - **Zero-bloat OpenAI-compatible HTTP/SSE server** — `oxide-flash serve` includes automatic GGUF chat template detection (ChatML, Qwen3/4 `<think>`, Llama 3, DeepSeek, Mistral, Gemma) and an embedded web UI.
+- **OpenAI tool calling** — `tools` / `tool_calls` support for coding agents (OpenCode, Cline, Cursor, etc.) via `/v1/chat/completions`.
+
+## Supported Quant Formats
+
+oxide-flash supports 11 GGUF MoE expert quant formats:
+
+- `Q2_K`
+- `Q3_K`
+- `Q4_K`
+- `Q5_K`
+- `Q6_K`
+- `Q8_0`
+- `IQ2_S`
+- `IQ3_XXS`
+- `IQ3_S`
+- `IQ4_NL`
+- `IQ4_XS`
+
+CUDA DP4A coverage is available for the CUDA-supported subset (including `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ3_S`, `IQ4_XS`, `IQ4_NL`, `Q8_0`); the pure-Rust AVX2 CPU path supports the full list above.
 
 ## Requirements
 
 - Linux with kernel 5.10+ (`io_uring`)
-- NVIDIA GPU (Turing `sm_75`+ recommended)
-- CUDA Toolkit
+- NVIDIA GPU (Turing `sm_75`+ recommended) for CUDA acceleration (optional)
+- CUDA Toolkit (optional; only for CUDA builds)
 - Rust toolchain
 - CMake
 - NVMe SSD
@@ -62,6 +83,29 @@ cargo build --release
 
 The portable `serve.sh` resolves its own directory, uses `OXIDE_BIN` to override the binary path, defaults to port `${OXIDE_PORT:-8080}`, auto-adds `--vram-cache-mb auto --cache-mb 256 --kv-type q4_0`, and delegates to `serve.local.sh` for local presets when present.
 
+## Zero-friction `.oxf` auto-pack
+
+For MoE models, oxide-flash can create or reuse a packed `.oxf` automatically:
+
+- `serve` auto-detects/packs a sibling `.oxf` by default (disable with `--no-auto-pack`).
+- `run` can auto-detect/pack with `--auto-pack`.
+- You can always pass an explicit `--oxf <PATH>` to use a specific packed file.
+
+## OpenAI Tool Calling
+
+`oxide-flash serve` exposes an OpenAI-compatible `/v1/chat/completions` endpoint with support for `tools` and `tool_calls`, so it can be used with coding agents such as OpenCode, Cline, Cursor, and other OpenAI-compatible clients.
+
+## CPU-only Linux Builds
+
+On machines without `nvcc` (or when you want a CPU-only build), you can skip CUDA compilation:
+
+```bash
+OXIDE_DISABLE_CUDA=1 cargo test --release
+OXIDE_DISABLE_CUDA=1 cargo build --release
+```
+
+If `nvcc` is absent, the build also skips CUDA compilation automatically. CPU-only builds use the pure-Rust AVX2 MoE path; requesting a VRAM cache (`--vram-cache-mb` > 0 / `auto`) without CUDA compiled in returns a clear error.
+
 ## CLI Subcommands
 
 All flags are long-form; run `oxide-flash <subcommand> --help` for the authoritative list.
@@ -70,8 +114,8 @@ All flags are long-form; run `oxide-flash <subcommand> --help` for the authorita
 | --- | --- | --- |
 | `inspect` | `<model.gguf>` | Inspect GGUF metadata, tensor layout, and routed expert slices |
 | `bench` | `<model.gguf> [--layers 21] [--cache-mb 256] [--steps 20] [--beta 0.15]` | Benchmark NVMe streaming of routed MoE experts |
-| `run` | `<model.gguf> [--prompt <TEXT>] [--max-tokens 64] [--cpu-layers 21] [--cache-mb 256] [--beta 0.0] [--beta-rel 0.0] [--threads 6] [--n-ctx 1024] [--ssd-stream] [--madvise-evict] [--prefetch] [--profile] [--save-profile <PATH>] [--oxf <PATH>] [--drop-miss-weight 0.0] [--vram-cache-mb 0] [--prewarm-profile <PATH>] [--mtp-drafts 0] [--lora <PATH>] [--kv-type f16]` | Real inference through the ik_llama.cpp bridge |
-| `serve` | `<model.gguf> [--host 127.0.0.1] [--port 8080] [--oxf <PATH>] [--lora <PATH>] [--prewarm-profile <PATH>] [--vram-cache-mb 0] [--cache-mb 256] [--beta 0.0] [--beta-rel 0.0] [--drop-miss-weight 0.0] [--threads 6] [--n-ctx 4096] [--cpu-layers 21] [--kv-type f16]` | OpenAI-compatible HTTP/SSE server + embedded web UI |
+| `run` | `<model.gguf> [--prompt <TEXT>] [--max-tokens 64] [--cpu-layers 21] [--cache-mb 256] [--beta 0.0] [--beta-rel 0.0] [--threads 6] [--n-ctx 1024] [--ssd-stream] [--madvise-evict] [--prefetch] [--profile] [--save-profile <PATH>] [--oxf <PATH>] [--auto-pack] [--drop-miss-weight 0.0] [--vram-cache-mb 0] [--prewarm-profile <PATH>] [--mtp-drafts 0] [--lora <PATH>] [--kv-type f16]` | Real inference through the ik_llama.cpp bridge |
+| `serve` | `<model.gguf> [--host 127.0.0.1] [--port 8080] [--oxf <PATH>] [--no-auto-pack] [--lora <PATH>] [--prewarm-profile <PATH>] [--vram-cache-mb 0] [--cache-mb 256] [--beta 0.0] [--beta-rel 0.0] [--drop-miss-weight 0.0] [--threads 6] [--n-ctx 4096] [--cpu-layers 21] [--kv-type f16] [--mtp-drafts 0]` | OpenAI-compatible HTTP/SSE server + embedded web UI |
 | `pack` | `<model.gguf> --out <PATH> [--profile-file <PATH>] [--layers 21]` | Pack trailing routed experts into a page-aligned `.oxf` |
 | `bench-oxf` | `<model.gguf> <model.oxf> [--profile-file <PATH>] [--cache-mb 256] [--steps 40] [--beta 0.015]` | Head-to-head GGUF vs `.oxf` `io_uring` `O_DIRECT` benchmark |
 | `bench-moe` | `<model.gguf> <model.oxf> [--profile-file <PATH>] [--cache-mb 256] [--steps 20] [--threads 6] [--beta 0.015] [--no-pipeline]` | Bit-exact pure-Rust SwiGLU MoE forward benchmark over `.oxf` |
@@ -81,7 +125,7 @@ Notes:
 - `--vram-cache-mb` accepts a MiB budget or `auto`; `0` selects pure-Rust CPU AVX2 execution.
 - `--kv-type` accepts `f16`, `q8_0`, `q4_0`, `q4_1`, `q5_0`, `q5_1`, or `iq4_nl`.
 - `--madvise-evict` and `--prefetch` require `--ssd-stream`.
-- `--mtp-drafts` takes `0` (off) or `1`–`4` native NextN speculative draft tokens.
+- `--mtp-drafts` takes `0` (off) or `1`–`4` native NextN speculative draft tokens (available on `run` and `serve`).
 - `pack --layers N` packs the last `N` layers (clamped to the model's `block_count`); the `.oxf` header records the first MoE layer actually packed.
 
 ## Built With
@@ -90,7 +134,7 @@ oxide-flash is built on top of a minimal patched `ik_llama.cpp` (an 8-file exter
 
 ## Limitations & Roadmap
 
-- **v0.1 is Linux + MoE models only.**
+- **v0.2 is Linux + MoE models only.**
 - macOS and Windows are not yet supported.
 - Dense model offload is not yet supported; the streaming path targets routed MoE experts.
 - Roadmap: additional quantization formats, broader GPU/toolkit coverage, and non-Linux backends.

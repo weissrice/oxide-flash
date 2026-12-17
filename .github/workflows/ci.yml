@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  test-cpu:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build build-essential
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache ik_llama.cpp build
+        uses: actions/cache@v4
+        with:
+          path: third_party/ik_llama.cpp
+          key: ${{ runner.os }}-ik-llama-${{ hashFiles('patches/ik_llama.patch', 'scripts/setup-ik-llama.sh') }}
+
+      - name: Build ik_llama.cpp (CPU-only)
+        run: ./scripts/setup-ik-llama.sh
+
+      - name: Test (CPU-only, no CUDA)
+        env:
+          OXIDE_DISABLE_CUDA: "1"
+        run: cargo test --release

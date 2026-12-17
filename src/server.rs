@@ -92,6 +92,7 @@ pub fn detect_chat_template(raw_template: Option<&str>, arch: &str) -> ChatTempl
 /// Format chat messages for the detected template, returning the prompt and
 /// an optional opening stream prefix (e.g. `<think>\n`) that the model expects
 /// to be part of the emitted assistant content.
+#[allow(dead_code)]
 pub fn format_chat_prompt(
     kind: ChatTemplateKind,
     messages: &[ChatMessage],
@@ -604,6 +605,7 @@ pub struct ChatRequest {
     pub enable_thinking: bool,
     #[serde(default)]
     pub tools: Option<Vec<serde_json::Value>>,
+    #[allow(dead_code)]
     #[serde(default)]
     pub tool_choice: Option<serde_json::Value>,
 }
@@ -788,14 +790,17 @@ fn parse_single_tool_call(raw: &str, index: usize) -> Option<ParsedToolCall> {
 }
 
 /// Format OpenAI chat messages as a ChatML prompt ending in the assistant turn.
+#[allow(dead_code)]
 pub fn format_chatml(messages: &[ChatMessage]) -> String {
     format_chatml_with_thinking(messages, None)
 }
 
+#[allow(dead_code)]
 pub fn format_chatml_with_thinking(messages: &[ChatMessage], enable_thinking: Option<bool>) -> String {
     format_chatml_with_thinking_and_tools(messages, enable_thinking, None)
 }
 
+#[allow(dead_code)]
 pub fn format_chatml_with_thinking_and_tools(
     messages: &[ChatMessage],
     enable_thinking: Option<bool>,

@@ -3,11 +3,18 @@
 
 use crate::cache::ExpertKey;
 use crate::moe_compute::MoeGeometry;
+use anyhow::{bail, Result};
+
+#[cfg(oxide_cuda)]
 use crate::quant::IQ3S_GRID;
-use anyhow::{anyhow, bail, Result};
+#[cfg(oxide_cuda)]
+use anyhow::anyhow;
+#[cfg(oxide_cuda)]
 use std::collections::HashMap;
+#[cfg(oxide_cuda)]
 use std::ffi::c_void;
 
+#[cfg(oxide_cuda)]
 extern "C" {
     fn oxide_cuda_moe_create(
         iq3s_grid_512: *const u32,
@@ -96,10 +103,12 @@ extern "C" {
 }
 
 /// Query currently free GPU VRAM in bytes (0 if CUDA is unavailable).
+#[cfg(oxide_cuda)]
 pub fn cuda_free_vram_bytes() -> usize {
     unsafe { oxide_cuda_free_vram_bytes() }
 }
 
+#[cfg(oxide_cuda)]
 struct VramEntry {
     slot: u32,
     last_used: u64,
@@ -107,6 +116,7 @@ struct VramEntry {
 }
 
 /// Tier-1 GPU VRAM slab cache + fused CUDA SwiGLU MoE executor.
+#[cfg(oxide_cuda)]
 pub struct VramExpertPool {
     ctx: *mut c_void,
     num_slots: usize,
@@ -121,8 +131,10 @@ pub struct VramExpertPool {
     pub vram_bytes_uploaded: u64,
 }
 
+#[cfg(oxide_cuda)]
 unsafe impl Send for VramExpertPool {}
 
+#[cfg(oxide_cuda)]
 impl VramExpertPool {
     pub fn new(
         vram_budget_mb: usize,
@@ -435,6 +447,7 @@ impl VramExpertPool {
     }
 }
 
+#[cfg(oxide_cuda)]
 impl Drop for VramExpertPool {
     fn drop(&mut self) {
         if !self.ctx.is_null() {
@@ -446,6 +459,7 @@ impl Drop for VramExpertPool {
     }
 }
 
+#[cfg(oxide_cuda)]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1044,5 +1058,143 @@ mod tests {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(not(oxide_cuda))]
+pub fn cuda_free_vram_bytes() -> usize {
+    0
+}
+
+/// Tier-1 GPU VRAM slab cache + fused CUDA SwiGLU MoE executor.
+///
+/// Stubbed when oxide-flash is built without CUDA support.
+#[cfg(not(oxide_cuda))]
+pub struct VramExpertPool {
+    _private: (),
+    pub vram_hits: u64,
+    pub vram_misses: u64,
+    pub vram_uploads: u64,
+    pub vram_evictions: u64,
+    pub vram_bytes_uploaded: u64,
+}
+
+#[cfg(not(oxide_cuda))]
+impl VramExpertPool {
+    pub fn new(
+        _vram_budget_mb: usize,
+        _max_expert_bytes: usize,
+        _max_hidden: usize,
+        _max_inter: usize,
+    ) -> Result<Self> {
+        bail!(
+            "oxide-flash was built without CUDA support (nvcc not found or OXIDE_DISABLE_CUDA=1); \
+             rebuild with CUDA available or omit --vram-cache-mb / set it to 0"
+        )
+    }
+
+    pub fn num_slots(&self) -> usize {
+        0
+    }
+
+    /// Maximum expert blob size (bytes) that fits in one VRAM slot.
+    pub fn slot_bytes(&self) -> usize {
+        0
+    }
+
+    pub fn allocated_mib(&self) -> f64 {
+        0.0
+    }
+
+    pub fn contains(&self, _key: &ExpertKey) -> bool {
+        false
+    }
+
+    /// Halve all tracked VRAM hit counts to match TinyLFU periodic aging.
+    pub fn decay_hits(&mut self) {}
+
+    /// Synchronize a resident VRAM entry's hit count with persistent TinyLFU frequency.
+    pub fn set_hits(&mut self, _key: &ExpertKey, _hits: u16) {}
+
+    /// Return the lowest `(hits)` among unprotected VRAM slots (or `None` if a
+    /// free slot is still available). Used for LFU-gated promotion so cold/warm
+    /// RAM experts never ping-pong evict hotter VRAM experts.
+    pub fn min_unprotected_hits(&self, _protected: &[ExpertKey]) -> Option<u16> {
+        None
+    }
+
+    /// Look up an expert in Tier-1 VRAM. Updates recency & frequency on hit.
+    pub fn get_slot(&mut self, _key: &ExpertKey) -> Option<u32> {
+        None
+    }
+
+    /// Upload an expert blob from host RAM into a VRAM slot.
+    pub fn upload_expert(
+        &mut self,
+        _key: ExpertKey,
+        _blob: &[u8],
+        _protected: &[ExpertKey],
+        _initial_hits: u16,
+    ) -> Result<u32> {
+        bail!("oxide-flash was built without CUDA support; VRAM cache is unavailable")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_async(
+        &mut self,
+        _slot_indices: &[u32],
+        _weights: &[f32],
+        _x: &[f32],
+        _geom: &MoeGeometry,
+        _gate_len: usize,
+        _up_len: usize,
+    ) -> Result<()> {
+        bail!("oxide-flash was built without CUDA support; VRAM cache is unavailable")
+    }
+
+    pub fn finish(&mut self, _out: &mut [f32], _accumulate: bool) -> Result<()> {
+        bail!("oxide-flash was built without CUDA support; VRAM cache is unavailable")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_batched_async(
+        &mut self,
+        _unique_slots: &[u32],
+        _unique_tok_masks: &[u16],
+        _unique_pair_offs: &[u16],
+        _pair_toks: &[u8],
+        _pair_weights: &[f32],
+        _x_batched: &[f32],
+        _n_tokens: usize,
+        _geom: &MoeGeometry,
+        _gate_len: usize,
+        _up_len: usize,
+    ) -> Result<()> {
+        bail!("oxide-flash was built without CUDA support; VRAM cache is unavailable")
+    }
+
+    pub fn finish_batched(
+        &mut self,
+        _out_batched: &mut [f32],
+        _n_tokens: usize,
+        _hidden_dim: usize,
+        _accumulate: bool,
+    ) -> Result<()> {
+        bail!("oxide-flash was built without CUDA support; VRAM cache is unavailable")
+    }
+
+    #[allow(dead_code)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_layer(
+        &mut self,
+        _slot_indices: &[u32],
+        _weights: &[f32],
+        _x: &[f32],
+        _out: &mut [f32],
+        _geom: &MoeGeometry,
+        _gate_len: usize,
+        _up_len: usize,
+    ) -> Result<()> {
+        bail!("oxide-flash was built without CUDA support; VRAM cache is unavailable")
     }
 }
