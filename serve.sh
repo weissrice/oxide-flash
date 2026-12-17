@@ -5,6 +5,18 @@ BIN="/home/weiss/AI/oxide-flash/target/release/oxide-flash"
 PRESET="${1:-qwen4-35b}"
 shift || true
 
+HAS_PORT=0
+for arg in "$@"; do
+  if [[ "$arg" == "--port" || "$arg" == --port=* ]]; then
+    HAS_PORT=1
+    break
+  fi
+done
+PORT_ARGS=()
+if [[ "$HAS_PORT" == "0" ]]; then
+  PORT_ARGS=(--port "${OXIDE_PORT:-8080}")
+fi
+
 case "$PRESET" in
   qwen4|qwen4-35b|35b)
     echo "Starting oxide-flash preset: qwen4-35b (128K ctx, q4_0 KV, auto VRAM)"
@@ -22,7 +34,7 @@ case "$PRESET" in
       --threads 8 \
       --n-ctx 131072 \
       --kv-type q4_0 \
-      --port 8080 \
+      "${PORT_ARGS[@]}" \
       "$@"
     ;;
   tenet|tenet-16b|16b)
@@ -39,7 +51,7 @@ case "$PRESET" in
       --threads 8 \
       --n-ctx 262144 \
       --kv-type q4_0 \
-      --port 8080 \
+      "${PORT_ARGS[@]}" \
       "$@"
     ;;
   -h|--help|help)
