@@ -839,6 +839,7 @@ pub struct LoadedEngine {
     pub model_name: String,
     pub model_path: PathBuf,
     pub arch: String,
+    pub chat_template: Option<String>,
     pub total_layers: u32,
     pub cpu_layers: u32,
     pub first_cpu_layer: u32,
@@ -888,6 +889,10 @@ impl LoadedEngine {
                     .to_string()
             });
         let arch = model.info.arch.clone();
+        let chat_template = match model.metadata.get("tokenizer.chat_template") {
+            Some(crate::gguf::MetaValue::String(s)) if !s.is_empty() => Some(s.clone()),
+            _ => None,
+        };
         let total_experts = model.info.expert_count;
         let expert_used_count = model.info.expert_used_count;
 
@@ -1040,6 +1045,7 @@ impl LoadedEngine {
             model_name,
             model_path: path.to_path_buf(),
             arch,
+            chat_template,
             total_layers,
             cpu_layers,
             first_cpu_layer,

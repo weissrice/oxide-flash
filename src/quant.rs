@@ -7,8 +7,20 @@ pub const QK_K: usize = 256;
 pub const BLOCK_Q4_K_BYTES: usize = 144;
 pub const BLOCK_IQ3_S_BYTES: usize = 110;
 
+pub const TTYPE_Q3_K: u32 = 11;
+/// 32-byte `hmask` + 64-byte `qs` + 12-byte packed 6-bit `scales` + 2-byte f16 `d`.
+pub const BLOCK_Q3_K_BYTES: usize = 110;
+
 pub const TTYPE_Q4_K: u32 = 12;
 pub const TTYPE_IQ3_S: u32 = 21;
+
+pub const TTYPE_Q5_K: u32 = 13;
+/// 2-byte f16 `d` + 2-byte f16 `dmin` + 12-byte `scales` + 32-byte `qh` + 128-byte `qs`.
+pub const BLOCK_Q5_K_BYTES: usize = 176;
+
+pub const TTYPE_Q6_K: u32 = 14;
+/// 128-byte `ql` + 64-byte `qh` + 16 x i8 `scales` + 2-byte f16 `d`.
+pub const BLOCK_Q6_K_BYTES: usize = 210;
 
 pub const TTYPE_Q8_0: u32 = 8;
 pub const QK8_0: usize = 32;
@@ -336,6 +348,192 @@ pub fn dequantize_q8_0(src: &[u8], dst: &mut [f32]) {
     }
 }
 
+/// Unpack the 12 packed scale bytes of a Q3_K block into 16 six-bit scales,
+/// exactly mirroring the `aux` bit shuffling in `dequantize_row_q3_K`.
+#[inline]
+fn q3_k_scales(block: &[u8]) -> [u8; 16] {
+    const KMASK1: u32 = 0x0303_0303;
+    const KMASK2: u32 = 0x0f0f_0f0f;
+
+    let aux0 = u32::from_le_bytes([block[96], block[97], block[98], block[99]]);
+    let aux1 = u32::from_le_bytes([block[100], block[101], block[102], block[103]]);
+    let tmp = u32::from_le_bytes([block[104], block[105], block[106], block[107]]);
+
+    let a0 = (aux0 & KMASK2) | (((tmp >> 0) & KMASK1) << 4);
+    let a1 = (aux1 & KMASK2) | (((tmp >> 2) & KMASK1) << 4);
+    let a2 = ((aux0 >> 4) & KMASK2) | (((tmp >> 4) & KMASK1) << 4);
+    let a3 = ((aux1 >> 4) & KMASK2) | (((tmp >> 6) & KMASK1) << 4);
+
+    let mut scales = [0u8; 16];
+    scales[0..4].copy_from_slice(&a0.to_le_bytes());
+    scales[4..8].copy_from_slice(&a1.to_le_bytes());
+    scales[8..12].copy_from_slice(&a2.to_le_bytes());
+    scales[12..16].copy_from_slice(&a3.to_le_bytes());
+    scales
+}
+
+/// Dequantize `src.len() / 110` Q3_K blocks into `dst`.
+pub fn dequantize_row_q3_k(src: &[u8], dst: &mut [f32]) {
+    assert_eq!(
+        src.len() % BLOCK_Q3_K_BYTES,
+        0,
+        "Q3_K source length must be a multiple of {BLOCK_Q3_K_BYTES}"
+    );
+    let nb = src.len() / BLOCK_Q3_K_BYTES;
+    assert_eq!(
+        dst.len(),
+        nb * QK_K,
+        "Q3_K destination length must equal blocks * {QK_K}"
+    );
+
+    for b in 0..nb {
+        let block = &src[b * BLOCK_Q3_K_BYTES..(b + 1) * BLOCK_Q3_K_BYTES];
+        let out = &mut dst[b * QK_K..(b + 1) * QK_K];
+
+        let d_all = load_f16(&block[108..110]);
+        let hm = &block[0..32];
+        let q = &block[32..96];
+        let scales = q3_k_scales(block);
+
+        let mut is = 0usize;
+        let mut o = 0usize;
+        let mut m = 1u8;
+        for half in 0..2usize {
+            let mut shift = 0u32;
+            for _j in 0..4 {
+                let dl = d_all * (scales[is] as i32 - 32) as f32;
+                is += 1;
+                for l in 0..16 {
+                    let qv = ((q[half * 32 + l] >> shift) & 3) as i32;
+                    let sub = if hm[l] & m != 0 { 0 } else { 4 };
+                    out[o] = dl * (qv - sub) as f32;
+                    o += 1;
+                }
+
+                let dl = d_all * (scales[is] as i32 - 32) as f32;
+                is += 1;
+                for l in 0..16 {
+                    let qv = ((q[half * 32 + l + 16] >> shift) & 3) as i32;
+                    let sub = if hm[l + 16] & m != 0 { 0 } else { 4 };
+                    out[o] = dl * (qv - sub) as f32;
+                    o += 1;
+                }
+
+                shift += 2;
+                m <<= 1;
+            }
+        }
+    }
+}
+
+/// Dequantize `src.len() / 176` Q5_K blocks into `dst`.
+pub fn dequantize_row_q5_k(src: &[u8], dst: &mut [f32]) {
+    assert_eq!(
+        src.len() % BLOCK_Q5_K_BYTES,
+        0,
+        "Q5_K source length must be a multiple of {BLOCK_Q5_K_BYTES}"
+    );
+    let nb = src.len() / BLOCK_Q5_K_BYTES;
+    assert_eq!(
+        dst.len(),
+        nb * QK_K,
+        "Q5_K destination length must equal blocks * {QK_K}"
+    );
+
+    for b in 0..nb {
+        let block = &src[b * BLOCK_Q5_K_BYTES..(b + 1) * BLOCK_Q5_K_BYTES];
+        let out = &mut dst[b * QK_K..(b + 1) * QK_K];
+
+        let d = load_f16(&block[0..2]);
+        let min = load_f16(&block[2..4]);
+        let scales = &block[4..16];
+        let qh = &block[16..48];
+        let qs = &block[48..176];
+
+        let mut qoff = 0usize;
+        let mut is = 0usize;
+        let mut o = 0usize;
+        for chunk in 0..4usize {
+            let (sc1, m1) = get_scale_min_k4(is, scales);
+            let d1 = d * sc1 as f32;
+            let min1 = min * m1 as f32;
+            let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+            let d2 = d * sc2 as f32;
+            let min2 = min * m2 as f32;
+
+            let bit1 = 1u8 << (2 * chunk);
+            let bit2 = 1u8 << (2 * chunk + 1);
+            for l in 0..32 {
+                let hi = if qh[l] & bit1 != 0 { 16 } else { 0 };
+                out[o + l] = d1 * ((qs[qoff + l] & 0x0f) as f32 + hi as f32) - min1;
+            }
+            for l in 0..32 {
+                let hi = if qh[l] & bit2 != 0 { 16 } else { 0 };
+                out[o + 32 + l] = d2 * ((qs[qoff + l] >> 4) as f32 + hi as f32) - min2;
+            }
+            qoff += 32;
+            o += 64;
+            is += 2;
+        }
+    }
+}
+
+/// Dequantize `src.len() / 210` Q6_K blocks into `dst`.
+pub fn dequantize_row_q6_k(src: &[u8], dst: &mut [f32]) {
+    assert_eq!(
+        src.len() % BLOCK_Q6_K_BYTES,
+        0,
+        "Q6_K source length must be a multiple of {BLOCK_Q6_K_BYTES}"
+    );
+    let nb = src.len() / BLOCK_Q6_K_BYTES;
+    assert_eq!(
+        dst.len(),
+        nb * QK_K,
+        "Q6_K destination length must equal blocks * {QK_K}"
+    );
+
+    for b in 0..nb {
+        let block = &src[b * BLOCK_Q6_K_BYTES..(b + 1) * BLOCK_Q6_K_BYTES];
+        let out = &mut dst[b * QK_K..(b + 1) * QK_K];
+
+        let d = load_f16(&block[208..210]);
+        let ql = &block[0..128];
+        let qh = &block[128..192];
+        let sc = &block[192..208];
+
+        let mut o = 0usize;
+        let mut ql_off = 0usize;
+        let mut qh_off = 0usize;
+        let mut sc_off = 0usize;
+        for _half in 0..2usize {
+            for l in 0..32 {
+                let is = l / 16;
+                let q1 = ((ql[ql_off + l] & 0x0f) as i32
+                    | (((qh[qh_off + l] >> 0) & 3) as i32) << 4)
+                    - 32;
+                let q2 = ((ql[ql_off + l + 32] & 0x0f) as i32
+                    | (((qh[qh_off + l] >> 2) & 3) as i32) << 4)
+                    - 32;
+                let q3 = ((ql[ql_off + l] >> 4) as i32
+                    | (((qh[qh_off + l] >> 4) & 3) as i32) << 4)
+                    - 32;
+                let q4 = ((ql[ql_off + l + 32] >> 4) as i32
+                    | (((qh[qh_off + l] >> 6) & 3) as i32) << 4)
+                    - 32;
+
+                out[o + l] = d * (sc[sc_off + is] as i8) as f32 * q1 as f32;
+                out[o + l + 32] = d * (sc[sc_off + is + 2] as i8) as f32 * q2 as f32;
+                out[o + l + 64] = d * (sc[sc_off + is + 4] as i8) as f32 * q3 as f32;
+                out[o + l + 96] = d * (sc[sc_off + is + 6] as i8) as f32 * q4 as f32;
+            }
+            o += 128;
+            ql_off += 64;
+            qh_off += 32;
+            sc_off += 8;
+        }
+    }
+}
+
 /// Scalar fused Q4_K dot product (dequantizes on the fly).
 pub fn vec_dot_q4_k_f32_scalar(row_bytes: &[u8], x: &[f32]) -> f32 {
     assert_eq!(row_bytes.len() % BLOCK_Q4_K_BYTES, 0);
@@ -512,6 +710,148 @@ pub fn vec_dot_q8_0_f32_scalar(row_bytes: &[u8], x: &[f32]) -> f32 {
     sum
 }
 
+/// Scalar fused Q3_K dot product (dequantizes on the fly).
+pub fn vec_dot_q3_k_f32_scalar(row_bytes: &[u8], x: &[f32]) -> f32 {
+    assert_eq!(row_bytes.len() % BLOCK_Q3_K_BYTES, 0);
+    let nb = row_bytes.len() / BLOCK_Q3_K_BYTES;
+    assert_eq!(x.len(), nb * QK_K);
+
+    let mut sum = 0.0f32;
+    for b in 0..nb {
+        let block = &row_bytes[b * BLOCK_Q3_K_BYTES..(b + 1) * BLOCK_Q3_K_BYTES];
+        let xb = &x[b * QK_K..(b + 1) * QK_K];
+        let d_all = load_f16(&block[108..110]);
+        let hm = &block[0..32];
+        let q = &block[32..96];
+        let scales = q3_k_scales(block);
+
+        let mut is = 0usize;
+        let mut o = 0usize;
+        let mut m = 1u8;
+        for half in 0..2usize {
+            let mut shift = 0u32;
+            for _j in 0..4 {
+                let dl = d_all * (scales[is] as i32 - 32) as f32;
+                is += 1;
+                for l in 0..16 {
+                    let qv = ((q[half * 32 + l] >> shift) & 3) as i32;
+                    let sub = if hm[l] & m != 0 { 0 } else { 4 };
+                    sum += (dl * (qv - sub) as f32) * xb[o];
+                    o += 1;
+                }
+
+                let dl = d_all * (scales[is] as i32 - 32) as f32;
+                is += 1;
+                for l in 0..16 {
+                    let qv = ((q[half * 32 + l + 16] >> shift) & 3) as i32;
+                    let sub = if hm[l + 16] & m != 0 { 0 } else { 4 };
+                    sum += (dl * (qv - sub) as f32) * xb[o];
+                    o += 1;
+                }
+
+                shift += 2;
+                m <<= 1;
+            }
+        }
+    }
+    sum
+}
+
+/// Scalar fused Q5_K dot product (dequantizes on the fly).
+pub fn vec_dot_q5_k_f32_scalar(row_bytes: &[u8], x: &[f32]) -> f32 {
+    assert_eq!(row_bytes.len() % BLOCK_Q5_K_BYTES, 0);
+    let nb = row_bytes.len() / BLOCK_Q5_K_BYTES;
+    assert_eq!(x.len(), nb * QK_K);
+
+    let mut sum = 0.0f32;
+    for b in 0..nb {
+        let block = &row_bytes[b * BLOCK_Q5_K_BYTES..(b + 1) * BLOCK_Q5_K_BYTES];
+        let xb = &x[b * QK_K..(b + 1) * QK_K];
+        let d = load_f16(&block[0..2]);
+        let min = load_f16(&block[2..4]);
+        let scales = &block[4..16];
+        let qh = &block[16..48];
+        let qs = &block[48..176];
+
+        let mut qoff = 0usize;
+        let mut is = 0usize;
+        let mut o = 0usize;
+        for chunk in 0..4usize {
+            let (sc1, m1) = get_scale_min_k4(is, scales);
+            let d1 = d * sc1 as f32;
+            let min1 = min * m1 as f32;
+            let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+            let d2 = d * sc2 as f32;
+            let min2 = min * m2 as f32;
+
+            let bit1 = 1u8 << (2 * chunk);
+            let bit2 = 1u8 << (2 * chunk + 1);
+            for l in 0..32 {
+                let hi = if qh[l] & bit1 != 0 { 16 } else { 0 };
+                sum += (d1 * ((qs[qoff + l] & 0x0f) as f32 + hi as f32) - min1) * xb[o + l];
+            }
+            for l in 0..32 {
+                let hi = if qh[l] & bit2 != 0 { 16 } else { 0 };
+                sum +=
+                    (d2 * ((qs[qoff + l] >> 4) as f32 + hi as f32) - min2) * xb[o + 32 + l];
+            }
+            qoff += 32;
+            o += 64;
+            is += 2;
+        }
+    }
+    sum
+}
+
+/// Scalar fused Q6_K dot product (dequantizes on the fly).
+pub fn vec_dot_q6_k_f32_scalar(row_bytes: &[u8], x: &[f32]) -> f32 {
+    assert_eq!(row_bytes.len() % BLOCK_Q6_K_BYTES, 0);
+    let nb = row_bytes.len() / BLOCK_Q6_K_BYTES;
+    assert_eq!(x.len(), nb * QK_K);
+
+    let mut sum = 0.0f32;
+    for b in 0..nb {
+        let block = &row_bytes[b * BLOCK_Q6_K_BYTES..(b + 1) * BLOCK_Q6_K_BYTES];
+        let xb = &x[b * QK_K..(b + 1) * QK_K];
+        let d = load_f16(&block[208..210]);
+        let ql = &block[0..128];
+        let qh = &block[128..192];
+        let sc = &block[192..208];
+
+        let mut o = 0usize;
+        let mut ql_off = 0usize;
+        let mut qh_off = 0usize;
+        let mut sc_off = 0usize;
+        for _half in 0..2usize {
+            for l in 0..32 {
+                let is = l / 16;
+                let q1 = ((ql[ql_off + l] & 0x0f) as i32
+                    | (((qh[qh_off + l] >> 0) & 3) as i32) << 4)
+                    - 32;
+                let q2 = ((ql[ql_off + l + 32] & 0x0f) as i32
+                    | (((qh[qh_off + l] >> 2) & 3) as i32) << 4)
+                    - 32;
+                let q3 = ((ql[ql_off + l] >> 4) as i32
+                    | (((qh[qh_off + l] >> 4) & 3) as i32) << 4)
+                    - 32;
+                let q4 = ((ql[ql_off + l + 32] >> 4) as i32
+                    | (((qh[qh_off + l] >> 6) & 3) as i32) << 4)
+                    - 32;
+
+                sum += (d * (sc[sc_off + is] as i8) as f32 * q1 as f32) * xb[o + l];
+                sum += (d * (sc[sc_off + is + 2] as i8) as f32 * q2 as f32) * xb[o + l + 32];
+                sum += (d * (sc[sc_off + is + 4] as i8) as f32 * q3 as f32) * xb[o + l + 64];
+                sum += (d * (sc[sc_off + is + 6] as i8) as f32 * q4 as f32) * xb[o + l + 96];
+            }
+            o += 128;
+            ql_off += 64;
+            qh_off += 32;
+            sc_off += 8;
+        }
+    }
+    sum
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn hsum256_ps(acc: std::arch::x86_64::__m256) -> f32 {
@@ -674,6 +1014,209 @@ pub unsafe fn vec_dot_iq3_s_f32_avx2(row_bytes: &[u8], x: &[f32]) -> f32 {
             qh_off += 2;
             qs_off += 8;
             signs_off += 4;
+        }
+    }
+
+    hsum256_ps(acc)
+}
+
+/// AVX2 Q3_K f32 dot product (dequantizes 8 weights per vector step).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn vec_dot_q3_k_f32_avx2(row_bytes: &[u8], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+
+    assert_eq!(row_bytes.len() % BLOCK_Q3_K_BYTES, 0);
+    let nb = row_bytes.len() / BLOCK_Q3_K_BYTES;
+    assert_eq!(x.len(), nb * QK_K);
+
+    let nibble2 = _mm256_set1_epi32(3);
+    let four = _mm256_set1_epi32(4);
+    let zero = _mm256_setzero_si256();
+    let mut acc = _mm256_setzero_ps();
+
+    for b in 0..nb {
+        let block = &row_bytes[b * BLOCK_Q3_K_BYTES..(b + 1) * BLOCK_Q3_K_BYTES];
+        let base = b * QK_K;
+        let d = load_f16(&block[108..110]);
+        let scales = q3_k_scales(block);
+        let hm = block.as_ptr();
+        let q = block.as_ptr().add(32);
+        let x_ptr = x.as_ptr();
+
+        let mut o = 0usize;
+        let mut m = 1i32;
+        for half in 0..2usize {
+            let mut shift = 0i32;
+            for j in 0..4usize {
+                let dl1 = d * (scales[half * 8 + 2 * j] as i32 - 32) as f32;
+                let dl2 = d * (scales[half * 8 + 2 * j + 1] as i32 - 32) as f32;
+                let vbit = _mm256_set1_epi32(m);
+                for sub in 0..2usize {
+                    let vd = if sub == 0 {
+                        _mm256_set1_ps(dl1)
+                    } else {
+                        _mm256_set1_ps(dl2)
+                    };
+                    for g in 0..2usize {
+                        let l = g * 8;
+                        let qbytes = _mm_loadl_epi64(
+                            q.add(half * 32 + sub * 16 + l) as *const __m128i
+                        );
+                        let vals = _mm256_cvtepu8_epi32(qbytes);
+                        let qv = _mm256_and_si256(
+                            _mm256_srlv_epi32(vals, _mm256_set1_epi32(shift)),
+                            nibble2,
+                        );
+                        let hbytes =
+                            _mm_loadl_epi64(hm.add(sub * 16 + l) as *const __m128i);
+                        let hv = _mm256_cvtepu8_epi32(hbytes);
+                        let unset =
+                            _mm256_cmpeq_epi32(_mm256_and_si256(hv, vbit), zero);
+                        let sub4 = _mm256_and_si256(unset, four);
+                        let qf = _mm256_cvtepi32_ps(_mm256_sub_epi32(qv, sub4));
+                        let xv = _mm256_loadu_ps(x_ptr.add(base + o));
+                        acc = _mm256_fmadd_ps(_mm256_mul_ps(vd, qf), xv, acc);
+                        o += 8;
+                    }
+                }
+                shift += 2;
+                m <<= 1;
+            }
+        }
+    }
+
+    hsum256_ps(acc)
+}
+
+/// AVX2 Q5_K f32 dot product (dequantizes 8 weights per vector step).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn vec_dot_q5_k_f32_avx2(row_bytes: &[u8], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+
+    assert_eq!(row_bytes.len() % BLOCK_Q5_K_BYTES, 0);
+    let nb = row_bytes.len() / BLOCK_Q5_K_BYTES;
+    assert_eq!(x.len(), nb * QK_K);
+
+    let nibble = _mm256_set1_epi32(0x0f);
+    let sixteen = _mm256_set1_epi32(16);
+    let zero = _mm256_setzero_si256();
+    let mut acc = _mm256_setzero_ps();
+
+    for b in 0..nb {
+        let block = &row_bytes[b * BLOCK_Q5_K_BYTES..(b + 1) * BLOCK_Q5_K_BYTES];
+        let base = b * QK_K;
+        let d = load_f16(&block[0..2]);
+        let min = load_f16(&block[2..4]);
+        let scales = &block[4..16];
+        let qh = block.as_ptr().add(16);
+        let qs = block.as_ptr().add(48);
+        let x_ptr = x.as_ptr();
+
+        let mut qoff = 0usize;
+        let mut o = 0usize;
+        for chunk in 0..4usize {
+            let (sc1, m1) = get_scale_min_k4(chunk * 2, scales);
+            let (sc2, m2) = get_scale_min_k4(chunk * 2 + 1, scales);
+            let vd1 = _mm256_set1_ps(d * sc1 as f32);
+            let vm1 = _mm256_set1_ps(min * m1 as f32);
+            let vd2 = _mm256_set1_ps(d * sc2 as f32);
+            let vm2 = _mm256_set1_ps(min * m2 as f32);
+
+            for sub in 0..2usize {
+                let vd = if sub == 0 { vd1 } else { vd2 };
+                let vm = if sub == 0 { vm1 } else { vm2 };
+                let vbit = _mm256_set1_epi32(1i32 << (2 * chunk + sub));
+                for g in 0..4usize {
+                    let l = g * 8;
+                    let qbytes = _mm_loadl_epi64(qs.add(qoff + l) as *const __m128i);
+                    let vals = _mm256_cvtepu8_epi32(qbytes);
+                    let lo = if sub == 0 {
+                        _mm256_and_si256(vals, nibble)
+                    } else {
+                        _mm256_and_si256(_mm256_srli_epi32(vals, 4), nibble)
+                    };
+                    let hbytes = _mm_loadl_epi64(qh.add(l) as *const __m128i);
+                    let hv = _mm256_cvtepu8_epi32(hbytes);
+                    let set =
+                        _mm256_cmpgt_epi32(_mm256_and_si256(hv, vbit), zero);
+                    let hi16 = _mm256_and_si256(set, sixteen);
+                    let qf = _mm256_cvtepi32_ps(_mm256_add_epi32(lo, hi16));
+                    let y = _mm256_fmsub_ps(vd, qf, vm);
+                    let xv = _mm256_loadu_ps(x_ptr.add(base + o + sub * 32 + l));
+                    acc = _mm256_fmadd_ps(y, xv, acc);
+                }
+            }
+            qoff += 32;
+            o += 64;
+        }
+    }
+
+    hsum256_ps(acc)
+}
+
+/// AVX2 Q6_K f32 dot product (dequantizes 8 weights per vector step).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn vec_dot_q6_k_f32_avx2(row_bytes: &[u8], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+
+    assert_eq!(row_bytes.len() % BLOCK_Q6_K_BYTES, 0);
+    let nb = row_bytes.len() / BLOCK_Q6_K_BYTES;
+    assert_eq!(x.len(), nb * QK_K);
+
+    let nibble = _mm256_set1_epi32(0x0f);
+    let three = _mm256_set1_epi32(3);
+    let thirty_two = _mm256_set1_epi32(32);
+    let mut acc = _mm256_setzero_ps();
+
+    for b in 0..nb {
+        let block = &row_bytes[b * BLOCK_Q6_K_BYTES..(b + 1) * BLOCK_Q6_K_BYTES];
+        let base = b * QK_K;
+        let d = load_f16(&block[208..210]);
+        let ql = block.as_ptr();
+        let qh = block.as_ptr().add(128);
+        let sc = block.as_ptr().add(192);
+        let x_ptr = x.as_ptr();
+
+        for half in 0..2usize {
+            for qd in 0..4usize {
+                let ql_base = half * 64 + (qd & 1) * 32;
+                let qh_base = half * 32;
+                let shift = (2 * qd) as i32;
+                let high = qd >= 2;
+                for is in 0..2usize {
+                    let scv = *sc.add(half * 8 + is + 2 * qd) as i8 as f32;
+                    let vd = _mm256_set1_ps(d * scv);
+                    for g in 0..2usize {
+                        let l = is * 16 + g * 8;
+                        let qbytes =
+                            _mm_loadl_epi64(ql.add(ql_base + l) as *const __m128i);
+                        let vals = _mm256_cvtepu8_epi32(qbytes);
+                        let lo = if high {
+                            _mm256_and_si256(_mm256_srli_epi32(vals, 4), nibble)
+                        } else {
+                            _mm256_and_si256(vals, nibble)
+                        };
+                        let hbytes =
+                            _mm_loadl_epi64(qh.add(qh_base + l) as *const __m128i);
+                        let hv = _mm256_cvtepu8_epi32(hbytes);
+                        let hi = _mm256_and_si256(
+                            _mm256_srlv_epi32(hv, _mm256_set1_epi32(shift)),
+                            three,
+                        );
+                        let q = _mm256_sub_epi32(
+                            _mm256_or_si256(lo, _mm256_slli_epi32(hi, 4)),
+                            thirty_two,
+                        );
+                        let y = _mm256_mul_ps(vd, _mm256_cvtepi32_ps(q));
+                        let xv =
+                            _mm256_loadu_ps(x_ptr.add(base + half * 128 + qd * 32 + l));
+                        acc = _mm256_fmadd_ps(y, xv, acc);
+                    }
+                }
+            }
         }
     }
 
@@ -1208,6 +1751,45 @@ pub fn vec_dot_iq3_s_f32(row_bytes: &[u8], x: &[f32]) -> f32 {
     vec_dot_iq3_s_f32_scalar(row_bytes, x)
 }
 
+pub fn vec_dot_q3_k_f32(row_bytes: &[u8], x: &[f32]) -> f32 {
+    assert_eq!(row_bytes.len() % BLOCK_Q3_K_BYTES, 0);
+    let nb = row_bytes.len() / BLOCK_Q3_K_BYTES;
+    assert_eq!(x.len(), nb * QK_K);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            return unsafe { vec_dot_q3_k_f32_avx2(row_bytes, x) };
+        }
+    }
+    vec_dot_q3_k_f32_scalar(row_bytes, x)
+}
+
+pub fn vec_dot_q5_k_f32(row_bytes: &[u8], x: &[f32]) -> f32 {
+    assert_eq!(row_bytes.len() % BLOCK_Q5_K_BYTES, 0);
+    let nb = row_bytes.len() / BLOCK_Q5_K_BYTES;
+    assert_eq!(x.len(), nb * QK_K);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            return unsafe { vec_dot_q5_k_f32_avx2(row_bytes, x) };
+        }
+    }
+    vec_dot_q5_k_f32_scalar(row_bytes, x)
+}
+
+pub fn vec_dot_q6_k_f32(row_bytes: &[u8], x: &[f32]) -> f32 {
+    assert_eq!(row_bytes.len() % BLOCK_Q6_K_BYTES, 0);
+    let nb = row_bytes.len() / BLOCK_Q6_K_BYTES;
+    assert_eq!(x.len(), nb * QK_K);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            return unsafe { vec_dot_q6_k_f32_avx2(row_bytes, x) };
+        }
+    }
+    vec_dot_q6_k_f32_scalar(row_bytes, x)
+}
+
 pub fn vec_dot_iq4_xs_f32(row_bytes: &[u8], x: &[f32]) -> f32 {
     assert_eq!(row_bytes.len() % BLOCK_IQ4_XS_BYTES, 0);
     let nb = row_bytes.len() / BLOCK_IQ4_XS_BYTES;
@@ -1226,7 +1808,9 @@ pub fn vec_dot_q8_0_f32(row_bytes: &[u8], x: &[f32]) -> f32 {
 pub fn qk_for_ttype(ttype: u32) -> Option<usize> {
     match ttype {
         TTYPE_Q8_0 => Some(QK8_0),
-        TTYPE_Q4_K | TTYPE_IQ3_S | TTYPE_IQ4_XS => Some(QK_K),
+        TTYPE_Q3_K | TTYPE_Q4_K | TTYPE_Q5_K | TTYPE_Q6_K | TTYPE_IQ3_S | TTYPE_IQ4_XS => {
+            Some(QK_K)
+        }
         _ => None,
     }
 }
@@ -1234,7 +1818,10 @@ pub fn qk_for_ttype(ttype: u32) -> Option<usize> {
 pub fn block_bytes_for_ttype(ttype: u32) -> Option<usize> {
     match ttype {
         TTYPE_Q8_0 => Some(BLOCK_Q8_0_BYTES),
+        TTYPE_Q3_K => Some(BLOCK_Q3_K_BYTES),
         TTYPE_Q4_K => Some(BLOCK_Q4_K_BYTES),
+        TTYPE_Q5_K => Some(BLOCK_Q5_K_BYTES),
+        TTYPE_Q6_K => Some(BLOCK_Q6_K_BYTES),
         TTYPE_IQ3_S => Some(BLOCK_IQ3_S_BYTES),
         TTYPE_IQ4_XS => Some(BLOCK_IQ4_XS_BYTES),
         _ => None,
@@ -1298,7 +1885,10 @@ pub fn matvec_quant(
     for row in 0..n_rows {
         let row_slice = &weight_bytes[row * row_bytes..(row + 1) * row_bytes];
         out[row] = match ttype {
+            TTYPE_Q3_K => vec_dot_q3_k_f32(row_slice, x),
             TTYPE_Q4_K => vec_dot_q4_k_f32(row_slice, x),
+            TTYPE_Q5_K => vec_dot_q5_k_f32(row_slice, x),
+            TTYPE_Q6_K => vec_dot_q6_k_f32(row_slice, x),
             TTYPE_IQ3_S => vec_dot_iq3_s_f32(row_slice, x),
             TTYPE_IQ4_XS => vec_dot_iq4_xs_f32(row_slice, x),
             TTYPE_Q8_0 => vec_dot_q8_0_f32(row_slice, x),
@@ -1396,7 +1986,10 @@ pub fn matvec_quant_q8(
     for row in 0..n_rows {
         let row_slice = &weight_bytes[row * row_bytes..(row + 1) * row_bytes];
         out[row] = match ttype {
+            TTYPE_Q3_K => vec_dot_q3_k_f32(row_slice, &x_f32),
             TTYPE_Q4_K => vec_dot_q4_k_f32(row_slice, &x_f32),
+            TTYPE_Q5_K => vec_dot_q5_k_f32(row_slice, &x_f32),
+            TTYPE_Q6_K => vec_dot_q6_k_f32(row_slice, &x_f32),
             TTYPE_IQ3_S => vec_dot_iq3_s_f32(row_slice, &x_f32),
             TTYPE_IQ4_XS => vec_dot_iq4_xs_f32(row_slice, &x_f32),
             TTYPE_Q8_0 => vec_dot_q8_0_f32(row_slice, &x_f32),
@@ -1531,6 +2124,51 @@ mod tests {
                 let v = (rng.next_u32() % 255) as i32 - 127;
                 block[2 + j] = (v as i8) as u8;
             }
+        }
+        out
+    }
+
+    fn random_q3_k_blocks(rng: &mut Rng, blocks: usize) -> Vec<u8> {
+        let mut out = vec![0u8; blocks * BLOCK_Q3_K_BYTES];
+        for b in 0..blocks {
+            let block = &mut out[b * BLOCK_Q3_K_BYTES..(b + 1) * BLOCK_Q3_K_BYTES];
+            for byte in block.iter_mut() {
+                *byte = rng.next_u32() as u8;
+            }
+            let d_bits: u16 = [0x1c00, 0x2000, 0x2400, 0x2800, 0x3000]
+                [rng.next_u32() as usize % 5];
+            block[108..110].copy_from_slice(&d_bits.to_le_bytes());
+        }
+        out
+    }
+
+    fn random_q5_k_blocks(rng: &mut Rng, blocks: usize) -> Vec<u8> {
+        let mut out = vec![0u8; blocks * BLOCK_Q5_K_BYTES];
+        for b in 0..blocks {
+            let block = &mut out[b * BLOCK_Q5_K_BYTES..(b + 1) * BLOCK_Q5_K_BYTES];
+            for byte in block.iter_mut().skip(4) {
+                *byte = rng.next_u32() as u8;
+            }
+            let d_bits: u16 = [0x1c00, 0x2000, 0x2400, 0x2800, 0x3000]
+                [rng.next_u32() as usize % 5];
+            let m_bits: u16 = [0x1800, 0x1c00, 0x2000, 0x2400, 0x2800]
+                [rng.next_u32() as usize % 5];
+            block[0..2].copy_from_slice(&d_bits.to_le_bytes());
+            block[2..4].copy_from_slice(&m_bits.to_le_bytes());
+        }
+        out
+    }
+
+    fn random_q6_k_blocks(rng: &mut Rng, blocks: usize) -> Vec<u8> {
+        let mut out = vec![0u8; blocks * BLOCK_Q6_K_BYTES];
+        for b in 0..blocks {
+            let block = &mut out[b * BLOCK_Q6_K_BYTES..(b + 1) * BLOCK_Q6_K_BYTES];
+            for byte in block.iter_mut() {
+                *byte = rng.next_u32() as u8;
+            }
+            let d_bits: u16 = [0x1c00, 0x2000, 0x2400, 0x2800, 0x3000]
+                [rng.next_u32() as usize % 5];
+            block[208..210].copy_from_slice(&d_bits.to_le_bytes());
         }
         out
     }
@@ -1888,6 +2526,170 @@ mod tests {
                 &x_small,
             );
             assert!((out_small[r] - ref_f32).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn ggml_dequant_parity_q3_k_q5_k_q6_k() {
+        let mut rng = Rng::new(0x0bad_5eed_1357_2468);
+        let blocks = 4;
+        let n = blocks * QK_K;
+
+        let q3_bytes = random_q3_k_blocks(&mut rng, blocks);
+        let mut q3_rust = vec![0.0f32; n];
+        let mut q3_ggml = vec![0.0f32; n];
+        dequantize_row_q3_k(&q3_bytes, &mut q3_rust);
+        assert!(
+            ggml_dequantize_row(TTYPE_Q3_K, &q3_bytes, &mut q3_ggml),
+            "ggml to_float missing for Q3_K"
+        );
+        let mut max_diff_q3 = 0.0f32;
+        for i in 0..n {
+            max_diff_q3 = max_diff_q3.max((q3_rust[i] - q3_ggml[i]).abs());
+        }
+        assert!(
+            max_diff_q3 < 1e-5,
+            "Q3_K max_abs_diff vs ggml = {max_diff_q3:e}"
+        );
+
+        let q5_bytes = random_q5_k_blocks(&mut rng, blocks);
+        let mut q5_rust = vec![0.0f32; n];
+        let mut q5_ggml = vec![0.0f32; n];
+        dequantize_row_q5_k(&q5_bytes, &mut q5_rust);
+        assert!(
+            ggml_dequantize_row(TTYPE_Q5_K, &q5_bytes, &mut q5_ggml),
+            "ggml to_float missing for Q5_K"
+        );
+        let mut max_diff_q5 = 0.0f32;
+        for i in 0..n {
+            max_diff_q5 = max_diff_q5.max((q5_rust[i] - q5_ggml[i]).abs());
+        }
+        assert!(
+            max_diff_q5 < 1e-5,
+            "Q5_K max_abs_diff vs ggml = {max_diff_q5:e}"
+        );
+
+        let q6_bytes = random_q6_k_blocks(&mut rng, blocks);
+        let mut q6_rust = vec![0.0f32; n];
+        let mut q6_ggml = vec![0.0f32; n];
+        dequantize_row_q6_k(&q6_bytes, &mut q6_rust);
+        assert!(
+            ggml_dequantize_row(TTYPE_Q6_K, &q6_bytes, &mut q6_ggml),
+            "ggml to_float missing for Q6_K"
+        );
+        let mut max_diff_q6 = 0.0f32;
+        for i in 0..n {
+            max_diff_q6 = max_diff_q6.max((q6_rust[i] - q6_ggml[i]).abs());
+        }
+        assert!(
+            max_diff_q6 < 1e-5,
+            "Q6_K max_abs_diff vs ggml = {max_diff_q6:e}"
+        );
+        eprintln!(
+            "Q3_K/Q5_K/Q6_K ggml parity: {max_diff_q3:e}/{max_diff_q5:e}/{max_diff_q6:e}"
+        );
+    }
+
+    #[test]
+    fn dequantize_then_dot_matches_fused_q3_k_q5_k_q6_k() {
+        let mut rng = Rng::new(0xdead_beef_cafe_f00d);
+        let nblocks = 3;
+        let n = nblocks * QK_K;
+        let x = random_x(&mut rng, n);
+
+        let q3 = random_q3_k_blocks(&mut rng, nblocks);
+        let mut y3 = vec![0.0f32; n];
+        dequantize_row_q3_k(&q3, &mut y3);
+        let naive3: f32 = y3.iter().zip(&x).map(|(w, a)| w * a).sum();
+        let scalar3 = vec_dot_q3_k_f32_scalar(&q3, &x);
+        let public3 = vec_dot_q3_k_f32(&q3, &x);
+        let rel3 = (naive3 - scalar3).abs() / naive3.abs().max(1e-3);
+        let rel3p = (naive3 - public3).abs() / naive3.abs().max(1e-3);
+        assert!(rel3 < 1e-4, "Q3_K naive {naive3} vs scalar {scalar3} rel={rel3}");
+        assert!(rel3p < 1e-4, "Q3_K naive {naive3} vs public {public3} rel={rel3p}");
+
+        let q5 = random_q5_k_blocks(&mut rng, nblocks);
+        let mut y5 = vec![0.0f32; n];
+        dequantize_row_q5_k(&q5, &mut y5);
+        let naive5: f32 = y5.iter().zip(&x).map(|(w, a)| w * a).sum();
+        let scalar5 = vec_dot_q5_k_f32_scalar(&q5, &x);
+        let public5 = vec_dot_q5_k_f32(&q5, &x);
+        let rel5 = (naive5 - scalar5).abs() / naive5.abs().max(1e-3);
+        let rel5p = (naive5 - public5).abs() / naive5.abs().max(1e-3);
+        assert!(rel5 < 1e-4, "Q5_K naive {naive5} vs scalar {scalar5} rel={rel5}");
+        assert!(rel5p < 1e-4, "Q5_K naive {naive5} vs public {public5} rel={rel5p}");
+
+        let q6 = random_q6_k_blocks(&mut rng, nblocks);
+        let mut y6 = vec![0.0f32; n];
+        dequantize_row_q6_k(&q6, &mut y6);
+        let naive6: f32 = y6.iter().zip(&x).map(|(w, a)| w * a).sum();
+        let scalar6 = vec_dot_q6_k_f32_scalar(&q6, &x);
+        let public6 = vec_dot_q6_k_f32(&q6, &x);
+        let rel6 = (naive6 - scalar6).abs() / naive6.abs().max(1e-3);
+        let rel6p = (naive6 - public6).abs() / naive6.abs().max(1e-3);
+        assert!(rel6 < 1e-4, "Q6_K naive {naive6} vs scalar {scalar6} rel={rel6}");
+        assert!(rel6p < 1e-4, "Q6_K naive {naive6} vs public {public6} rel={rel6p}");
+    }
+
+    #[test]
+    fn q3_k_q5_k_q6_k_matvec_paths() {
+        let mut rng = Rng::new(0x77aa_55cc_1234_9876);
+        let n_cols = 512;
+        let n_rows = 3;
+        let x = random_x(&mut rng, n_cols);
+        let mut x_q8 = Vec::new();
+        quantize_row_q8_k(&x, &mut x_q8);
+        let x_from_q8 = dequant_q8_k_to_f32(&x_q8);
+
+        for &ttype in &[TTYPE_Q3_K, TTYPE_Q5_K, TTYPE_Q6_K] {
+            let row_bytes = row_bytes_for(ttype, n_cols).unwrap();
+            let block_bytes = block_bytes_for_ttype(ttype).unwrap();
+            let weights = match ttype {
+                TTYPE_Q3_K => random_q3_k_blocks(&mut rng, n_rows * (n_cols / QK_K)),
+                TTYPE_Q5_K => random_q5_k_blocks(&mut rng, n_rows * (n_cols / QK_K)),
+                TTYPE_Q6_K => random_q6_k_blocks(&mut rng, n_rows * (n_cols / QK_K)),
+                _ => unreachable!(),
+            };
+            assert_eq!(row_bytes, (n_cols / QK_K) * block_bytes);
+            assert_eq!(weights.len(), n_rows * row_bytes);
+
+            let mut out = vec![0.0f32; n_rows];
+            matvec_quant(&weights, ttype, n_rows, n_cols, &x, &mut out).unwrap();
+            for r in 0..n_rows {
+                let row = &weights[r * row_bytes..(r + 1) * row_bytes];
+                let mut deq = vec![0.0f32; n_cols];
+                match ttype {
+                    TTYPE_Q3_K => dequantize_row_q3_k(row, &mut deq),
+                    TTYPE_Q5_K => dequantize_row_q5_k(row, &mut deq),
+                    TTYPE_Q6_K => dequantize_row_q6_k(row, &mut deq),
+                    _ => unreachable!(),
+                }
+                let ref_f32: f32 = deq.iter().zip(&x).map(|(w, a)| w * a).sum();
+                let rel = (out[r] - ref_f32).abs() / ref_f32.abs().max(1e-3);
+                assert!(
+                    rel < 1e-4,
+                    "ttype={ttype} row {r}: matvec={} vs ref={ref_f32} rel={rel}",
+                    out[r]
+                );
+            }
+
+            let mut out_q8 = vec![0.0f32; n_rows];
+            matvec_quant_q8(&weights, ttype, n_rows, n_cols, &x_q8, &mut out_q8).unwrap();
+            for r in 0..n_rows {
+                let row = &weights[r * row_bytes..(r + 1) * row_bytes];
+                let ref_scalar = match ttype {
+                    TTYPE_Q3_K => vec_dot_q3_k_f32_scalar(row, &x_from_q8),
+                    TTYPE_Q5_K => vec_dot_q5_k_f32_scalar(row, &x_from_q8),
+                    TTYPE_Q6_K => vec_dot_q6_k_f32_scalar(row, &x_from_q8),
+                    _ => unreachable!(),
+                };
+                let rel = (out_q8[r] - ref_scalar).abs() / ref_scalar.abs().max(1e-3);
+                assert!(
+                    rel < 1e-4,
+                    "ttype={ttype} row {r}: q8 matvec={} vs scalar={ref_scalar} rel={rel}",
+                    out_q8[r]
+                );
+            }
         }
     }
 }

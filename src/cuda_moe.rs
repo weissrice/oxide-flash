@@ -450,7 +450,10 @@ impl Drop for VramExpertPool {
 mod tests {
     use super::*;
     use crate::moe_compute::forward_expert;
-    use crate::quant::{row_bytes_for, TTYPE_IQ3_S, TTYPE_IQ4_XS, TTYPE_Q4_K, TTYPE_Q8_0};
+    use crate::quant::{
+        row_bytes_for, TTYPE_IQ3_S, TTYPE_IQ4_XS, TTYPE_Q3_K, TTYPE_Q4_K, TTYPE_Q5_K,
+        TTYPE_Q6_K, TTYPE_Q8_0,
+    };
 
     fn make_fake_blob(seed: u64, bytes: usize) -> Vec<u8> {
         let mut state = seed;
@@ -618,6 +621,153 @@ mod tests {
             );
 
             // Batched T=2 path (4-way register-blocked __dp4a kernels).
+            let mut x_batched = Vec::with_capacity(2 * hidden);
+            x_batched.extend_from_slice(&x0);
+            x_batched.extend_from_slice(&x1);
+            let unique_slots = [s0, s1];
+            let unique_tok_masks = [0b11u16, 0b11u16];
+            let unique_pair_offs = [0u16, 2u16];
+            let pair_toks = [0u8, 1u8, 0u8, 1u8];
+            let pair_weights = [weights[0], weights[0], weights[1], weights[1]];
+            let mut gpu_batched = vec![0.0f32; 2 * hidden];
+            pool.launch_batched_async(
+                &unique_slots,
+                &unique_tok_masks,
+                &unique_pair_offs,
+                &pair_toks,
+                &pair_weights,
+                &x_batched,
+                2,
+                &geom,
+                gate_len,
+                up_len,
+            )?;
+            pool.finish_batched(&mut gpu_batched, 2, hidden, false)?;
+
+            let mut max_diff = 0.0f32;
+            let mut max_mag = 0.0f32;
+            for i in 0..2 * hidden {
+                max_diff = max_diff.max((cpu_batched[i] - gpu_batched[i]).abs());
+                max_mag = max_mag.max(cpu_batched[i].abs());
+            }
+            let rel = max_diff / max_mag.max(1e-3);
+            assert!(
+                rel < 4e-2,
+                "batched CUDA vs CPU mismatch for ttype={ttype}: max_diff={max_diff:.5}, max_mag={max_mag:.5}, rel={rel:.5}"
+            );
+        }
+        Ok(())
+    }
+
+    fn set_safe_scales_at(
+        blob: &mut [u8],
+        block_bytes: usize,
+        d_off: usize,
+        dmin_off: Option<usize>,
+    ) {
+        let mut off = 0usize;
+        while off + block_bytes <= blob.len() {
+            blob[off + d_off] = 0x00;
+            blob[off + d_off + 1] = 0x2c; // 0.0625
+            if let Some(m) = dmin_off {
+                blob[off + m] = 0x00;
+                blob[off + m + 1] = 0x28; // 0.03125
+            }
+            off += block_bytes;
+        }
+    }
+
+    #[test]
+    fn cuda_moe_matches_cpu_for_q3_k_q5_k_q6_k() -> Result<()> {
+        let hidden = 512usize;
+        let inter = 256usize;
+        for &(ttype, blk_bytes, d_off, dmin_off) in &[
+            (TTYPE_Q3_K, 110usize, 108usize, None),
+            (TTYPE_Q5_K, 176usize, 0usize, Some(2usize)),
+            (TTYPE_Q6_K, 210usize, 208usize, None),
+        ] {
+            let geom = MoeGeometry {
+                hidden_dim: hidden,
+                inter_dim: inter,
+                gate_ttype: ttype,
+                up_ttype: ttype,
+                down_ttype: ttype,
+            };
+            let gate_len = inter * row_bytes_for(ttype, hidden)?;
+            let up_len = inter * row_bytes_for(ttype, hidden)?;
+            let down_len = hidden * row_bytes_for(ttype, inter)?;
+            let total = gate_len + up_len + down_len;
+
+            let mut blob0 = make_fake_blob(0x2468_ace0_1357_9bdfu64 ^ ttype as u64, total);
+            let mut blob1 =
+                make_fake_blob(0x0fed_cba9_8765_4321u64 ^ ((ttype as u64) << 8), total);
+            for blob in [&mut blob0, &mut blob1] {
+                if ttype == TTYPE_Q6_K {
+                    // Keep the Q6_K per-subblock scales small but valid (i8).
+                    for off in (0..total).step_by(blk_bytes) {
+                        for j in 192..208 {
+                            blob[off + j] = (blob[off + j] % 7) + 1;
+                        }
+                    }
+                }
+                set_safe_scales_at(&mut blob[..gate_len], blk_bytes, d_off, dmin_off);
+                set_safe_scales_at(
+                    &mut blob[gate_len..gate_len + up_len],
+                    blk_bytes,
+                    d_off,
+                    dmin_off,
+                );
+                set_safe_scales_at(&mut blob[gate_len + up_len..], blk_bytes, d_off, dmin_off);
+            }
+
+            let x0: Vec<f32> = (0..hidden)
+                .map(|i| ((i as f32 * 0.037).sin()) * 0.5)
+                .collect();
+            let x1: Vec<f32> = (0..hidden)
+                .map(|i| ((i as f32 * 0.051 + 0.7).cos()) * 0.4)
+                .collect();
+            let weights = [0.65f32, 0.35f32];
+
+            let mut cpu_single = vec![0.0f32; hidden];
+            forward_expert(&blob0, &geom, &x0, weights[0], &mut cpu_single)?;
+            forward_expert(&blob1, &geom, &x0, weights[1], &mut cpu_single)?;
+
+            let mut cpu_batched = vec![0.0f32; 2 * hidden];
+            for (tok, x) in [&x0, &x1].iter().enumerate() {
+                let dst = &mut cpu_batched[tok * hidden..(tok + 1) * hidden];
+                forward_expert(&blob0, &geom, x, weights[0], dst)?;
+                forward_expert(&blob1, &geom, x, weights[1], dst)?;
+            }
+
+            let mut pool = VramExpertPool::new(16, total, hidden, inter)?;
+            assert!(total <= pool.slot_bytes(), "test expert blob must fit a VRAM slot");
+            let k0 = ExpertKey { layer: 21, expert: 0 };
+            let k1 = ExpertKey { layer: 21, expert: 1 };
+            let s0 = pool.upload_expert(k0, &blob0, &[], 0)?;
+            let s1 = pool.upload_expert(k1, &blob1, &[k0], 0)?;
+
+            let mut gpu_single = vec![0.0f32; hidden];
+            pool.forward_layer(
+                &[s0, s1],
+                &weights,
+                &x0,
+                &mut gpu_single,
+                &geom,
+                gate_len,
+                up_len,
+            )?;
+            let mut max_diff = 0.0f32;
+            let mut max_mag = 0.0f32;
+            for i in 0..hidden {
+                max_diff = max_diff.max((cpu_single[i] - gpu_single[i]).abs());
+                max_mag = max_mag.max(cpu_single[i].abs());
+            }
+            let rel = max_diff / max_mag.max(1e-3);
+            assert!(
+                rel < 4e-2,
+                "single CUDA vs CPU mismatch for ttype={ttype}: max_diff={max_diff:.5}, max_mag={max_mag:.5}, rel={rel:.5}"
+            );
+
             let mut x_batched = Vec::with_capacity(2 * hidden);
             x_batched.extend_from_slice(&x0);
             x_batched.extend_from_slice(&x1);

@@ -1,0 +1,228 @@
+diff --git a/include/llama.h b/include/llama.h
+index 11e8e82..d4d9ca7 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -483,8 +483,20 @@ extern "C" {
+         bool defer_experts;    // defer expert mmap residency to speed up model loading (Linux only)
+         bool defer_ple;        // keep sparse tables (PLE, engram) on the file instead of resident in memory (Linux and Windows only)
+         bool swa_compress;     // must match llama_context_params::swa_compress; the fit also assumes that context's n_ubatch
++        int32_t external_moe_first_layer; // >= 0: skip loading routed MoE experts for layers >= this index
+     };
+ 
++    typedef void (*llama_external_moe_fn)(
++            int32_t layer,
++            const float * x,
++            const int32_t * topk_ids,
++            const float * weights,
++            float * out,
++            int32_t n_embd,
++            int32_t n_used,
++            int32_t n_tokens,
++            void * user_data);
++
+     enum llama_moe_cache_policy {
+         LLAMA_MOE_CACHE_POLICY_LRU = 0,
+         LLAMA_MOE_CACHE_POLICY_CLASSLRU = 1,
+@@ -583,6 +595,9 @@ extern "C" {
+         // pinned to cpu_affinity[t % n_cpu_affinity], NULL = no pinning
+         const int32_t * cpu_affinity;
+         int32_t         n_cpu_affinity;
++
++        llama_external_moe_fn external_moe_fn;
++        void *                external_moe_user_data;
+     };
+ 
+     // model quantization parameters
+diff --git a/src/llama-build-context.cpp b/src/llama-build-context.cpp
+index 17755a1..f426774 100644
+--- a/src/llama-build-context.cpp
++++ b/src/llama-build-context.cpp
+@@ -1958,6 +1958,50 @@ llm_expert_gating_func_type   gating_op,
+ 
+     cb(selected_experts, "ffn_moe_topk", il);
+     n_expert_used = selected_experts->ne[0];
++
++    if (up_exps == nullptr && up_gate_exps == nullptr && lctx.cparams.external_moe_fn != nullptr) {
++        GGML_ASSERT(il >= 0 && il < 256);
++        auto & arg = lctx.external_moe_args[il];
++        arg.fn = lctx.cparams.external_moe_fn;
++        arg.user_data = lctx.cparams.external_moe_user_data;
++        arg.layer = il;
++
++        ggml_tensor * x_in = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx, cur);
++        ggml_tensor * ids_in = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx, selected_experts);
++        // Pass full router probabilities [n_expert, n_tokens] so external MoE
++        // backends can perform zero-sync in-callback cache-aware routing without cb_eval.
++        ggml_tensor * w_in = ggml_is_contiguous(probs) ? probs : ggml_cont(ctx, probs);
++
++        ggml_tensor * dst = ggml_map_custom3(
++            ctx,
++            x_in,
++            ids_in,
++            w_in,
++            [](struct ggml_tensor * dst_t, const struct ggml_tensor * a, const struct ggml_tensor * b, const struct ggml_tensor * c, int ith, int nth, void * userdata) {
++                if (ith != 0) {
++                    return;
++                }
++                (void)nth;
++                const auto * arg_p = static_cast<const llama_context::llama_external_moe_arg *>(userdata);
++                arg_p->fn(
++                    arg_p->layer,
++                    static_cast<const float *>(a->data),
++                    static_cast<const int32_t *>(b->data),
++                    static_cast<const float *>(c->data),
++                    static_cast<float *>(dst_t->data),
++                    static_cast<int32_t>(a->ne[0]),
++                    static_cast<int32_t>(b->ne[0]),
++                    static_cast<int32_t>(a->ne[1]),
++                    arg_p->user_data
++                );
++            },
++            1,
++            &arg
++        );
++        cb(dst, "ffn_moe_out", il);
++        return dst;
++    }
++
+     ggml_tensor * weights = ggml_get_rows(ctx,
+             ggml_reshape_3d(ctx, probs, 1, n_expert, n_tokens), selected_experts); // [1, n_expert_used, n_tokens]
+     cb(weights, "ffn_moe_weights", il);
+@@ -2617,7 +2661,7 @@ llm_expert_gating_func_type   gating_op,
+ 
+     auto split_up_exps    = up_exps ? (ggml_split_tensor_t *)up_exps->extra : nullptr;
+     auto split_gate_exps  = gate_exps ? (ggml_split_tensor_t *)gate_exps->extra : nullptr;
+-    auto split_down_exps  = (ggml_split_tensor_t *)down_exps->extra;
++    auto split_down_exps  = down_exps ? (ggml_split_tensor_t *)down_exps->extra : nullptr;
+     auto split_up_shexp   = up_shexp   ? (ggml_split_tensor_t *)up_shexp->extra   : nullptr;
+     auto split_gate_shexp = gate_shexp ? (ggml_split_tensor_t *)gate_shexp->extra : nullptr;
+     auto split_down_shexp = down_shexp ? (ggml_split_tensor_t *)down_shexp->extra : nullptr;
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 904f320..96dca66 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -410,6 +410,13 @@ struct llama_context {
+     struct llama_sampling       sampling;
+     struct llama_kv_cache       kv_self;
+     struct llama_context      * mtp_target_ctx   = nullptr;
++
++    struct llama_external_moe_arg {
++        llama_external_moe_fn fn = nullptr;
++        void * user_data = nullptr;
++        int32_t layer = 0;
++    };
++    llama_external_moe_arg external_moe_args[256];
+     struct llama_control_vector cvec;
+ 
+     std::vector<float> scale_data;
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index 935891e..8d0747c 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -62,6 +62,8 @@ struct llama_cparams {
+     bool mtp;
+     int  worst_graph_tokens;
+     int  dflash_query_capacity = 0; // internal DFlash query capacity override
++    llama_external_moe_fn external_moe_fn = nullptr;
++    void *                external_moe_user_data = nullptr;
+ 
+     enum ggml_type reduce_type;
+     enum ggml_type graph_attn_precision;
+diff --git a/src/llama-load-tensors.cpp b/src/llama-load-tensors.cpp
+index 709d5ac..a722c51 100644
+--- a/src/llama-load-tensors.cpp
++++ b/src/llama-load-tensors.cpp
+@@ -2738,7 +2738,9 @@ bool create_tensors_helper::create_qwen35moe_tensors(const LLM_TN & tn) {
+         }
+ 
+         layer.ffn_gate_inp  = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_GATE_INP,  "weight", i), { n_embd, n_expert }, flags);
+-        use_mmap_buffer &= !create_std_ffn_exps(n_embd, tn, i, flags, n_ff_exp, ctx_split);
++        if (ml.external_moe_first_layer < 0 || i < ml.external_moe_first_layer) {
++            use_mmap_buffer &= !create_std_ffn_exps(n_embd, tn, i, flags, n_ff_exp, ctx_split);
++        }
+ 
+         // Shared experts
+         const int64_t n_ff_shexp = hparams.n_ff_shexp ? hparams.n_ff_shexp : n_ff;
+@@ -6365,6 +6367,9 @@ bool create_tensors_helper::merge_up_gate_exps(const LLM_TN & tn, int i, int bia
+ 
+ bool create_tensors_helper::create_std_ffn_exps(int64_t n_embd, const LLM_TN & tn, int i, int flags, int n_ff_exps_input,
+         ggml_context * ffn_ctx) {
++    if (ml.external_moe_first_layer >= 0 && i >= ml.external_moe_first_layer) {
++        return false;
++    }
+     const int64_t n_expert      = model.hparams.n_expert;
+     const int64_t n_expert_used = model.hparams.n_expert_used;
+     const int64_t n_ff     = model.hparams.n_ff();
+@@ -6394,6 +6399,9 @@ bool create_tensors_helper::create_std_ffn_exps(int64_t n_embd, const LLM_TN & t
+ }
+ 
+ bool create_tensors_helper::create_std_ffn_exps_from_meta(const LLM_TN & tn, int i, int flags, ggml_context * ffn_ctx) {
++    if (ml.external_moe_first_layer >= 0 && i >= ml.external_moe_first_layer) {
++        return false;
++    }
+     auto & layer = model.layers[i];
+     if (!ffn_ctx) {
+         ffn_ctx = ctx_for_layer_split(i);
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index ca30148..7ceb30d 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1286,7 +1286,7 @@ void llama_model_loader::done_getting_tensors() const {
+         LLAMA_LOG_WARN("%s: skipped %d unused tensors (%.1f MiB) -- e.g. a NextN/MTP head when MTP is not requested; per-tensor detail at debug log level\n",
+                 __func__, n_skipped, size_skipped / 1024.0 / 1024.0);
+     }
+-    if (n_created != n_tensors) {
++    if (external_moe_first_layer < 0 && n_created != n_tensors) {
+         throw std::runtime_error(format("%s: wrong number of tensors; expected %d, got %d", __func__, n_tensors, n_created));
+     }
+ }
+diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
+index 9accd37..b4105e7 100644
+--- a/src/llama-model-loader.h
++++ b/src/llama-model-loader.h
+@@ -56,6 +56,7 @@ struct llama_model_loader {
+     bool merge_up_gate_exps = false;
+     bool defer_experts = false;
+     bool defer_ple = false;
++    int32_t external_moe_first_layer = -1;
+     // Explicit --no-mmap with deferred tables: copy dense weights out, alias deferred only.
+     bool defer_copy_dense = false;
+     std::vector<ggml_backend_buffer_type_t> integrated_bufts;
+diff --git a/src/llama.cpp b/src/llama.cpp
+index 665b456..8acb7ac 100644
+--- a/src/llama.cpp
++++ b/src/llama.cpp
+@@ -5958,6 +5958,7 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
+         model.dsa = params.dsa && llama_get_device_count(model, 0) == 0;
+ 
+         ml.defer_ple = params.defer_ple;
++        ml.external_moe_first_layer = params.external_moe_first_layer;
+ 
+         try {
+             llm_load_arch(ml, model);
+@@ -9431,6 +9432,7 @@ struct llama_model_params llama_model_default_params() {
+         /*.defer_experts               =*/ false,
+         /*.defer_ple                   =*/ false,
+         /*.swa_compress                =*/ false,
++        /*.external_moe_first_layer    =*/ -1,
+     };
+ 
+ #ifdef GGML_USE_METAL
+@@ -9519,6 +9521,8 @@ struct llama_context_params llama_context_default_params() {
+         /*.dflash_query_capacity       =*/ 0,
+         /*.cpu_affinity                =*/ nullptr,
+         /*.n_cpu_affinity              =*/ 0,
++        /*.external_moe_fn             =*/ nullptr,
++        /*.external_moe_user_data      =*/ nullptr,
+     };
+ 
+     return result;
+@@ -10098,6 +10102,8 @@ struct llama_context * llama_init_from_model(
+     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+     cparams.worst_graph_tokens = params.worst_case_tokens;
+     cparams.dflash_query_capacity = params.dflash_query_capacity;
++    cparams.external_moe_fn       = params.external_moe_fn;
++    cparams.external_moe_user_data = params.external_moe_user_data;
+ 
+     cparams.reduce_type      = params.type_reduce;
+     cparams.graph_attn_precision = params.type_graph_attn;

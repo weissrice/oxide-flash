@@ -8,9 +8,10 @@ use crate::io::{AlignedBuf, DirectReadTarget, DirectUringReader, RING_DEPTH};
 use crate::oxf::{coalesce_slices, OxfFile, OxfSlot};
 use crate::profile::load_profile;
 use crate::quant::{
-    block_bytes_for_ttype, dequantize_row_iq3_s, dequantize_row_q4_k, ggml_dequantize_row,
-    matvec_quant, matvec_quant_q8, quantize_row_q8_k, row_bytes_for, BlockQ8K, QK_K, TTYPE_IQ3_S,
-    TTYPE_Q4_K,
+    block_bytes_for_ttype, dequantize_row_iq3_s, dequantize_row_q3_k, dequantize_row_q4_k,
+    dequantize_row_q5_k, dequantize_row_q6_k, ggml_dequantize_row, matvec_quant, matvec_quant_q8,
+    quantize_row_q8_k, row_bytes_for, BlockQ8K, QK_K, TTYPE_IQ3_S, TTYPE_Q3_K, TTYPE_Q4_K,
+    TTYPE_Q5_K, TTYPE_Q6_K,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::HashMap;
@@ -486,7 +487,7 @@ impl MoeThreadPool {
                                     acc.fill(0.0);
 
                                     let chunk_size = entries.len().div_ceil(active_workers);
-                                    let start = worker_idx * chunk_size;
+                                    let start = (worker_idx * chunk_size).min(entries.len());
                                     let end = (start + chunk_size).min(entries.len());
                                     for entry in &entries[start..end] {
                                         let blob = unsafe {
@@ -1004,7 +1005,10 @@ fn check_tensor_parity(
     let mut rust_out = vec![0.0f32; elements];
     let mut ggml_out = vec![0.0f32; elements];
     match ttype {
+        TTYPE_Q3_K => dequantize_row_q3_k(src, &mut rust_out),
         TTYPE_Q4_K => dequantize_row_q4_k(src, &mut rust_out),
+        TTYPE_Q5_K => dequantize_row_q5_k(src, &mut rust_out),
+        TTYPE_Q6_K => dequantize_row_q6_k(src, &mut rust_out),
         TTYPE_IQ3_S => dequantize_row_iq3_s(src, &mut rust_out),
         _ => bail!("{label}: unsupported quant type {ttype}"),
     }

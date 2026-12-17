@@ -15,6 +15,223 @@ const CORS_HEADERS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-All
 struct ServerState {
     engine: Arc<Mutex<LoadedEngine>>,
     model_name: String,
+    chat_template: ChatTemplateKind,
+}
+
+/// Automatically detected chat prompt format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatTemplateKind {
+    ChatMlThinking,
+    ChatMl,
+    Llama3,
+    DeepSeek,
+    DeepSeekThinking,
+    Mistral,
+    Gemma,
+}
+
+impl ChatTemplateKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChatTemplateKind::ChatMlThinking => "chatml-thinking",
+            ChatTemplateKind::ChatMl => "chatml",
+            ChatTemplateKind::Llama3 => "llama3",
+            ChatTemplateKind::DeepSeek => "deepseek",
+            ChatTemplateKind::DeepSeekThinking => "deepseek-thinking",
+            ChatTemplateKind::Mistral => "mistral",
+            ChatTemplateKind::Gemma => "gemma",
+        }
+    }
+}
+
+/// Detect the chat template from the model's GGUF `tokenizer.chat_template`
+/// metadata, falling back to the architecture name when it is absent or
+/// unrecognized.
+pub fn detect_chat_template(raw_template: Option<&str>, arch: &str) -> ChatTemplateKind {
+    if let Some(raw) = raw_template {
+        if raw.contains("<|start_header_id|>") {
+            return ChatTemplateKind::Llama3;
+        }
+        if raw.contains("<｜User｜>") || raw.contains("<|User|>") {
+            return if raw.contains("<think>") {
+                ChatTemplateKind::DeepSeekThinking
+            } else {
+                ChatTemplateKind::DeepSeek
+            };
+        }
+        if raw.contains("<start_of_turn>") {
+            return ChatTemplateKind::Gemma;
+        }
+        if raw.contains("[INST]") {
+            return ChatTemplateKind::Mistral;
+        }
+        if raw.contains("<|im_start|>") {
+            return if raw.contains("<think>") || raw.contains("enable_thinking") {
+                ChatTemplateKind::ChatMlThinking
+            } else {
+                ChatTemplateKind::ChatMl
+            };
+        }
+    }
+    let lower = arch.to_ascii_lowercase();
+    if lower.contains("qwen3") || lower.contains("qwen4") {
+        ChatTemplateKind::ChatMlThinking
+    } else if lower.contains("llama") {
+        ChatTemplateKind::Llama3
+    } else if lower.contains("gemma") {
+        ChatTemplateKind::Gemma
+    } else if lower.contains("deepseek") {
+        ChatTemplateKind::DeepSeek
+    } else if lower.contains("mistral") || lower.contains("mixtral") {
+        ChatTemplateKind::Mistral
+    } else {
+        ChatTemplateKind::ChatMl
+    }
+}
+
+/// Format chat messages for the detected template, returning the prompt and
+/// an optional opening stream prefix (e.g. `<think>\n`) that the model expects
+/// to be part of the emitted assistant content.
+pub fn format_chat_prompt(
+    kind: ChatTemplateKind,
+    messages: &[ChatMessage],
+    enable_thinking: bool,
+) -> (String, Option<&'static str>) {
+    match kind {
+        ChatTemplateKind::ChatMlThinking => (
+            format_chatml_with_thinking(messages, Some(enable_thinking)),
+            if enable_thinking {
+                Some("<think>\n")
+            } else {
+                None
+            },
+        ),
+        ChatTemplateKind::ChatMl => (format_chatml(messages), None),
+        ChatTemplateKind::Llama3 => {
+            let mut prompt = String::from("<|begin_of_text|>");
+            for message in messages {
+                prompt.push_str("<|start_header_id|>");
+                prompt.push_str(&message.role);
+                prompt.push_str("<|end_header_id|>\n\n");
+                prompt.push_str(&message.content);
+                prompt.push_str("<|eot_id|>");
+            }
+            prompt.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+            (prompt, None)
+        }
+        ChatTemplateKind::DeepSeek | ChatTemplateKind::DeepSeekThinking => {
+            let mut prompt = String::new();
+            for message in messages {
+                if message.role == "system" {
+                    prompt.push_str(&message.content);
+                }
+            }
+            for message in messages {
+                match message.role.as_str() {
+                    "system" => {}
+                    "assistant" => {
+                        prompt.push_str("<｜Assistant｜>");
+                        prompt.push_str(&message.content);
+                        prompt.push_str("<｜end▁of▁sentence｜>");
+                    }
+                    _ => {
+                        prompt.push_str("<｜User｜>");
+                        prompt.push_str(&message.content);
+                    }
+                }
+            }
+            if kind == ChatTemplateKind::DeepSeekThinking {
+                if enable_thinking {
+                    prompt.push_str("<｜Assistant｜><think>\n");
+                    (prompt, Some("<think>\n"))
+                } else {
+                    prompt.push_str("<｜Assistant｜><think>\n</think>\n");
+                    (prompt, None)
+                }
+            } else {
+                prompt.push_str("<｜Assistant｜>");
+                (prompt, None)
+            }
+        }
+        ChatTemplateKind::Mistral => {
+            let mut prompt = String::new();
+            let mut system_prompt = String::new();
+            for message in messages {
+                if message.role == "system" {
+                    if !system_prompt.is_empty() {
+                        system_prompt.push('\n');
+                    }
+                    system_prompt.push_str(&message.content);
+                }
+            }
+            let mut folded_system = !system_prompt.is_empty();
+            for message in messages {
+                match message.role.as_str() {
+                    "system" => {}
+                    "assistant" => {
+                        prompt.push_str(&message.content);
+                        prompt.push_str("</s>");
+                    }
+                    _ => {
+                        prompt.push_str("[INST] ");
+                        if folded_system {
+                            prompt.push_str(&system_prompt);
+                            prompt.push_str("\n\n");
+                            folded_system = false;
+                        }
+                        prompt.push_str(&message.content);
+                        prompt.push_str(" [/INST]");
+                    }
+                }
+            }
+            if folded_system {
+                prompt.push_str("[INST] ");
+                prompt.push_str(&system_prompt);
+                prompt.push_str(" [/INST]");
+            }
+            (prompt, None)
+        }
+        ChatTemplateKind::Gemma => {
+            let mut prompt = String::new();
+            let mut system_prompt = String::new();
+            for message in messages {
+                if message.role == "system" {
+                    if !system_prompt.is_empty() {
+                        system_prompt.push('\n');
+                    }
+                    system_prompt.push_str(&message.content);
+                }
+            }
+            let mut folded_system = !system_prompt.is_empty();
+            for message in messages {
+                match message.role.as_str() {
+                    "system" => {}
+                    "assistant" => {
+                        prompt.push_str("<start_of_turn>model\n");
+                        prompt.push_str(&message.content);
+                        prompt.push_str("<end_of_turn>\n");
+                    }
+                    _ => {
+                        prompt.push_str("<start_of_turn>user\n");
+                        if folded_system {
+                            prompt.push_str(&system_prompt);
+                            prompt.push_str("\n\n");
+                            folded_system = false;
+                        }
+                        prompt.push_str(&message.content);
+                        prompt.push_str("<end_of_turn>\n");
+                    }
+                }
+            }
+            if folded_system {
+                prompt.push_str("<start_of_turn>user\n");
+                prompt.push_str(&system_prompt);
+                prompt.push_str("<end_of_turn>\n");
+            }
+            prompt.push_str("<start_of_turn>model\n");
+            (prompt, None)
+        }
+    }
 }
 
 /// Start the OpenAI-compatible HTTP server with an already-loaded model.
@@ -23,12 +240,18 @@ pub fn serve(model: &Path, run: &RunParams, host: &str, port: u16) -> Result<()>
         .with_context(|| format!("failed to bind {host}:{port}"))?;
     let loaded = LoadedEngine::load(model, run)?;
     let model_name = loaded.model_name.clone();
+    let chat_template = detect_chat_template(loaded.chat_template.as_deref(), &loaded.arch);
     let engine = Arc::new(Mutex::new(loaded));
-    let state = Arc::new(ServerState { engine, model_name });
+    let state = Arc::new(ServerState {
+        engine,
+        model_name,
+        chat_template,
+    });
 
     println!("oxide-flash serve");
     println!("  model: {}", model.display());
     println!("  model name: {}", state.model_name);
+    println!("  chat template: {}", state.chat_template.as_str());
     println!("  listening: http://{}:{}/", host, port);
 
     for stream in listener.incoming() {
@@ -67,7 +290,11 @@ fn route(stream: &mut TcpStream, req: &HttpRequest, state: &ServerState) -> io::
         ("OPTIONS", _) => send_empty(stream, 204, "No Content"),
         ("GET", "/") => send_html(stream, INDEX_HTML),
         ("GET", "/health") => {
-            let body = json!({"status": "ok", "model": state.model_name});
+            let body = json!({
+                "status": "ok",
+                "model": state.model_name,
+                "chat_template": state.chat_template.as_str()
+            });
             send_json(stream, 200, "OK", &body.to_string())
         }
         ("GET", "/v1/models") => {
@@ -371,11 +598,15 @@ fn handle_chat(stream: &mut TcpStream, req: &HttpRequest, state: &ServerState) -
         return send_json(stream, 400, "Bad Request", &body.to_string());
     }
 
-    let prompt = format_chatml_with_thinking(&chat.messages, Some(chat.enable_thinking));
+    let (prompt, opening_prefix) = format_chat_prompt(
+        state.chat_template,
+        &chat.messages,
+        chat.enable_thinking,
+    );
     if chat.stream {
-        handle_chat_stream(stream, &chat, &prompt, state)
+        handle_chat_stream(stream, &chat, &prompt, opening_prefix, state)
     } else {
-        handle_chat_complete(stream, &chat, &prompt, state)
+        handle_chat_complete(stream, &chat, &prompt, opening_prefix, state)
     }
 }
 
@@ -383,11 +614,12 @@ fn handle_chat_complete(
     stream: &mut TcpStream,
     chat: &ChatRequest,
     prompt: &str,
+    opening_prefix: Option<&'static str>,
     state: &ServerState,
 ) -> io::Result<()> {
     let id = completion_id();
     let created = unix_now();
-    let mut output = String::new();
+    let mut output = String::from(opening_prefix.unwrap_or(""));
     let report = {
         let mut engine = state
             .engine
@@ -485,6 +717,7 @@ fn handle_chat_stream(
     stream: &mut TcpStream,
     chat: &ChatRequest,
     prompt: &str,
+    opening_prefix: Option<&'static str>,
     state: &ServerState,
 ) -> io::Result<()> {
     let id = completion_id();
@@ -495,8 +728,8 @@ fn handle_chat_stream(
     )?;
     stream.flush()?;
 
-    if chat.enable_thinking {
-        let open_chunk = sse_content_chunk(&id, created, &state.model_name, "<think>\n");
+    if let Some(prefix) = opening_prefix {
+        let open_chunk = sse_content_chunk(&id, created, &state.model_name, prefix);
         let _ = write_sse_chunk(stream, &open_chunk);
     }
 
@@ -579,6 +812,161 @@ mod tests {
             format_chatml(&messages),
             "<|im_start|>system\nYou are concise.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
         );
+    }
+
+    #[test]
+    fn detects_chat_templates_from_metadata_and_arch() {
+        let cases: &[(Option<&str>, &str, ChatTemplateKind)] = &[
+            (
+                Some("{{ <|start_header_id|>user<|end_header_id|> }}"),
+                "",
+                ChatTemplateKind::Llama3,
+            ),
+            (
+                Some("{{ <|User|>user <think> }}"),
+                "",
+                ChatTemplateKind::DeepSeekThinking,
+            ),
+            (
+                Some("<｜User｜>{{ user }}"),
+                "",
+                ChatTemplateKind::DeepSeek,
+            ),
+            (
+                Some("<start_of_turn>user"),
+                "",
+                ChatTemplateKind::Gemma,
+            ),
+            (Some("[INST] {{ user }} [/INST]"), "", ChatTemplateKind::Mistral),
+            (
+                Some("<|im_start|>user<think>"),
+                "",
+                ChatTemplateKind::ChatMlThinking,
+            ),
+            (
+                Some("<|im_start|>user {% if enable_thinking %}"),
+                "",
+                ChatTemplateKind::ChatMlThinking,
+            ),
+            (
+                Some("<|im_start|>user\n{{ content }}<|im_end|>"),
+                "",
+                ChatTemplateKind::ChatMl,
+            ),
+            (None, "qwen3moe", ChatTemplateKind::ChatMlThinking),
+            (None, "Qwen4Moe", ChatTemplateKind::ChatMlThinking),
+            (None, "llama", ChatTemplateKind::Llama3),
+            (None, "gemma3", ChatTemplateKind::Gemma),
+            (None, "deepseek2", ChatTemplateKind::DeepSeek),
+            (None, "mistral", ChatTemplateKind::Mistral),
+            (None, "mixtral", ChatTemplateKind::Mistral),
+            (None, "unknown", ChatTemplateKind::ChatMl),
+            (Some("unrecognized"), "unknown", ChatTemplateKind::ChatMl),
+        ];
+        for (raw, arch, expected) in cases {
+            assert_eq!(detect_chat_template(*raw, arch), *expected, "raw={raw:?} arch={arch}");
+        }
+    }
+
+    fn demo_messages() -> Vec<ChatMessage> {
+        vec![
+            ChatMessage {
+                role: "system".to_string(),
+                content: "You are concise.".to_string(),
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: "Hi".to_string(),
+            },
+            ChatMessage {
+                role: "assistant".to_string(),
+                content: "Hello!".to_string(),
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: "Bye".to_string(),
+            },
+        ]
+    }
+
+    #[test]
+    fn formats_all_chat_templates() {
+        let messages = demo_messages();
+
+        // ChatML without thinking
+        let (prompt, prefix) = format_chat_prompt(ChatTemplateKind::ChatMl, &messages, true);
+        assert_eq!(
+            prompt,
+            "<|im_start|>system\nYou are concise.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nHello!<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n"
+        );
+        assert_eq!(prefix, None);
+
+        // ChatML thinking on
+        let (prompt, prefix) = format_chat_prompt(ChatTemplateKind::ChatMlThinking, &messages, true);
+        assert_eq!(
+            prompt,
+            "<|im_start|>system\nYou are concise.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nHello!<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n<think>\n"
+        );
+        assert_eq!(prefix, Some("<think>\n"));
+
+        // ChatML thinking off
+        let (prompt, prefix) =
+            format_chat_prompt(ChatTemplateKind::ChatMlThinking, &messages, false);
+        assert_eq!(
+            prompt,
+            "<|im_start|>system\nYou are concise.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nHello!<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        );
+        assert_eq!(prefix, None);
+
+        // Llama3
+        let (prompt, prefix) = format_chat_prompt(ChatTemplateKind::Llama3, &messages, true);
+        assert_eq!(
+            prompt,
+            "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nYou are concise.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\nHello!<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nBye<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+        );
+        assert_eq!(prefix, None);
+
+        // DeepSeek
+        let (prompt, prefix) = format_chat_prompt(ChatTemplateKind::DeepSeek, &messages, true);
+        assert_eq!(
+            prompt,
+            "You are concise.<｜User｜>Hi<｜Assistant｜>Hello!<｜end▁of▁sentence｜><｜User｜>Bye<｜Assistant｜>"
+        );
+        assert_eq!(prefix, None);
+
+        // DeepSeek thinking on
+        let (prompt, prefix) =
+            format_chat_prompt(ChatTemplateKind::DeepSeekThinking, &messages, true);
+        assert_eq!(
+            prompt,
+            "You are concise.<｜User｜>Hi<｜Assistant｜>Hello!<｜end▁of▁sentence｜><｜User｜>Bye<｜Assistant｜><think>\n"
+        );
+        assert_eq!(prefix, Some("<think>\n"));
+
+        // DeepSeek thinking off
+        let (prompt, prefix) =
+            format_chat_prompt(ChatTemplateKind::DeepSeekThinking, &messages, false);
+        assert_eq!(
+            prompt,
+            "You are concise.<｜User｜>Hi<｜Assistant｜>Hello!<｜end▁of▁sentence｜><｜User｜>Bye<｜Assistant｜><think>\n</think>\n"
+        );
+        assert_eq!(prefix, None);
+
+        // Mistral
+        let (prompt, prefix) = format_chat_prompt(ChatTemplateKind::Mistral, &messages, true);
+        assert_eq!(
+            prompt,
+            "[INST] You are concise.\n\nHi [/INST]Hello!</s>[INST] Bye [/INST]"
+        );
+        assert_eq!(prefix, None);
+
+        // Gemma
+        let (prompt, prefix) = format_chat_prompt(ChatTemplateKind::Gemma, &messages, true);
+        assert_eq!(
+            prompt,
+            "<start_of_turn>user\nYou are concise.\n\nHi<end_of_turn>\n<start_of_turn>model\nHello!<end_of_turn>\n<start_of_turn>user\nBye<end_of_turn>\n<start_of_turn>model\n"
+        );
+        assert_eq!(prefix, None);
     }
 
     struct Trickle<'a> {

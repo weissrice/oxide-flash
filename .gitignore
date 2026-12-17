@@ -1,3 +1,5 @@
 /target
+/third_party
 *.oxf
 *.prof
+serve.local.sh

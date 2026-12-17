@@ -1,74 +1,76 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BIN="/home/weiss/AI/oxide-flash/target/release/oxide-flash"
-PRESET="${1:-qwen4-35b}"
-shift || true
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+BIN="${OXIDE_BIN:-$SCRIPT_DIR/target/release/oxide-flash}"
 
-HAS_PORT=0
-for arg in "$@"; do
-  if [[ "$arg" == "--port" || "$arg" == --port=* ]]; then
-    HAS_PORT=1
-    break
+# If a local preset wrapper exists and the first argument is not an existing
+# file path (for example "qwen4-35b"), delegate to it.
+if [[ -f "$SCRIPT_DIR/serve.local.sh" ]]; then
+  if [[ $# -eq 0 || ! -f "$1" ]]; then
+    exec "$SCRIPT_DIR/serve.local.sh" "$@"
   fi
-done
-PORT_ARGS=()
-if [[ "$HAS_PORT" == "0" ]]; then
-  PORT_ARGS=(--port "${OXIDE_PORT:-8080}")
 fi
 
-case "$PRESET" in
-  qwen4|qwen4-35b|35b)
-    echo "Starting oxide-flash preset: qwen4-35b (128K ctx, q4_0 KV, auto VRAM)"
-    exec env GGML_CUDA_NO_PINNED=1 \
-      systemd-run --user --scope -p MemoryMax=2200M -p MemorySwapMax=0 \
-      "$BIN" serve \
-      /mnt/data/models/Qwen4-35B-A3B-Uncensored/Qwen4-35B-A3B-Uncensored-AD-IQ3_S-00001-of-00002.gguf \
-      --oxf /mnt/data/models/Qwen4-35B-A3B-Uncensored/qwen4-35b-all.oxf \
-      --lora /mnt/data/models/Qwen4-35B-A3B-Uncensored/Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf \
-      --prewarm-profile /mnt/data/models/Qwen4-35B-A3B-Uncensored/qwen4-35b.prof \
-      --vram-cache-mb auto \
-      --cache-mb 256 \
-      --beta-rel 0.60 \
-      --drop-miss-weight 0.14 \
-      --threads 8 \
-      --n-ctx 131072 \
-      --kv-type q4_0 \
-      "${PORT_ARGS[@]}" \
-      "$@"
-    ;;
-  tenet|tenet-16b|16b)
-    echo "Starting oxide-flash preset: tenet-16b (256K native ctx, q4_0 KV, auto VRAM)"
-    exec systemd-run --user --scope -p MemoryMax=2200M -p MemorySwapMax=0 \
-      "$BIN" serve \
-      /mnt/data/models/Tenet-Qwen3.6-16B-A3B/Tenet-Qwen3.6-16B-A3B-Compact-Terse-Unslop-v4-IQ3_M.gguf \
-      --oxf /mnt/data/models/Tenet-Qwen3.6-16B-A3B/tenet-all.oxf \
-      --prewarm-profile /home/weiss/AI/oxide-flash/tenet-real.prof \
-      --vram-cache-mb auto \
-      --cache-mb 256 \
-      --beta-rel 0.60 \
-      --drop-miss-weight 0.16 \
-      --threads 8 \
-      --n-ctx 262144 \
-      --kv-type q4_0 \
-      "${PORT_ARGS[@]}" \
-      "$@"
-    ;;
-  -h|--help|help)
-    cat <<'EOF'
-Usage: ./serve.sh [preset] [extra oxide-flash serve flags...]
+usage() {
+  cat <<'EOF'
+Usage:
+  ./serve.sh <model.gguf> [--oxf <model.oxf>] [extra oxide-flash serve flags...]
 
-Presets:
-  qwen4-35b (default)  Qwen4-35B-A3B-Uncensored @ 128K ctx (131072), q4_0 KV, auto VRAM
-  tenet-16b            Tenet-Qwen3.6-16B-A3B    @ 256K native ctx (262144), q4_0 KV, auto VRAM
+Runs `oxide-flash serve` with portable defaults:
+  --vram-cache-mb auto --cache-mb 256 --kv-type q4_0 --port ${OXIDE_PORT:-8080}
+
+Defaults are only added when the corresponding flag is not already present.
+Set OXIDE_BIN to override the binary path and OXIDE_PORT to change the default port.
 
 Examples:
-  ./serve.sh qwen4-35b
-  ./serve.sh tenet-16b --port 8081
+  ./serve.sh model.gguf
+  ./serve.sh model.gguf --oxf model-all.oxf --n-ctx 32768
+  OXIDE_PORT=8081 ./serve.sh model.gguf --oxf model-all.oxf --threads 8
 EOF
+}
+
+if [[ $# -eq 0 ]]; then
+  usage >&2
+  exit 1
+fi
+
+case "$1" in
+  -h|--help)
+    usage
+    exit 0
     ;;
-  *)
-    echo "Unknown preset: $PRESET (use qwen4-35b or tenet-16b)" >&2
+  -*)
+    echo "serve.sh: expected <model.gguf> as the first argument" >&2
+    usage >&2
     exit 1
     ;;
 esac
+
+has_flag() {
+  local flag="$1"
+  shift
+  local arg
+  for arg in "$@"; do
+    if [[ "$arg" == "$flag" || "$arg" == "$flag"=* ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+EXTRA_ARGS=()
+if ! has_flag --vram-cache-mb "$@"; then
+  EXTRA_ARGS+=(--vram-cache-mb auto)
+fi
+if ! has_flag --cache-mb "$@"; then
+  EXTRA_ARGS+=(--cache-mb 256)
+fi
+if ! has_flag --kv-type "$@"; then
+  EXTRA_ARGS+=(--kv-type q4_0)
+fi
+if ! has_flag --port "$@"; then
+  EXTRA_ARGS+=(--port "${OXIDE_PORT:-8080}")
+fi
+
+exec "$BIN" serve "$@" "${EXTRA_ARGS[@]}"

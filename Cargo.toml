@@ -2,6 +2,12 @@
 name = "oxide-flash"
 version = "0.1.0"
 edition = "2021"
+description = "NVMe-streaming Mixture-of-Experts (MoE) LLM inference engine with io_uring O_DIRECT, 3-tier TinyLFU caching, and custom CUDA DP4A kernels"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/weissrice/oxide-flash"
+keywords = ["llm", "moe", "inference", "cuda", "io-uring"]
+categories = ["science", "command-line-utilities"]
 
 [dependencies]
 anyhow = "1.0"

@@ -6,12 +6,18 @@
 #include <cstring>
 
 static constexpr int QK_K = 256;
+static constexpr int BLOCK_Q3_K_BYTES = 110;
 static constexpr int BLOCK_Q4_K_BYTES = 144;
+static constexpr int BLOCK_Q5_K_BYTES = 176;
+static constexpr int BLOCK_Q6_K_BYTES = 210;
 static constexpr int BLOCK_IQ3_S_BYTES = 110;
 static constexpr int BLOCK_IQ4_XS_BYTES = 136;
 static constexpr int BLOCK_Q8_0_BYTES = 34;
 static constexpr int QK8_0 = 32;
+static constexpr uint32_t TTYPE_Q3_K = 11;
 static constexpr uint32_t TTYPE_Q4_K = 12;
+static constexpr uint32_t TTYPE_Q5_K = 13;
+static constexpr uint32_t TTYPE_Q6_K = 14;
 static constexpr uint32_t TTYPE_IQ3_S = 21;
 static constexpr uint32_t TTYPE_IQ4_XS = 23;
 static constexpr uint32_t TTYPE_Q8_0 = 8;
@@ -26,6 +32,20 @@ __device__ __forceinline__ float load_f16_le(const uint8_t* p) {
     uint16_t bits = (uint16_t)p[0] | ((uint16_t)p[1] << 8);
     __half h = *reinterpret_cast<const __half*>(&bits);
     return __half2float(h);
+}
+
+// Safe unaligned little-endian loads (Q3_K/Q5_K/Q6_K block sizes are only
+// 2-byte aligned: 110 and 210 are not multiples of 4).
+__device__ __forceinline__ uint32_t load_u32_unaligned(const uint8_t* p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8)
+         | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+__device__ __forceinline__ int32_t pack_i8x4(int a, int b, int c, int d) {
+    return (int32_t)((uint32_t)(uint8_t)(int8_t)a
+                   | ((uint32_t)(uint8_t)(int8_t)b << 8)
+                   | ((uint32_t)(uint8_t)(int8_t)c << 16)
+                   | ((uint32_t)(uint8_t)(int8_t)d << 24));
 }
 
 __device__ __forceinline__ void get_scale_min_k4_dev(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
@@ -280,6 +300,175 @@ __device__ __forceinline__ float dot_row_q8_0_q8_1_dp4a(
     return warp_reduce_sum(sum);
 }
 
+__device__ __forceinline__ void acc_q8_1_pair(
+    const BlockQ8_1& g,
+    int32_t w0,
+    int32_t w1,
+    int word,
+    float scale,
+    float& acc
+) {
+    const int32_t dot = __dp4a(w0, g.qs[word], 0) + __dp4a(w1, g.qs[word + 1], 0);
+    acc = fmaf(scale, (float)dot, acc);
+}
+
+__device__ __forceinline__ float dot_row_q3_k_q8_1_dp4a(
+    const uint8_t* __restrict__ row_ptr,
+    const BlockQ8_1* __restrict__ x_q8,
+    int n_blocks,
+    int lane
+) {
+    float sum = 0.0f;
+    const int half = lane >> 4;
+    const int p = lane & 15;
+    const int gi = p >> 1;
+    const int sub = gi & 1;
+    const int j = gi >> 1;
+    const int within = (p & 1) * 8;
+    const int q_off = 32 + half * 32 + sub * 16 + within;
+    const int hm_off = sub * 16 + within;
+    const int shift = 2 * j;
+    const uint32_t mbit = 1u << (j + 4 * half);
+    const int is = half * 8 + gi;
+    const int word = 4 * sub + (p & 1) * 2;
+
+    for (int b = 0; b < n_blocks; ++b) {
+        const uint8_t* blk = row_ptr + (size_t)b * BLOCK_Q3_K_BYTES;
+        const float d = load_f16_le(blk + 108);
+        if (d == 0.0f) continue;
+
+        const uint32_t r0 = load_u32_unaligned(blk + 96);
+        const uint32_t r1 = load_u32_unaligned(blk + 100);
+        const uint32_t tmp = load_u32_unaligned(blk + 104);
+        const uint32_t a0 = (r0 & 0x0F0F0F0Fu) | (((tmp >> 0) & 0x03030303u) << 4);
+        const uint32_t a1 = (r1 & 0x0F0F0F0Fu) | (((tmp >> 2) & 0x03030303u) << 4);
+        const uint32_t a2 = ((r0 >> 4) & 0x0F0F0F0Fu) | (((tmp >> 4) & 0x03030303u) << 4);
+        const uint32_t a3 = ((r1 >> 4) & 0x0F0F0F0Fu) | (((tmp >> 6) & 0x03030303u) << 4);
+        const uint32_t sw = (is < 4) ? a0 : (is < 8) ? a1 : (is < 12) ? a2 : a3;
+        const int sc = (int)((sw >> (8 * (is & 3))) & 0xFFu) - 32;
+
+        const uint32_t qlo = load_u32_unaligned(blk + q_off);
+        const uint32_t qhi = load_u32_unaligned(blk + q_off + 4);
+        const uint32_t hlo = load_u32_unaligned(blk + hm_off);
+        const uint32_t hhi = load_u32_unaligned(blk + hm_off + 4);
+        int32_t w0 = 0;
+        int32_t w1 = 0;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int sh = (k & 3) * 8;
+            const uint32_t qw = (k < 4) ? qlo : qhi;
+            const uint32_t hw = (k < 4) ? hlo : hhi;
+            const int qv = (int)(((qw >> sh) & 0xFFu) >> shift) & 3;
+            const int sub4 = (((hw >> sh) & 0xFFu) & mbit) ? 0 : 4;
+            const uint32_t byte = (uint32_t)(uint8_t)(int8_t)(qv - sub4);
+            if (k < 4) w0 |= (int32_t)(byte << sh);
+            else w1 |= (int32_t)(byte << sh);
+        }
+
+        const BlockQ8_1& g = x_q8[b * 8 + half * 4 + j];
+        acc_q8_1_pair(g, w0, w1, word, d * (float)sc * g.d, sum);
+    }
+    return warp_reduce_sum(sum);
+}
+
+__device__ __forceinline__ float dot_row_q5_k_q8_1_dp4a(
+    const uint8_t* __restrict__ row_ptr,
+    const BlockQ8_1* __restrict__ x_q8,
+    int n_blocks,
+    int lane
+) {
+    float sum = 0.0f;
+    const int gi = lane >> 2;   // 0..7 groups of 32 weights
+    const int quad = lane & 3;  // 0..3 eight-weight chunks
+    const int nibble_shift = (gi & 1) * 4;
+    const uint32_t bit = 1u << gi;
+    const int qs_off = 48 + (gi >> 1) * 32 + quad * 8;
+    const int qh_off = 16 + quad * 8;
+
+    for (int b = 0; b < n_blocks; ++b) {
+        const uint8_t* blk = row_ptr + (size_t)b * BLOCK_Q5_K_BYTES;
+        const float d = load_f16_le(blk);
+        const float dmin = load_f16_le(blk + 2);
+        uint8_t sc, mn;
+        get_scale_min_k4_dev(gi, blk + 4, sc, mn);
+        const float d1 = d * (float)sc;
+        const float m1 = dmin * (float)mn;
+
+        const uint32_t qlo = load_u32_unaligned(blk + qs_off);
+        const uint32_t qhi = load_u32_unaligned(blk + qs_off + 4);
+        const uint32_t hlo = load_u32_unaligned(blk + qh_off);
+        const uint32_t hhi = load_u32_unaligned(blk + qh_off + 4);
+        int32_t w0 = 0;
+        int32_t w1 = 0;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int sh = (k & 3) * 8;
+            const uint32_t qw = (k < 4) ? qlo : qhi;
+            const uint32_t hw = (k < 4) ? hlo : hhi;
+            const int nib = (int)(((qw >> sh) & 0xFFu) >> nibble_shift) & 0xF;
+            const int hi = ((((hw >> sh) & 0xFFu) & bit) != 0) ? 16 : 0;
+            const uint32_t byte = (uint32_t)(uint8_t)(int8_t)(nib + hi - 16);
+            if (k < 4) w0 |= (int32_t)(byte << sh);
+            else w1 |= (int32_t)(byte << sh);
+        }
+
+        const BlockQ8_1& g = x_q8[b * 8 + gi];
+        acc_q8_1_pair(g, w0, w1, quad * 2, d1 * g.d, sum);
+        if (quad == 0) {
+            sum = fmaf(16.0f * d1 - m1, g.s, sum);
+        }
+    }
+    return warp_reduce_sum(sum);
+}
+
+__device__ __forceinline__ float dot_row_q6_k_q8_1_dp4a(
+    const uint8_t* __restrict__ row_ptr,
+    const BlockQ8_1* __restrict__ x_q8,
+    int n_blocks,
+    int lane
+) {
+    float sum = 0.0f;
+    const int half = lane >> 4;
+    const int p = lane & 15;
+    const int qd = p >> 2;
+    const int r = p & 3;
+    const int ql_off = half * 64 + (qd & 1) * 32 + r * 8;
+    const int qh_off = 128 + half * 32 + r * 8;
+    const int nib_shift = (qd >= 2) ? 4 : 0;
+    const int h_shift = 2 * qd;
+    const int sc_idx = half * 8 + (r >> 1) + 2 * qd;
+    const int word = r * 2;
+
+    for (int b = 0; b < n_blocks; ++b) {
+        const uint8_t* blk = row_ptr + (size_t)b * BLOCK_Q6_K_BYTES;
+        const float d = load_f16_le(blk + 208);
+        if (d == 0.0f) continue;
+        const float scv = (float)(int8_t)blk[192 + sc_idx];
+
+        const uint32_t qlo = load_u32_unaligned(blk + ql_off);
+        const uint32_t qhi = load_u32_unaligned(blk + ql_off + 4);
+        const uint32_t hlo = load_u32_unaligned(blk + qh_off);
+        const uint32_t hhi = load_u32_unaligned(blk + qh_off + 4);
+        int32_t w0 = 0;
+        int32_t w1 = 0;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int sh = (k & 3) * 8;
+            const uint32_t qw = (k < 4) ? qlo : qhi;
+            const uint32_t hw = (k < 4) ? hlo : hhi;
+            const int qb = (int)(((qw >> sh) & 0xFFu) >> nib_shift) & 0xF;
+            const int hb = (int)(((hw >> sh) & 0xFFu) >> h_shift) & 3;
+            const uint32_t byte = (uint32_t)(uint8_t)(int8_t)((qb | (hb << 4)) - 32);
+            if (k < 4) w0 |= (int32_t)(byte << sh);
+            else w1 |= (int32_t)(byte << sh);
+        }
+
+        const BlockQ8_1& g = x_q8[b * 8 + half * 4 + qd];
+        acc_q8_1_pair(g, w0, w1, word, d * scv * g.d, sum);
+    }
+    return warp_reduce_sum(sum);
+}
+
 __device__ __forceinline__ float dot_row_q8_1_dispatch(
     const uint8_t* __restrict__ row_ptr,
     uint32_t ttype,
@@ -290,6 +479,12 @@ __device__ __forceinline__ float dot_row_q8_1_dispatch(
     int lane
 ) {
     switch (ttype) {
+        case TTYPE_Q3_K:
+            return dot_row_q3_k_q8_1_dp4a(row_ptr, x_q8, n_blocks, lane);
+        case TTYPE_Q5_K:
+            return dot_row_q5_k_q8_1_dp4a(row_ptr, x_q8, n_blocks, lane);
+        case TTYPE_Q6_K:
+            return dot_row_q6_k_q8_1_dp4a(row_ptr, x_q8, n_blocks, lane);
         case TTYPE_IQ3_S:
             return dot_row_iq3_s_q8_1_dp4a(row_ptr, x_q8, s_grid, n_blocks, lane);
         case TTYPE_IQ4_XS:
@@ -616,6 +811,236 @@ __device__ __forceinline__ void dot_row_q8_0_q8_1_dp4a_4way(
     if (m > 3) s3 = warp_reduce_sum(s3);
 }
 
+__device__ __forceinline__ void dot_row_q3_k_q8_1_dp4a_4way(
+    const uint8_t* __restrict__ row_ptr,
+    const BlockQ8_1* __restrict__ x0,
+    const BlockQ8_1* __restrict__ x1,
+    const BlockQ8_1* __restrict__ x2,
+    const BlockQ8_1* __restrict__ x3,
+    int m,
+    int n_blocks,
+    int lane,
+    float& s0, float& s1, float& s2, float& s3
+) {
+    s0 = 0.0f; s1 = 0.0f; s2 = 0.0f; s3 = 0.0f;
+    const int half = lane >> 4;
+    const int p = lane & 15;
+    const int gi = p >> 1;
+    const int sub = gi & 1;
+    const int j = gi >> 1;
+    const int within = (p & 1) * 8;
+    const int q_off = 32 + half * 32 + sub * 16 + within;
+    const int hm_off = sub * 16 + within;
+    const int shift = 2 * j;
+    const uint32_t mbit = 1u << (j + 4 * half);
+    const int is = half * 8 + gi;
+    const int word = 4 * sub + (p & 1) * 2;
+
+    for (int b = 0; b < n_blocks; ++b) {
+        const uint8_t* blk = row_ptr + (size_t)b * BLOCK_Q3_K_BYTES;
+        const float d = load_f16_le(blk + 108);
+        if (d == 0.0f) continue;
+
+        const uint32_t r0 = load_u32_unaligned(blk + 96);
+        const uint32_t r1 = load_u32_unaligned(blk + 100);
+        const uint32_t tmp = load_u32_unaligned(blk + 104);
+        const uint32_t a0 = (r0 & 0x0F0F0F0Fu) | (((tmp >> 0) & 0x03030303u) << 4);
+        const uint32_t a1 = (r1 & 0x0F0F0F0Fu) | (((tmp >> 2) & 0x03030303u) << 4);
+        const uint32_t a2 = ((r0 >> 4) & 0x0F0F0F0Fu) | (((tmp >> 4) & 0x03030303u) << 4);
+        const uint32_t a3 = ((r1 >> 4) & 0x0F0F0F0Fu) | (((tmp >> 6) & 0x03030303u) << 4);
+        const uint32_t sw = (is < 4) ? a0 : (is < 8) ? a1 : (is < 12) ? a2 : a3;
+        const int sc = (int)((sw >> (8 * (is & 3))) & 0xFFu) - 32;
+
+        const uint32_t qlo = load_u32_unaligned(blk + q_off);
+        const uint32_t qhi = load_u32_unaligned(blk + q_off + 4);
+        const uint32_t hlo = load_u32_unaligned(blk + hm_off);
+        const uint32_t hhi = load_u32_unaligned(blk + hm_off + 4);
+        int32_t w0 = 0;
+        int32_t w1 = 0;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int sh = (k & 3) * 8;
+            const uint32_t qw = (k < 4) ? qlo : qhi;
+            const uint32_t hw = (k < 4) ? hlo : hhi;
+            const int qv = (int)(((qw >> sh) & 0xFFu) >> shift) & 3;
+            const int sub4 = (((hw >> sh) & 0xFFu) & mbit) ? 0 : 4;
+            const uint32_t byte = (uint32_t)(uint8_t)(int8_t)(qv - sub4);
+            if (k < 4) w0 |= (int32_t)(byte << sh);
+            else w1 |= (int32_t)(byte << sh);
+        }
+
+        const int gidx = b * 8 + half * 4 + j;
+        const float scf = d * (float)sc;
+        {
+            const BlockQ8_1& g = x0[gidx];
+            acc_q8_1_pair(g, w0, w1, word, scf * g.d, s0);
+        }
+        if (m > 1) {
+            const BlockQ8_1& g = x1[gidx];
+            acc_q8_1_pair(g, w0, w1, word, scf * g.d, s1);
+        }
+        if (m > 2) {
+            const BlockQ8_1& g = x2[gidx];
+            acc_q8_1_pair(g, w0, w1, word, scf * g.d, s2);
+        }
+        if (m > 3) {
+            const BlockQ8_1& g = x3[gidx];
+            acc_q8_1_pair(g, w0, w1, word, scf * g.d, s3);
+        }
+    }
+    s0 = warp_reduce_sum(s0);
+    if (m > 1) s1 = warp_reduce_sum(s1);
+    if (m > 2) s2 = warp_reduce_sum(s2);
+    if (m > 3) s3 = warp_reduce_sum(s3);
+}
+
+__device__ __forceinline__ void dot_row_q5_k_q8_1_dp4a_4way(
+    const uint8_t* __restrict__ row_ptr,
+    const BlockQ8_1* __restrict__ x0,
+    const BlockQ8_1* __restrict__ x1,
+    const BlockQ8_1* __restrict__ x2,
+    const BlockQ8_1* __restrict__ x3,
+    int m,
+    int n_blocks,
+    int lane,
+    float& s0, float& s1, float& s2, float& s3
+) {
+    s0 = 0.0f; s1 = 0.0f; s2 = 0.0f; s3 = 0.0f;
+    const int gi = lane >> 2;
+    const int quad = lane & 3;
+    const int nibble_shift = (gi & 1) * 4;
+    const uint32_t bit = 1u << gi;
+    const int qs_off = 48 + (gi >> 1) * 32 + quad * 8;
+    const int qh_off = 16 + quad * 8;
+
+    for (int b = 0; b < n_blocks; ++b) {
+        const uint8_t* blk = row_ptr + (size_t)b * BLOCK_Q5_K_BYTES;
+        const float d = load_f16_le(blk);
+        const float dmin = load_f16_le(blk + 2);
+        uint8_t sc, mn;
+        get_scale_min_k4_dev(gi, blk + 4, sc, mn);
+        const float d1 = d * (float)sc;
+        const float m1 = dmin * (float)mn;
+        const float corr = 16.0f * d1 - m1;
+
+        const uint32_t qlo = load_u32_unaligned(blk + qs_off);
+        const uint32_t qhi = load_u32_unaligned(blk + qs_off + 4);
+        const uint32_t hlo = load_u32_unaligned(blk + qh_off);
+        const uint32_t hhi = load_u32_unaligned(blk + qh_off + 4);
+        int32_t w0 = 0;
+        int32_t w1 = 0;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int sh = (k & 3) * 8;
+            const uint32_t qw = (k < 4) ? qlo : qhi;
+            const uint32_t hw = (k < 4) ? hlo : hhi;
+            const int nib = (int)(((qw >> sh) & 0xFFu) >> nibble_shift) & 0xF;
+            const int hi = ((((hw >> sh) & 0xFFu) & bit) != 0) ? 16 : 0;
+            const uint32_t byte = (uint32_t)(uint8_t)(int8_t)(nib + hi - 16);
+            if (k < 4) w0 |= (int32_t)(byte << sh);
+            else w1 |= (int32_t)(byte << sh);
+        }
+
+        const int gidx = b * 8 + gi;
+        {
+            const BlockQ8_1& g = x0[gidx];
+            acc_q8_1_pair(g, w0, w1, quad * 2, d1 * g.d, s0);
+            if (quad == 0) s0 = fmaf(corr, g.s, s0);
+        }
+        if (m > 1) {
+            const BlockQ8_1& g = x1[gidx];
+            acc_q8_1_pair(g, w0, w1, quad * 2, d1 * g.d, s1);
+            if (quad == 0) s1 = fmaf(corr, g.s, s1);
+        }
+        if (m > 2) {
+            const BlockQ8_1& g = x2[gidx];
+            acc_q8_1_pair(g, w0, w1, quad * 2, d1 * g.d, s2);
+            if (quad == 0) s2 = fmaf(corr, g.s, s2);
+        }
+        if (m > 3) {
+            const BlockQ8_1& g = x3[gidx];
+            acc_q8_1_pair(g, w0, w1, quad * 2, d1 * g.d, s3);
+            if (quad == 0) s3 = fmaf(corr, g.s, s3);
+        }
+    }
+    s0 = warp_reduce_sum(s0);
+    if (m > 1) s1 = warp_reduce_sum(s1);
+    if (m > 2) s2 = warp_reduce_sum(s2);
+    if (m > 3) s3 = warp_reduce_sum(s3);
+}
+
+__device__ __forceinline__ void dot_row_q6_k_q8_1_dp4a_4way(
+    const uint8_t* __restrict__ row_ptr,
+    const BlockQ8_1* __restrict__ x0,
+    const BlockQ8_1* __restrict__ x1,
+    const BlockQ8_1* __restrict__ x2,
+    const BlockQ8_1* __restrict__ x3,
+    int m,
+    int n_blocks,
+    int lane,
+    float& s0, float& s1, float& s2, float& s3
+) {
+    s0 = 0.0f; s1 = 0.0f; s2 = 0.0f; s3 = 0.0f;
+    const int half = lane >> 4;
+    const int p = lane & 15;
+    const int qd = p >> 2;
+    const int r = p & 3;
+    const int ql_off = half * 64 + (qd & 1) * 32 + r * 8;
+    const int qh_off = 128 + half * 32 + r * 8;
+    const int nib_shift = (qd >= 2) ? 4 : 0;
+    const int h_shift = 2 * qd;
+    const int sc_idx = half * 8 + (r >> 1) + 2 * qd;
+    const int word = r * 2;
+
+    for (int b = 0; b < n_blocks; ++b) {
+        const uint8_t* blk = row_ptr + (size_t)b * BLOCK_Q6_K_BYTES;
+        const float d = load_f16_le(blk + 208);
+        if (d == 0.0f) continue;
+        const float scv = (float)(int8_t)blk[192 + sc_idx];
+
+        const uint32_t qlo = load_u32_unaligned(blk + ql_off);
+        const uint32_t qhi = load_u32_unaligned(blk + ql_off + 4);
+        const uint32_t hlo = load_u32_unaligned(blk + qh_off);
+        const uint32_t hhi = load_u32_unaligned(blk + qh_off + 4);
+        int32_t w0 = 0;
+        int32_t w1 = 0;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int sh = (k & 3) * 8;
+            const uint32_t qw = (k < 4) ? qlo : qhi;
+            const uint32_t hw = (k < 4) ? hlo : hhi;
+            const int qb = (int)(((qw >> sh) & 0xFFu) >> nib_shift) & 0xF;
+            const int hb = (int)(((hw >> sh) & 0xFFu) >> h_shift) & 3;
+            const uint32_t byte = (uint32_t)(uint8_t)(int8_t)((qb | (hb << 4)) - 32);
+            if (k < 4) w0 |= (int32_t)(byte << sh);
+            else w1 |= (int32_t)(byte << sh);
+        }
+
+        const int gidx = b * 8 + half * 4 + qd;
+        const float scf = d * scv;
+        {
+            const BlockQ8_1& g = x0[gidx];
+            acc_q8_1_pair(g, w0, w1, word, scf * g.d, s0);
+        }
+        if (m > 1) {
+            const BlockQ8_1& g = x1[gidx];
+            acc_q8_1_pair(g, w0, w1, word, scf * g.d, s1);
+        }
+        if (m > 2) {
+            const BlockQ8_1& g = x2[gidx];
+            acc_q8_1_pair(g, w0, w1, word, scf * g.d, s2);
+        }
+        if (m > 3) {
+            const BlockQ8_1& g = x3[gidx];
+            acc_q8_1_pair(g, w0, w1, word, scf * g.d, s3);
+        }
+    }
+    s0 = warp_reduce_sum(s0);
+    if (m > 1) s1 = warp_reduce_sum(s1);
+    if (m > 2) s2 = warp_reduce_sum(s2);
+    if (m > 3) s3 = warp_reduce_sum(s3);
+}
+
 __device__ __forceinline__ void dot_row_q8_1_dispatch_4way(
     const uint8_t* __restrict__ row_ptr,
     uint32_t ttype,
@@ -631,6 +1056,15 @@ __device__ __forceinline__ void dot_row_q8_1_dispatch_4way(
     float& s0, float& s1, float& s2, float& s3
 ) {
     switch (ttype) {
+        case TTYPE_Q3_K:
+            dot_row_q3_k_q8_1_dp4a_4way(row_ptr, x0, x1, x2, x3, m, n_blocks, lane, s0, s1, s2, s3);
+            break;
+        case TTYPE_Q5_K:
+            dot_row_q5_k_q8_1_dp4a_4way(row_ptr, x0, x1, x2, x3, m, n_blocks, lane, s0, s1, s2, s3);
+            break;
+        case TTYPE_Q6_K:
+            dot_row_q6_k_q8_1_dp4a_4way(row_ptr, x0, x1, x2, x3, m, n_blocks, lane, s0, s1, s2, s3);
+            break;
         case TTYPE_IQ3_S:
             dot_row_iq3_s_q8_1_dp4a_4way(row_ptr, x0, x1, x2, x3, m, s_grid, n_blocks, lane, s0, s1, s2, s3);
             break;
@@ -937,6 +1371,9 @@ static size_t align_up(size_t n, size_t a) {
 
 static size_t row_bytes_for_ttype(uint32_t ttype, int n_cols) {
     switch (ttype) {
+        case TTYPE_Q3_K: return (size_t)(n_cols / QK_K) * BLOCK_Q3_K_BYTES;
+        case TTYPE_Q5_K: return (size_t)(n_cols / QK_K) * BLOCK_Q5_K_BYTES;
+        case TTYPE_Q6_K: return (size_t)(n_cols / QK_K) * BLOCK_Q6_K_BYTES;
         case TTYPE_IQ3_S: return (size_t)(n_cols / QK_K) * BLOCK_IQ3_S_BYTES;
         case TTYPE_IQ4_XS: return (size_t)(n_cols / QK_K) * BLOCK_IQ4_XS_BYTES;
         case TTYPE_Q8_0: return (size_t)(n_cols / QK8_0) * BLOCK_Q8_0_BYTES;
