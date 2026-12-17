@@ -97,19 +97,55 @@ pub fn format_chat_prompt(
     messages: &[ChatMessage],
     enable_thinking: bool,
 ) -> (String, Option<&'static str>) {
+    format_chat_prompt_with_tools(kind, messages, enable_thinking, None)
+}
+
+pub fn format_chat_prompt_with_tools(
+    kind: ChatTemplateKind,
+    messages: &[ChatMessage],
+    enable_thinking: bool,
+    tools: Option<&[serde_json::Value]>,
+) -> (String, Option<&'static str>) {
+    let messages = prepare_messages_for_prompt(messages, tools);
     match kind {
-        ChatTemplateKind::ChatMlThinking => (
-            format_chatml_with_thinking(messages, Some(enable_thinking)),
+        ChatTemplateKind::ChatMlThinking => {
+            let mut prompt = String::new();
+            for message in &messages {
+                prompt.push_str("<|im_start|>");
+                prompt.push_str(&message.role);
+                prompt.push('\n');
+                prompt.push_str(&message.content);
+                prompt.push_str("<|im_end|>\n");
+            }
             if enable_thinking {
-                Some("<think>\n")
+                prompt.push_str("<|im_start|>assistant\n<think>\n");
             } else {
-                None
-            },
-        ),
-        ChatTemplateKind::ChatMl => (format_chatml(messages), None),
+                prompt.push_str("<|im_start|>assistant\n<think>\n\n</think>\n\n");
+            }
+            (
+                prompt,
+                if enable_thinking {
+                    Some("<think>\n")
+                } else {
+                    None
+                },
+            )
+        }
+        ChatTemplateKind::ChatMl => {
+            let mut prompt = String::new();
+            for message in &messages {
+                prompt.push_str("<|im_start|>");
+                prompt.push_str(&message.role);
+                prompt.push('\n');
+                prompt.push_str(&message.content);
+                prompt.push_str("<|im_end|>\n");
+            }
+            prompt.push_str("<|im_start|>assistant\n");
+            (prompt, None)
+        }
         ChatTemplateKind::Llama3 => {
             let mut prompt = String::from("<|begin_of_text|>");
-            for message in messages {
+            for message in &messages {
                 prompt.push_str("<|start_header_id|>");
                 prompt.push_str(&message.role);
                 prompt.push_str("<|end_header_id|>\n\n");
@@ -121,12 +157,12 @@ pub fn format_chat_prompt(
         }
         ChatTemplateKind::DeepSeek | ChatTemplateKind::DeepSeekThinking => {
             let mut prompt = String::new();
-            for message in messages {
+            for message in &messages {
                 if message.role == "system" {
                     prompt.push_str(&message.content);
                 }
             }
-            for message in messages {
+            for message in &messages {
                 match message.role.as_str() {
                     "system" => {}
                     "assistant" => {
@@ -156,7 +192,7 @@ pub fn format_chat_prompt(
         ChatTemplateKind::Mistral => {
             let mut prompt = String::new();
             let mut system_prompt = String::new();
-            for message in messages {
+            for message in &messages {
                 if message.role == "system" {
                     if !system_prompt.is_empty() {
                         system_prompt.push('\n');
@@ -165,7 +201,7 @@ pub fn format_chat_prompt(
                 }
             }
             let mut folded_system = !system_prompt.is_empty();
-            for message in messages {
+            for message in &messages {
                 match message.role.as_str() {
                     "system" => {}
                     "assistant" => {
@@ -194,7 +230,7 @@ pub fn format_chat_prompt(
         ChatTemplateKind::Gemma => {
             let mut prompt = String::new();
             let mut system_prompt = String::new();
-            for message in messages {
+            for message in &messages {
                 if message.role == "system" {
                     if !system_prompt.is_empty() {
                         system_prompt.push('\n');
@@ -203,7 +239,7 @@ pub fn format_chat_prompt(
                 }
             }
             let mut folded_system = !system_prompt.is_empty();
-            for message in messages {
+            for message in &messages {
                 match message.role.as_str() {
                     "system" => {}
                     "assistant" => {
@@ -467,10 +503,65 @@ pub fn read_http_request<R: Read>(reader: &mut R) -> io::Result<Option<HttpReque
     }))
 }
 
-#[derive(Debug, Deserialize)]
+fn deserialize_content<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ContentRepr {
+        Text(String),
+        Parts(Vec<ContentPart>),
+        Other(serde_json::Value),
+    }
+
+    #[derive(Deserialize)]
+    struct ContentPart {
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(rename = "type", default)]
+        _kind: Option<String>,
+    }
+
+    let v = Option::<ContentRepr>::deserialize(deserializer)?;
+    match v {
+        None => Ok(String::new()),
+        Some(ContentRepr::Text(s)) => Ok(s),
+        Some(ContentRepr::Parts(parts)) => {
+            let mut out = String::new();
+            for p in parts {
+                if let Some(t) = p.text {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(&t);
+                }
+            }
+            Ok(out)
+        }
+        Some(ContentRepr::Other(v)) => {
+            if v.is_null() {
+                Ok(String::new())
+            } else if let Some(s) = v.as_str() {
+                Ok(s.to_string())
+            } else {
+                Ok(String::new())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Clone)]
 pub struct ChatMessage {
     pub role: String,
+    #[serde(default, deserialize_with = "deserialize_content")]
     pub content: String,
+    #[serde(default)]
+    pub tool_calls: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 fn default_max_tokens() -> i32 {
@@ -511,6 +602,189 @@ pub struct ChatRequest {
     pub stream: bool,
     #[serde(default = "default_enable_thinking")]
     pub enable_thinking: bool,
+    #[serde(default)]
+    pub tools: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub tool_choice: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+pub fn tool_definitions_block(tools: &[serde_json::Value]) -> String {
+    let mut out = String::from(
+        "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+    );
+    for tool in tools {
+        out.push_str(&serde_json::to_string(tool).unwrap_or_else(|_| "{}".to_string()));
+        out.push('\n');
+    }
+    out.push_str("</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>");
+    out
+}
+
+fn normalize_tool_arguments(value: Option<&serde_json::Value>) -> String {
+    match value {
+        Some(serde_json::Value::String(s)) => {
+            // If it's already a JSON string payload, keep it if it parses as JSON; otherwise wrap as string.
+            if serde_json::from_str::<serde_json::Value>(s).is_ok() {
+                s.clone()
+            } else {
+                serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+            }
+        }
+        Some(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()),
+        None => "{}".to_string(),
+    }
+}
+
+fn render_tool_call_block(tc: &serde_json::Value) -> Option<String> {
+    let function = tc.get("function");
+    let name = function
+        .and_then(|f| f.get("name"))
+        .and_then(|v| v.as_str())
+        .or_else(|| tc.get("name").and_then(|v| v.as_str()))?;
+    let arguments = function
+        .and_then(|f| f.get("arguments"))
+        .or_else(|| tc.get("arguments"));
+    let args_str = normalize_tool_arguments(arguments);
+    let args_json =
+        serde_json::from_str::<serde_json::Value>(&args_str).unwrap_or_else(|_| json!({}));
+    let obj = json!({"name": name, "arguments": args_json});
+    Some(format!("<tool_call>\n{}\n</tool_call>", obj))
+}
+
+fn render_message_for_prompt(msg: &ChatMessage) -> (String, String) {
+    if msg.role == "tool" {
+        let mut content = String::from("<tool_response>\n");
+        content.push_str(&msg.content);
+        content.push_str("\n</tool_response>");
+        return ("user".to_string(), content);
+    }
+
+    let mut content = msg.content.clone();
+    if msg.role == "assistant" {
+        if let Some(tool_calls) = &msg.tool_calls {
+            for tc in tool_calls {
+                if let Some(block) = render_tool_call_block(tc) {
+                    if !content.is_empty() {
+                        content.push('\n');
+                    }
+                    content.push_str(&block);
+                }
+            }
+        }
+    }
+    (msg.role.clone(), content)
+}
+
+fn inject_tools_into_messages(messages: &[ChatMessage], tools: &[serde_json::Value]) -> Vec<ChatMessage> {
+    let block = tool_definitions_block(tools);
+    let mut out: Vec<ChatMessage> = messages.to_vec();
+    if let Some(first_system) = out.iter_mut().find(|m| m.role == "system") {
+        if first_system.content.is_empty() {
+            first_system.content = block;
+        } else {
+            first_system.content.push_str("\n\n");
+            first_system.content.push_str(&block);
+        }
+    } else {
+        out.insert(
+            0,
+            ChatMessage {
+                role: "system".to_string(),
+                content: block,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+        );
+    }
+    out
+}
+
+fn prepare_messages_for_prompt(
+    messages: &[ChatMessage],
+    tools: Option<&[serde_json::Value]>,
+) -> Vec<ChatMessage> {
+    let base = match tools {
+        Some(t) if !t.is_empty() => inject_tools_into_messages(messages, t),
+        _ => messages.to_vec(),
+    };
+    base.into_iter()
+        .map(|m| {
+            let (role, content) = render_message_for_prompt(&m);
+            ChatMessage {
+                role,
+                content,
+                tool_calls: None,
+                tool_call_id: m.tool_call_id,
+                name: m.name,
+            }
+        })
+        .collect()
+}
+
+pub fn parse_tool_calls(text: &str) -> (String, Vec<ParsedToolCall>) {
+    let mut cleaned = String::with_capacity(text.len());
+    let mut calls = Vec::new();
+    let mut cursor = 0usize;
+    let open_tag = "<tool_call>";
+    let close_tag = "</tool_call>";
+
+    while let Some(rel_start) = text[cursor..].find(open_tag) {
+        let start = cursor + rel_start;
+        cleaned.push_str(&text[cursor..start]);
+        let content_start = start + open_tag.len();
+        if let Some(rel_end) = text[content_start..].find(close_tag) {
+            let end = content_start + rel_end;
+            let raw = text[content_start..end].trim();
+            if let Some(call) = parse_single_tool_call(raw, calls.len()) {
+                calls.push(call);
+            } else {
+                // If parsing fails, keep the raw block out of content but don't invent a call.
+            }
+            cursor = end + close_tag.len();
+        } else {
+            // No closing tag: leave remainder as-is (likely partial / malformed).
+            cleaned.push_str(&text[start..]);
+            cursor = text.len();
+            break;
+        }
+    }
+    if cursor < text.len() {
+        cleaned.push_str(&text[cursor..]);
+    }
+
+    let cleaned = cleaned.trim().to_string();
+    (cleaned, calls)
+}
+
+fn parse_single_tool_call(raw: &str, index: usize) -> Option<ParsedToolCall> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let obj = value.as_object()?;
+    let name = obj.get("name").and_then(|v| v.as_str())?.to_string();
+    let arguments = match obj.get("arguments") {
+        Some(serde_json::Value::String(s)) => {
+            // Could be JSON-encoded args string; preserve as JSON string content.
+            if serde_json::from_str::<serde_json::Value>(s).is_ok() {
+                s.clone()
+            } else {
+                serde_json::to_string(s).ok()?
+            }
+        }
+        Some(v) => serde_json::to_string(v).ok()?,
+        None => "{}".to_string(),
+    };
+    Some(ParsedToolCall {
+        id: format!("call_{}", index),
+        name,
+        arguments,
+    })
 }
 
 /// Format OpenAI chat messages as a ChatML prompt ending in the assistant turn.
@@ -519,8 +793,17 @@ pub fn format_chatml(messages: &[ChatMessage]) -> String {
 }
 
 pub fn format_chatml_with_thinking(messages: &[ChatMessage], enable_thinking: Option<bool>) -> String {
+    format_chatml_with_thinking_and_tools(messages, enable_thinking, None)
+}
+
+pub fn format_chatml_with_thinking_and_tools(
+    messages: &[ChatMessage],
+    enable_thinking: Option<bool>,
+    tools: Option<&[serde_json::Value]>,
+) -> String {
+    let messages = prepare_messages_for_prompt(messages, tools);
     let mut prompt = String::new();
-    for message in messages {
+    for message in &messages {
         prompt.push_str("<|im_start|>");
         prompt.push_str(&message.role);
         prompt.push('\n');
@@ -598,15 +881,18 @@ fn handle_chat(stream: &mut TcpStream, req: &HttpRequest, state: &ServerState) -
         return send_json(stream, 400, "Bad Request", &body.to_string());
     }
 
-    let (prompt, opening_prefix) = format_chat_prompt(
+    let tools = chat.tools.as_deref();
+    let (prompt, opening_prefix) = format_chat_prompt_with_tools(
         state.chat_template,
         &chat.messages,
         chat.enable_thinking,
+        tools,
     );
+    let tools_active = tools.map(|t| !t.is_empty()).unwrap_or(false);
     if chat.stream {
-        handle_chat_stream(stream, &chat, &prompt, opening_prefix, state)
+        handle_chat_stream(stream, &chat, &prompt, opening_prefix, state, tools_active)
     } else {
-        handle_chat_complete(stream, &chat, &prompt, opening_prefix, state)
+        handle_chat_complete(stream, &chat, &prompt, opening_prefix, state, tools_active)
     }
 }
 
@@ -616,6 +902,7 @@ fn handle_chat_complete(
     prompt: &str,
     opening_prefix: Option<&'static str>,
     state: &ServerState,
+    tools_active: bool,
 ) -> io::Result<()> {
     let id = completion_id();
     let created = unix_now();
@@ -641,6 +928,47 @@ fn handle_chat_complete(
 
     match report {
         Ok(report) => {
+            let (cleaned, tool_calls) = if tools_active {
+                parse_tool_calls(&output)
+            } else {
+                (output.clone(), Vec::new())
+            };
+            let (message, finish_reason) = if tools_active && !tool_calls.is_empty() {
+                let tool_calls_json: Vec<serde_json::Value> = tool_calls
+                    .iter()
+                    .map(|tc| {
+                        json!({
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": tc.arguments
+                            }
+                        })
+                    })
+                    .collect();
+                let content = if cleaned.is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::Value::String(cleaned)
+                };
+                (
+                    json!({
+                        "role": "assistant",
+                        "content": content,
+                        "tool_calls": tool_calls_json
+                    }),
+                    "tool_calls",
+                )
+            } else {
+                (
+                    json!({
+                        "role": "assistant",
+                        "content": output
+                    }),
+                    "stop",
+                )
+            };
             let body = json!({
                 "id": id,
                 "object": "chat.completion",
@@ -648,11 +976,8 @@ fn handle_chat_complete(
                 "model": state.model_name,
                 "choices": [{
                     "index": 0,
-                    "message": {
-                        "role": "assistant",
-                        "content": output
-                    },
-                    "finish_reason": "stop"
+                    "message": message,
+                    "finish_reason": finish_reason
                 }],
                 "usage": {
                     "prompt_tokens": report.n_prompt,
@@ -697,7 +1022,13 @@ fn sse_content_chunk(id: &str, created: u64, model: &str, piece: &str) -> String
     format!("data: {}\n\n", payload)
 }
 
-fn sse_final_chunk(id: &str, created: u64, model: &str, report: &StreamGenReport) -> String {
+fn sse_final_chunk(
+    id: &str,
+    created: u64,
+    model: &str,
+    report: &StreamGenReport,
+    finish_reason: &str,
+) -> String {
     let payload = json!({
         "id": id,
         "object": "chat.completion.chunk",
@@ -706,11 +1037,54 @@ fn sse_final_chunk(id: &str, created: u64, model: &str, report: &StreamGenReport
         "choices": [{
             "index": 0,
             "delta": {},
-            "finish_reason": "stop"
+            "finish_reason": finish_reason
         }],
         "x_oxide": oxide_telemetry(report)
     });
     format!("data: {}\n\n", payload)
+}
+
+fn sse_tool_call_chunks(id: &str, created: u64, model: &str, tool_calls: &[ParsedToolCall]) -> String {
+    let mut out = String::new();
+    for (index, tc) in tool_calls.iter().enumerate() {
+        let payload = json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [{
+                        "index": index,
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.name,
+                            "arguments": tc.arguments
+                        }
+                    }]
+                },
+                "finish_reason": null
+            }]
+        });
+        out.push_str(&format!("data: {}\n\n", payload));
+    }
+    out
+}
+
+fn safe_content_flush_len(buf: &str) -> usize {
+    const TAG: &str = "<tool_call>";
+    if let Some(pos) = buf.rfind('<') {
+        let suffix = &buf[pos..];
+        if !suffix.is_empty() && suffix.len() < TAG.len() && TAG.starts_with(suffix) {
+            return pos;
+        }
+        if suffix == TAG {
+            return pos;
+        }
+    }
+    buf.len()
 }
 
 fn handle_chat_stream(
@@ -719,6 +1093,7 @@ fn handle_chat_stream(
     prompt: &str,
     opening_prefix: Option<&'static str>,
     state: &ServerState,
+    tools_active: bool,
 ) -> io::Result<()> {
     let id = completion_id();
     let created = unix_now();
@@ -734,6 +1109,9 @@ fn handle_chat_stream(
     }
 
     let mut write_failed = false;
+    let mut full_output = String::from(opening_prefix.unwrap_or(""));
+    let mut pending = String::new();
+
     let report = {
         let mut engine = state
             .engine
@@ -747,12 +1125,29 @@ fn handle_chat_stream(
             chat.top_k,
             chat.repeat_penalty,
             |piece| {
-                let chunk = sse_content_chunk(&id, created, &state.model_name, piece);
-                if write_sse_chunk(stream, &chunk).is_err() {
-                    write_failed = true;
-                    return false;
+                full_output.push_str(piece);
+                if tools_active {
+                    pending.push_str(piece);
+                    let flush_len = safe_content_flush_len(&pending);
+                    if flush_len > 0 {
+                        let safe: String = pending.drain(..flush_len).collect();
+                        if !safe.is_empty() {
+                            let chunk = sse_content_chunk(&id, created, &state.model_name, &safe);
+                            if write_sse_chunk(stream, &chunk).is_err() {
+                                write_failed = true;
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                } else {
+                    let chunk = sse_content_chunk(&id, created, &state.model_name, piece);
+                    if write_sse_chunk(stream, &chunk).is_err() {
+                        write_failed = true;
+                        return false;
+                    }
+                    true
                 }
-                true
             },
         )
     };
@@ -764,9 +1159,55 @@ fn handle_chat_stream(
 
     match report {
         Ok(report) => {
-            let final_chunk = sse_final_chunk(&id, created, &state.model_name, &report);
-            if write_sse_chunk(stream, &final_chunk).is_err() {
-                return Ok(());
+            if tools_active {
+                let (cleaned, tool_calls) = parse_tool_calls(&full_output);
+                // Emit any content before tool calls that wasn't flushed yet.
+                // We flushed safe prefixes during streaming; remaining pending may be content
+                // that turned out not to be a tool call, or a partial tag at EOF.
+                if tool_calls.is_empty() {
+                    if !pending.is_empty() {
+                        let chunk = sse_content_chunk(&id, created, &state.model_name, &pending);
+                        if write_sse_chunk(stream, &chunk).is_err() {
+                            return Ok(());
+                        }
+                    }
+                    let final_chunk = sse_final_chunk(&id, created, &state.model_name, &report, "stop");
+                    if write_sse_chunk(stream, &final_chunk).is_err() {
+                        return Ok(());
+                    }
+                } else {
+                    // If there was cleaned content and we held some back conservatively,
+                    // we already streamed the safe prefix. Emit any remaining non-tool-call
+                    // content that is before the first <tool_call> but was held back.
+                    // Compute what was already streamed: full_output minus pending minus tool_call blocks.
+                    // Simpler: if cleaned content is non-empty, ensure the prefix before tool calls
+                    // is fully emitted. We can detect unflushed prefix by comparing.
+                    let first_tool_pos = full_output.find("<tool_call>").unwrap_or(full_output.len());
+                    let already_streamed_len = full_output.len().saturating_sub(pending.len());
+                    if already_streamed_len < first_tool_pos {
+                        let remainder = &full_output[already_streamed_len..first_tool_pos];
+                        if !remainder.is_empty() {
+                            let chunk = sse_content_chunk(&id, created, &state.model_name, remainder);
+                            if write_sse_chunk(stream, &chunk).is_err() {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    let _ = cleaned;
+                    let tc_chunks = sse_tool_call_chunks(&id, created, &state.model_name, &tool_calls);
+                    if write_sse_chunk(stream, &tc_chunks).is_err() {
+                        return Ok(());
+                    }
+                    let final_chunk = sse_final_chunk(&id, created, &state.model_name, &report, "tool_calls");
+                    if write_sse_chunk(stream, &final_chunk).is_err() {
+                        return Ok(());
+                    }
+                }
+            } else {
+                let final_chunk = sse_final_chunk(&id, created, &state.model_name, &report, "stop");
+                if write_sse_chunk(stream, &final_chunk).is_err() {
+                    return Ok(());
+                }
             }
             if write_sse_chunk(stream, "data: [DONE]\n\n").is_err() {
                 return Ok(());
@@ -796,18 +1237,19 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    fn msg(role: &str, content: &str) -> ChatMessage {
+        ChatMessage {
+            role: role.to_string(),
+            content: content.to_string(),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
     #[test]
     fn formats_chatml_messages() {
-        let messages = vec![
-            ChatMessage {
-                role: "system".to_string(),
-                content: "You are concise.".to_string(),
-            },
-            ChatMessage {
-                role: "user".to_string(),
-                content: "Hi".to_string(),
-            },
-        ];
+        let messages = vec![msg("system", "You are concise."), msg("user", "Hi")];
         assert_eq!(
             format_chatml(&messages),
             "<|im_start|>system\nYou are concise.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
@@ -870,22 +1312,10 @@ mod tests {
 
     fn demo_messages() -> Vec<ChatMessage> {
         vec![
-            ChatMessage {
-                role: "system".to_string(),
-                content: "You are concise.".to_string(),
-            },
-            ChatMessage {
-                role: "user".to_string(),
-                content: "Hi".to_string(),
-            },
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "Hello!".to_string(),
-            },
-            ChatMessage {
-                role: "user".to_string(),
-                content: "Bye".to_string(),
-            },
+            msg("system", "You are concise."),
+            msg("user", "Hi"),
+            msg("assistant", "Hello!"),
+            msg("user", "Bye"),
         ]
     }
 
@@ -1060,5 +1490,130 @@ mod tests {
             out.push_str(&rest);
         }
         assert_eq!(out, "a\u{FFFD}b");
+    }
+
+    #[test]
+    fn deserializes_openai_chat_messages() {
+        let req: ChatRequest = serde_json::from_str(
+            r#"{
+                "messages": [
+                    {"role": "user", "content": "plain"},
+                    {"role": "user", "content": null},
+                    {"role": "user", "content": [{"type": "text", "text": "part one"}, {"type": "text", "text": "part two"}]},
+                    {"role": "assistant", "content": null, "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_call_id": "call_1", "name": "f", "content": "done"}
+                ],
+                "tools": [{"type": "function", "function": {"name": "f"}}],
+                "tool_choice": "auto"
+            }"#,
+        )
+        .expect("request should deserialize");
+        assert_eq!(req.messages.len(), 5);
+        assert_eq!(req.messages[0].content, "plain");
+        assert_eq!(req.messages[1].content, "");
+        assert_eq!(req.messages[2].content, "part one\npart two");
+        assert!(req.messages[3].tool_calls.is_some());
+        assert_eq!(req.messages[4].role, "tool");
+        assert_eq!(req.messages[4].tool_call_id.as_deref(), Some("call_1"));
+        assert_eq!(req.messages[4].name.as_deref(), Some("f"));
+        assert!(req.tools.is_some());
+        assert!(req.tool_choice.is_some());
+    }
+
+    #[test]
+    fn formats_tool_prompt_block() {
+        let tools = vec![json!({
+            "type": "function",
+            "function": {"name": "get_weather", "parameters": {"type": "object"}}
+        })];
+        let messages = vec![msg("user", "weather?")];
+        let (prompt, _) = format_chat_prompt_with_tools(
+            ChatTemplateKind::ChatMl,
+            &messages,
+            false,
+            Some(&tools),
+        );
+        assert!(prompt.contains("# Tools"));
+        assert!(prompt.contains("<tools>"));
+        assert!(prompt.contains("get_weather"));
+        assert!(prompt.contains("<tool_call>"));
+        assert!(prompt.contains("<|im_start|>system\n"));
+
+        let mut with_calls = vec![msg("user", "weather?")];
+        with_calls.push(ChatMessage {
+            role: "assistant".to_string(),
+            content: String::new(),
+            tool_calls: Some(vec![json!({
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "get_weather", "arguments": {"city": "Paris"}}
+            })]),
+            tool_call_id: None,
+            name: None,
+        });
+        with_calls.push(ChatMessage {
+            role: "tool".to_string(),
+            content: "sunny".to_string(),
+            tool_calls: None,
+            tool_call_id: Some("call_1".to_string()),
+            name: Some("get_weather".to_string()),
+        });
+        let (prompt, _) = format_chat_prompt_with_tools(
+            ChatTemplateKind::ChatMl,
+            &with_calls,
+            false,
+            Some(&tools),
+        );
+        assert!(prompt.contains("\"name\":\"get_weather\""));
+        assert!(prompt.contains("<tool_response>\nsunny\n</tool_response>"));
+    }
+
+    #[test]
+    fn parses_zero_one_and_multiple_tool_calls() {
+        let (clean, calls) = parse_tool_calls("just text");
+        assert_eq!(clean, "just text");
+        assert!(calls.is_empty());
+
+        let (clean, calls) = parse_tool_calls(
+            "thinking<tool_call>\n{\"name\": \"f\", \"arguments\": {\"x\": 1}}\n</tool_call>",
+        );
+        assert_eq!(clean, "thinking");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "f");
+        assert_eq!(calls[0].arguments, "{\"x\":1}");
+
+        let (clean, calls) = parse_tool_calls(
+            "a<tool_call>{\"name\": \"f1\", \"arguments\": \"{}\"}</tool_call>b<tool_call>{\"name\": \"f2\", \"arguments\": {\"y\": [1, 2]}}</tool_call>c",
+        );
+        assert_eq!(clean, "abc");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "f1");
+        assert_eq!(calls[1].name, "f2");
+        assert_eq!(calls[0].id, "call_0");
+        assert_eq!(calls[1].id, "call_1");
+    }
+
+    #[test]
+    fn parses_nested_tool_call_json() {
+        let (clean, calls) = parse_tool_calls(
+            "<tool_call>{\"name\":\"f\",\"arguments\":{\"obj\":{\"nested\":[1,2]},\"s\":\"a>b\"}}</tool_call>tail",
+        );
+        assert_eq!(clean, "tail");
+        assert_eq!(calls.len(), 1);
+        let args: serde_json::Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(args["obj"]["nested"][1], 2);
+        assert_eq!(args["s"], "a>b");
+    }
+
+    #[test]
+    fn parses_think_then_tool_call() {
+        let (clean, calls) = parse_tool_calls(
+            "<think>\nI should check the tool.\n</think>\n<tool_call>{\"name\":\"lookup\",\"arguments\":{\"q\":\"x\"}}</tool_call>\nDone.",
+        );
+        assert!(clean.contains("<think>"));
+        assert!(clean.contains("Done."));
+        assert!(!clean.contains("<tool_call>"));
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "lookup");
     }
 }

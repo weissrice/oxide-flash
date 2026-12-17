@@ -12,7 +12,7 @@ mod server;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(name = "oxide-flash", version, about = "GGUF inspection and io_uring MoE streaming benchmark")]
@@ -94,6 +94,9 @@ enum Commands {
         /// Stream overflow MoE layers directly from a packed .oxf file using pure-Rust AVX2+FMA compute
         #[arg(long, value_name = "PATH")]
         oxf: Option<PathBuf>,
+        /// Automatically pack/detect a .oxf file for MoE models
+        #[arg(long, default_value_t = false)]
+        auto_pack: bool,
         /// Cache-Aware Elastic Top-K: drop SSD-miss tail experts with normalized weight below this threshold (0 = off)
         #[arg(long, default_value_t = 0.0)]
         drop_miss_weight: f32,
@@ -126,6 +129,9 @@ enum Commands {
         /// Stream overflow MoE layers directly from a packed .oxf file using pure-Rust AVX2+FMA compute
         #[arg(long, value_name = "PATH")]
         oxf: Option<PathBuf>,
+        /// Disable automatic .oxf packing/detection for MoE models
+        #[arg(long, default_value_t = false)]
+        no_auto_pack: bool,
         /// Path to a GGUF LoRA adapter to apply with scale 1.0
         #[arg(long, value_name = "PATH")]
         lora: Option<PathBuf>,
@@ -297,6 +303,57 @@ fn inspect(path: &PathBuf) -> Result<()> {
     Ok(())
 }
 
+fn default_oxf_path(model: &Path) -> PathBuf {
+    let file_name = model
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model.gguf");
+    let mut stem = file_name.to_string();
+    if stem.to_ascii_lowercase().ends_with(".gguf") {
+        stem.truncate(stem.len() - 5);
+    }
+    if let Some(idx) = stem.rfind("-00001-of-") {
+        let suffix = &stem[idx + "-00001-of-".len()..];
+        if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
+            stem.truncate(idx);
+        }
+    }
+    model.with_file_name(format!("{stem}.oxf"))
+}
+
+fn resolve_or_auto_pack_oxf(
+    model: &Path,
+    explicit_oxf: Option<PathBuf>,
+    allow_auto_pack: bool,
+) -> Result<Option<PathBuf>> {
+    if let Some(p) = explicit_oxf {
+        return Ok(Some(p));
+    }
+    if !allow_auto_pack {
+        return Ok(None);
+    }
+    let gguf_model =
+        gguf::load(model).with_context(|| format!("failed to load {}", model.display()))?;
+    if gguf_model.info.expert_count == 0 {
+        return Ok(None);
+    }
+    let candidate = default_oxf_path(model);
+    if candidate.is_file() {
+        println!(
+            "oxide-flash: auto-detected packed .oxf at {}",
+            candidate.display()
+        );
+        return Ok(Some(candidate));
+    }
+    println!(
+        "oxide-flash: auto-packing all MoE layers into {} (pass --no-auto-pack to skip)...",
+        candidate.display()
+    );
+    let layers = gguf_model.info.block_count as usize;
+    let _stats = oxf::pack_oxf(&gguf_model, model, &candidate, layers, None)?;
+    Ok(Some(candidate))
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
@@ -328,6 +385,7 @@ fn main() -> Result<()> {
             profile,
             save_profile,
             oxf,
+            auto_pack,
             drop_miss_weight,
             vram_cache_mb,
             prewarm_profile,
@@ -335,6 +393,7 @@ fn main() -> Result<()> {
             lora,
             kv_type,
         } => {
+            let oxf = resolve_or_auto_pack_oxf(&model, oxf, auto_pack)?;
             let params = engine::InferenceParams {
                 prompt,
                 max_tokens,
@@ -364,6 +423,7 @@ fn main() -> Result<()> {
             host,
             port,
             oxf,
+            no_auto_pack,
             lora,
             prewarm_profile,
             vram_cache_mb,
@@ -376,6 +436,7 @@ fn main() -> Result<()> {
             cpu_layers,
             kv_type,
         } => {
+            let oxf = resolve_or_auto_pack_oxf(&model, oxf, !no_auto_pack)?;
             let run_params = engine::RunParams {
                 cpu_layers,
                 cache_mb,
@@ -487,4 +548,36 @@ fn pack(
         println!("  profile: {}", path.display());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_oxf_path;
+    use std::path::PathBuf;
+
+    #[test]
+    fn default_oxf_path_normal_gguf() {
+        assert_eq!(
+            default_oxf_path(&PathBuf::from("/models/foo.gguf")),
+            PathBuf::from("/models/foo.oxf")
+        );
+    }
+
+    #[test]
+    fn default_oxf_path_split_gguf() {
+        assert_eq!(
+            default_oxf_path(&PathBuf::from(
+                "/models/Qwen3-30B-A3B-00001-of-00002.gguf"
+            )),
+            PathBuf::from("/models/Qwen3-30B-A3B.oxf")
+        );
+    }
+
+    #[test]
+    fn default_oxf_path_uppercase_extension() {
+        assert_eq!(
+            default_oxf_path(&PathBuf::from("/models/Foo.GGUF")),
+            PathBuf::from("/models/Foo.oxf")
+        );
+    }
 }
