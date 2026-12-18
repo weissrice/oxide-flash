@@ -1,5 +1,6 @@
 use crate::gguf::FileSlice;
 use anyhow::{anyhow, bail, Context, Result};
+#[cfg(target_os = "linux")]
 use io_uring::{opcode, types, IoUring};
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
@@ -118,6 +119,7 @@ pub struct DirectReadTarget {
     pub buf_ptr: *mut u8,
 }
 
+#[cfg(target_os = "linux")]
 pub struct DirectUringReader {
     fd: libc::c_int,
     ring: IoUring,
@@ -129,6 +131,7 @@ pub struct DirectUringReader {
     pub direct_io: bool,
 }
 
+#[cfg(target_os = "linux")]
 impl DirectUringReader {
     pub fn open(path: &Path) -> Result<Self> {
         let c_path = CString::new(path.as_os_str().as_bytes())
@@ -412,6 +415,254 @@ impl DirectUringReader {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl Drop for DirectUringReader {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            unsafe {
+                libc::close(self.fd);
+            }
+        }
+    }
+}
+
+/// Non-Linux counterpart of [`DirectUringReader`].
+///
+/// macOS has no `io_uring`; `F_NOCACHE` gives us the equivalent bypass of the
+/// OS page cache, and `pread` performs the positioned reads. The public surface
+/// is deliberately identical so the rest of `src/` is platform-agnostic.
+#[cfg(not(target_os = "linux"))]
+pub struct DirectUringReader {
+    fd: libc::c_int,
+    /// Queued positioned reads: (file offset, length, destination pointer).
+    /// They are executed by `wait_direct_reads`, mirroring io_uring CQEs.
+    pending: Vec<(u64, usize, *mut u8)>,
+    file_size: u64,
+    pub direct_io: bool,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl DirectUringReader {
+    pub fn open(path: &Path) -> Result<Self> {
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .with_context(|| format!("path contains NUL byte: {}", path.display()))?;
+
+        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("failed to open {}", path.display()));
+        }
+
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                libc::close(fd);
+            }
+            return Err(err).with_context(|| format!("failed to stat {}", path.display()));
+        }
+
+        // On macOS, turn off page caching for this descriptor. A successful
+        // fcntl means reads come straight from disk, like Linux O_DIRECT.
+        #[allow(unused_mut)]
+        let mut direct_io = false;
+        #[cfg(target_os = "macos")]
+        {
+            let ret = unsafe { libc::fcntl(fd, libc::F_NOCACHE, 1) };
+            if ret >= 0 {
+                direct_io = true;
+            }
+        }
+
+        Ok(Self {
+            fd,
+            pending: Vec::with_capacity(RING_DEPTH as usize),
+            file_size: st.st_size.max(0) as u64,
+            direct_io,
+        })
+    }
+
+    /// Number of positioned reads that were submitted but not yet completed.
+    #[allow(dead_code)]
+    pub fn pending_direct_reads(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Queue up to the ring capacity of positioned reads into caller-owned
+    /// [`AlignedBuf`] memory. The reads themselves run in `wait_direct_reads`,
+    /// just as io_uring CQEs are reaped there on Linux.
+    pub fn submit_direct_reads(&mut self, targets: &[DirectReadTarget]) -> Result<usize> {
+        let free = (RING_DEPTH as usize).saturating_sub(self.pending.len());
+        let take = targets.len().min(free);
+        if take == 0 {
+            return Ok(0);
+        }
+
+        for (i, target) in targets[..take].iter().enumerate() {
+            if target.read_len == 0 {
+                bail!("direct read target {i} has zero length");
+            }
+            if target.read_len % ALIGN != 0 || target.file_offset % ALIGN as u64 != 0 {
+                bail!(
+                    "direct read target {i} is not page aligned (offset {}, len {})",
+                    target.file_offset,
+                    target.read_len
+                );
+            }
+            if (target.buf_ptr as usize) % ALIGN != 0 {
+                bail!(
+                    "direct read target {i} buffer pointer {:p} is not page aligned",
+                    target.buf_ptr
+                );
+            }
+            if target.file_offset.checked_add(target.read_len as u64).is_none()
+                || target.file_offset + target.read_len as u64 > self.file_size
+            {
+                bail!(
+                    "direct read target {i} [{}..{}) exceeds file size {}",
+                    target.file_offset,
+                    target.file_offset + target.read_len as u64,
+                    self.file_size
+                );
+            }
+            self.pending
+                .push((target.file_offset, target.read_len, target.buf_ptr));
+        }
+
+        Ok(take)
+    }
+
+    /// Execute `expected` queued positioned reads and return the total number
+    /// of bytes read. `pread` is retried on `EINTR` and on partial reads until
+    /// the full requested length has landed in the destination buffer.
+    pub fn wait_direct_reads(&mut self, expected: usize) -> Result<u64> {
+        if expected == 0 {
+            return Ok(0);
+        }
+        if expected > self.pending.len() {
+            bail!(
+                "wait_direct_reads asked for {expected} completions but only {} are pending",
+                self.pending.len()
+            );
+        }
+
+        let mut total: u64 = 0;
+        for (file_offset, read_len, buf_ptr) in self.pending.drain(..expected) {
+            let mut done = 0usize;
+            while done < read_len {
+                let ret = unsafe {
+                    libc::pread(
+                        self.fd,
+                        buf_ptr.add(done).cast::<libc::c_void>(),
+                        read_len - done,
+                        (file_offset + done as u64) as libc::off_t,
+                    )
+                };
+                if ret < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err).with_context(|| {
+                        format!("pread failed at offset {}", file_offset + done as u64)
+                    });
+                }
+                if ret == 0 {
+                    bail!(
+                        "short pread: expected {} bytes, got {} at offset {}",
+                        read_len,
+                        done,
+                        file_offset
+                    );
+                }
+                done += ret as usize;
+            }
+            total += read_len as u64;
+        }
+        Ok(total)
+    }
+
+    pub fn read_slices(
+        &mut self,
+        slices: &[FileSlice],
+        scratch: &mut Vec<AlignedBuf>,
+    ) -> Result<u64> {
+        let mut total_logical: u64 = 0;
+
+        for chunk in slices.chunks(RING_DEPTH as usize) {
+            // Precompute positioned reads for this batch.
+            let mut reads: Vec<(u64, usize)> = Vec::with_capacity(chunk.len());
+            for slice in chunk {
+                if slice.len == 0 {
+                    continue;
+                }
+                let end = slice
+                    .offset
+                    .checked_add(slice.len)
+                    .ok_or_else(|| anyhow!("slice offset overflow"))?;
+                if end > self.file_size {
+                    bail!(
+                        "slice [{}..{}) exceeds file size {}",
+                        slice.offset,
+                        end,
+                        self.file_size
+                    );
+                }
+
+                let aligned_start = slice.offset / ALIGN as u64 * ALIGN as u64;
+                let rounded_end = (end + ALIGN as u64 - 1) / ALIGN as u64 * ALIGN as u64;
+                let aligned_end = rounded_end.min(self.file_size);
+                let read_len = (aligned_end - aligned_start) as usize;
+                if read_len == 0 {
+                    continue;
+                }
+
+                while scratch.len() < reads.len() + 1 {
+                    scratch.push(AlignedBuf::new(0)?);
+                }
+                let slot = reads.len();
+                if scratch[slot].capacity() < read_len {
+                    scratch[slot] = AlignedBuf::new(read_len)?;
+                }
+                reads.push((aligned_start, read_len));
+                total_logical += slice.len;
+            }
+
+            if reads.is_empty() {
+                continue;
+            }
+
+            let targets: Vec<DirectReadTarget> = reads
+                .iter()
+                .enumerate()
+                .map(|(slot, &(aligned_start, read_len))| DirectReadTarget {
+                    file_offset: aligned_start,
+                    read_len,
+                    buf_ptr: scratch[slot].as_mut_slice().as_mut_ptr(),
+                })
+                .collect();
+
+            let submitted = self.submit_direct_reads(&targets)?;
+            if submitted != targets.len() {
+                bail!(
+                    "submitted {submitted} of {} positioned reads",
+                    targets.len()
+                );
+            }
+            let _ = self.wait_direct_reads(submitted)?;
+        }
+
+        Ok(total_logical)
+    }
+}
+
+// SAFETY: queued pointers refer to `AlignedBuf` allocations owned by the same
+// backend (held behind a Mutex when serving) and are dereferenced only by the
+// thread that calls `wait_direct_reads`, before those buffers are recycled.
+#[cfg(not(target_os = "linux"))]
+unsafe impl Send for DirectUringReader {}
+
+#[cfg(not(target_os = "linux"))]
 impl Drop for DirectUringReader {
     fn drop(&mut self) {
         if self.fd >= 0 {

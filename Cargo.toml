@@ -1,6 +1,6 @@
 [package]
 name = "oxide-flash"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "NVMe-streaming Mixture-of-Experts (MoE) LLM inference engine with io_uring O_DIRECT, 3-tier TinyLFU caching, and custom CUDA DP4A kernels"
 license = "MIT"
@@ -12,10 +12,12 @@ categories = ["science", "command-line-utilities"]
 [dependencies]
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
-io-uring = "0.7"
 libc = "0.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = "0.7"
 
 [build-dependencies]
 cc = "1.2"

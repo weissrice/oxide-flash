@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/weissrice/oxide-flash/actions/workflows/ci.yml/badge.svg)](https://github.com/weissrice/oxide-flash/actions/workflows/ci.yml)
 
-**Run 16B–35B+ Mixture-of-Experts LLMs at 128K–256K context on a 6 GB VRAM / 8 GB RAM Linux laptop by streaming experts straight from NVMe.**
+**Run 16B–35B+ Mixture-of-Experts LLMs at 128K–256K context on a 6 GB VRAM / 8 GB RAM Linux laptop or an Apple Silicon Mac by streaming experts straight from NVMe.**
 
-oxide-flash keeps attention, shared weights, KV cache, and hot experts in RAM/VRAM while streaming only the cold routed experts from a packed `.oxf` file with `io_uring` + `O_DIRECT`. No OS page cache thrash, no dense-model VRAM requirements.
+oxide-flash keeps attention, shared weights, KV cache, and hot experts in RAM/VRAM while streaming only the cold routed experts from a packed `.oxf` file — `io_uring` + `O_DIRECT` on Linux, `F_NOCACHE` + `pread` on macOS. No OS page cache thrash, no dense-model VRAM requirements.
 
 ## Verified Benchmarks
 
@@ -19,7 +19,8 @@ Hardware: AMD Ryzen 5 7535HS, 7.0 GiB usable RAM, NVIDIA RTX 4050 Laptop 6 GB VR
 ## How It Works
 
 - **Page-aligned `.oxf` packed expert format** — 4 KiB aligned contiguous gate/up/down slabs per expert, with optional activation-profile clustering to place co-activated experts next to each other on disk.
-- **Pure-Rust `io_uring` + `O_DIRECT` async NVMe streaming** — bypasses the OS page cache and pipelines reads with compute.
+- **Pure-Rust `io_uring` + `O_DIRECT` async NVMe streaming on Linux; `F_NOCACHE` + `pread` on macOS** — bypasses the OS page cache and pipelines reads with compute.
+- **Dual-stream CUDA H2D/compute overlap** — a 2-slot pinned staging ring keeps host→device transfers running on one stream while the MoE kernels compute on another (+~2% decode throughput).
 - **Exclusive 3-tier NVMe → RAM → VRAM TinyLFU cache** — decaying persistent expert frequencies with `--vram-cache-mb auto` sizing.
 - **Custom multi-arch CUDA DP4A MoE kernels** — `sm_75`–`sm_120` plus PTX, 0 register spills; pure-Rust AVX2 CPU fallback for MoE inference.
 - **Elastic Top-K (`--drop-miss-weight`) & scale-invariant cache-aware routing (`--beta-rel`)** — trades a small amount of routing quality for fewer cold NVMe misses.
@@ -47,9 +48,9 @@ CUDA DP4A coverage is available for the CUDA-supported subset (including `Q3_K`,
 
 ## Requirements
 
-- Linux with kernel 5.10+ (`io_uring`)
-- NVIDIA GPU (Turing `sm_75`+ recommended) for CUDA acceleration (optional)
-- CUDA Toolkit (optional; only for CUDA builds)
+- Linux with kernel 5.10+ (`io_uring` + `O_DIRECT`) **or** macOS on Apple Silicon (`F_NOCACHE` + `pread`, with GGML Metal acceleration)
+- NVIDIA GPU (Turing `sm_75`+ recommended) for CUDA acceleration (optional, Linux only)
+- CUDA Toolkit (optional; only for Linux CUDA builds)
 - Rust toolchain
 - CMake
 - NVMe SSD
@@ -95,6 +96,25 @@ For MoE models, oxide-flash can create or reuse a packed `.oxf` automatically:
 
 `oxide-flash serve` exposes an OpenAI-compatible `/v1/chat/completions` endpoint with support for `tools` and `tool_calls`, so it can be used with coding agents such as OpenCode, Cline, Cursor, and other OpenAI-compatible clients.
 
+## Prebuilt Release Tarballs
+
+Tagged releases include ready-to-run tarballs for both supported platforms:
+
+- `oxide-flash-vX.Y.Z-x86_64-linux-cpu.tar.gz` — Linux, CPU/AVX2 MoE path
+- `oxide-flash-vX.Y.Z-aarch64-macos-metal.tar.gz` — Apple Silicon, Metal + CPU
+
+Each tarball contains the `oxide-flash` binary, `lib/` with the matching `libllama` and `libggml` shared libraries, `serve.sh`, `README.md`, and `LICENSE`. Extract it and point the dynamic loader at the bundled libraries:
+
+```bash
+tar -xzf oxide-flash-vX.Y.Z-aarch64-macos-metal.tar.gz
+cd oxide-flash-vX.Y.Z-aarch64-macos-metal
+export DYLD_LIBRARY_PATH="$PWD/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"  # macOS
+# export LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"      # Linux
+./oxide-flash serve model.gguf --oxf model-all.oxf
+```
+
+The macOS build uses `F_NOCACHE` instead of `O_DIRECT` and builds ik_llama.cpp with `GGML_METAL=ON`; CUDA is only used on Linux.
+
 ## CPU-only Linux Builds
 
 On machines without `nvcc` (or when you want a CPU-only build), you can skip CUDA compilation:
@@ -134,7 +154,6 @@ oxide-flash is built on top of a minimal patched `ik_llama.cpp` (an 8-file exter
 
 ## Limitations & Roadmap
 
-- **v0.2 is Linux + MoE models only.**
-- macOS and Windows are not yet supported.
+- **v0.3 supports Linux (`io_uring`, CUDA/AVX2) and macOS (`F_NOCACHE`, Apple Silicon Metal/CPU) for MoE models.** Windows is not yet supported.
 - Dense model offload is not yet supported; the streaming path targets routed MoE experts.
-- Roadmap: additional quantization formats, broader GPU/toolkit coverage, and non-Linux backends.
+- Roadmap: additional quantization formats and broader GPU/toolkit coverage.

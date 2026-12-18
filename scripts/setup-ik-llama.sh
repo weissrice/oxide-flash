@@ -13,6 +13,7 @@ IK_REPO_URL="https://github.com/ikawrakow/ik_llama.cpp.git"
 IK_COMMIT="3fb19c50e710f386fbdb60655015375c509ac39b"
 IK_LLAMA_ROOT="${IK_LLAMA_ROOT:-${REPO_ROOT}/third_party/ik_llama.cpp}"
 PATCH_FILE="${REPO_ROOT}/patches/ik_llama.patch"
+JOBS="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 
 log() {
     printf '[setup-ik-llama] %s\n' "$*"
@@ -75,7 +76,10 @@ CMAKE_ARGS=(
     -DCMAKE_BUILD_TYPE=Release
 )
 
-if [[ -n "${NVCC}" ]]; then
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    log "macOS detected: using Apple Silicon Metal (GGML_METAL=ON, GGML_CUDA=OFF)"
+    CMAKE_ARGS+=(-DGGML_METAL=ON -DGGML_CUDA=OFF)
+elif [[ -n "${NVCC}" ]]; then
     log "CUDA compiler: ${NVCC}"
     CMAKE_ARGS+=(-DGGML_CUDA=ON -DCMAKE_CUDA_COMPILER="${NVCC}")
 else
@@ -87,8 +91,8 @@ fi
 log "Configuring with cmake"
 cmake "${CMAKE_ARGS[@]}"
 
-log "Building (jobs: $(nproc))"
-cmake --build build -j"$(nproc)"
+log "Building (jobs: ${JOBS})"
+cmake --build build -j"${JOBS}"
 
 log "Done. ik_llama.cpp is built at ${IK_LLAMA_ROOT}"
 log "Next steps:"

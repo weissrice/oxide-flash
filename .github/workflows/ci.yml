@@ -33,3 +33,28 @@ jobs:
         env:
           OXIDE_DISABLE_CUDA: "1"
         run: cargo test --release
+
+  test-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          command -v cmake >/dev/null 2>&1 || brew install cmake
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache ik_llama.cpp build
+        uses: actions/cache@v4
+        with:
+          path: third_party/ik_llama.cpp
+          key: ${{ runner.os }}-ik-llama-${{ hashFiles('patches/ik_llama.patch', 'scripts/setup-ik-llama.sh') }}
+
+      - name: Build ik_llama.cpp (Metal on Apple Silicon)
+        run: ./scripts/setup-ik-llama.sh
+
+      - name: Test (F_NOCACHE + Metal/CPU)
+        run: cargo test --release

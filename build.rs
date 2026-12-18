@@ -1,4 +1,5 @@
 use std::env;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -9,6 +10,32 @@ const FALLBACK_ARCHS: [&str; 4] = ["75", "80", "86", "89"];
 
 fn manifest_dir() -> PathBuf {
     PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"))
+}
+
+/// Target operating system provided by Cargo. The host OS is irrelevant when
+/// cross-compiling, so always use `CARGO_CFG_TARGET_OS`.
+fn target_os() -> String {
+    env::var("CARGO_CFG_TARGET_OS").unwrap_or_else(|_| "linux".to_string())
+}
+
+/// Locate `libllama.so` / `libllama.dylib`, accepting versioned names such as
+/// `libllama.so.1` or `libllama.1.dylib` as well.
+fn find_library(dir: &Path, stem: &str, extension: &str) -> Option<PathBuf> {
+    let exact = dir.join(format!("{stem}.{extension}"));
+    if exact.is_file() {
+        return Some(exact);
+    }
+    let prefix = format!("{stem}.");
+    fs::read_dir(dir).ok()?.filter_map(Result::ok).find_map(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let path = entry.path();
+        if name.starts_with(&prefix) && name.contains(extension) && path.is_file() {
+            Some(path)
+        } else {
+            None
+        }
+    })
 }
 
 /// Locate the ik_llama.cpp checkout.
@@ -204,22 +231,31 @@ fn main() {
     println!("cargo:rerun-if-env-changed=OXIDE_CUDA_ARCHS");
     println!("cargo:rerun-if-env-changed=OXIDE_DISABLE_CUDA");
 
+    let is_macos = target_os() == "macos";
     let ik_root = resolve_ik_llama_root();
     let include_dir = ik_root.join("include");
     let ggml_include_dir = ik_root.join("ggml").join("include");
     let llama_lib_dir = ik_root.join("build").join("src");
     let ggml_lib_dir = ik_root.join("build").join("ggml").join("src");
 
-    let libllama = llama_lib_dir.join("libllama.so");
-    if !libllama.is_file() {
+    let (lib_stem, lib_ext) = if is_macos {
+        ("libllama", "dylib")
+    } else {
+        ("libllama", "so")
+    };
+    let libllama = find_library(&llama_lib_dir, lib_stem, lib_ext).unwrap_or_else(|| {
         panic!(
-            "found ik_llama.cpp at {} but {} is missing.\n\
+            "found ik_llama.cpp at {} but {}.{} is missing.\n\
              Build it with ./scripts/setup-ik-llama.sh, or set IK_LLAMA_ROOT \
-             to a checkout that has been built (build/src/libllama.so).",
+             to a checkout that has been built (build/src/{}.{}).",
             ik_root.display(),
-            libllama.display()
-        );
-    }
+            lib_stem,
+            lib_ext,
+            lib_stem,
+            lib_ext
+        )
+    });
+    println!("cargo:rerun-if-changed={}", libllama.display());
 
     let mut build = cc::Build::new();
     build
@@ -237,7 +273,8 @@ fn main() {
     let disable_cuda = env::var("OXIDE_DISABLE_CUDA")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
-    if !disable_cuda {
+    // macOS uses Metal via GGML; there is no CUDA toolchain to look up.
+    if !disable_cuda && !is_macos {
         if let Some(cuda_root) = resolve_cuda_root() {
             let nvcc = cuda_root.join("bin").join("nvcc");
             let out_dir = env::var("OUT_DIR").expect("OUT_DIR not set");
@@ -303,7 +340,8 @@ fn main() {
     );
     println!("cargo:rustc-link-lib=dylib=llama");
     println!("cargo:rustc-link-lib=dylib=ggml");
-    println!("cargo:rustc-link-lib=dylib=stdc++");
+    let cpp_runtime = if is_macos { "c++" } else { "stdc++" };
+    println!("cargo:rustc-link-lib=dylib={cpp_runtime}");
     println!("cargo:rustc-link-arg=-Wl,-rpath,{}", llama_lib_dir.display());
     println!("cargo:rustc-link-arg=-Wl,-rpath,{}", ggml_lib_dir.display());
     println!("cargo:rerun-if-changed=csrc/bridge.cpp");
