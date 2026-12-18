@@ -5,9 +5,9 @@ use serde_json::json;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const INDEX_HTML: &str = include_str!("../assets/chat.html");
 const CORS_HEADERS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
@@ -301,10 +301,57 @@ pub fn format_chat_prompt_with_tools(
     }
 }
 
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_shutdown_signal(_signal: libc::c_int) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::Relaxed);
+}
+
+fn install_shutdown_signal_handlers() {
+    unsafe {
+        libc::signal(
+            libc::SIGINT,
+            handle_shutdown_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGTERM,
+            handle_shutdown_signal as *const () as libc::sighandler_t,
+        );
+    }
+}
+
+fn save_live_profile(state: &ServerState, path: &Path) {
+    let result = {
+        let engine = state
+            .engine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        engine.save_live_profile(path)
+    };
+    match result {
+        Ok(0) => {}
+        Ok(experts) => println!(
+            "oxide-flash serve: saved live profile to {} ({} experts)",
+            path.display(),
+            experts
+        ),
+        Err(err) => eprintln!(
+            "oxide-flash serve: failed to save live profile {}: {err:#}",
+            path.display()
+        ),
+    }
+}
+
 /// Start the OpenAI-compatible HTTP server with an already-loaded model.
 pub fn serve(model: &Path, run: &RunParams, host: &str, port: u16) -> Result<()> {
     let listener = TcpListener::bind((host, port))
         .with_context(|| format!("failed to bind {host}:{port}"))?;
+    listener
+        .set_nonblocking(true)
+        .context("failed to set listener non-blocking")?;
+    SHUTDOWN_REQUESTED.store(false, Ordering::Relaxed);
+    install_shutdown_signal_handlers();
+
     let loaded = LoadedEngine::load(model, run)?;
     let model_name = loaded.model_name.clone();
     let chat_template = detect_chat_template(loaded.chat_template.as_deref(), &loaded.arch);
@@ -322,9 +369,12 @@ pub fn serve(model: &Path, run: &RunParams, host: &str, port: u16) -> Result<()>
     println!("  chat template: {}", state.chat_template.as_str());
     println!("  listening: http://{}:{}/", host, port);
 
-    for stream in listener.incoming() {
-        match stream {
-            Ok(stream) => {
+    let save_path = run.save_profile.as_deref();
+    let mut last_periodic_save = 0u64;
+    while !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((stream, _peer)) => {
+                let _ = stream.set_nonblocking(false);
                 let state = Arc::clone(&state);
                 std::thread::spawn(move || {
                     if let Err(err) = handle_connection(stream, &state) {
@@ -338,9 +388,33 @@ pub fn serve(model: &Path, run: &RunParams, host: &str, port: u16) -> Result<()>
                     }
                 });
             }
-            Err(err) => eprintln!("oxide-flash serve: accept error: {err}"),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                eprintln!("oxide-flash serve: accept error: {err}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+
+        if let Some(path) = save_path {
+            let completed = state
+                .metrics
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .requests_total;
+            if completed >= last_periodic_save + 25 {
+                save_live_profile(&state, path);
+                last_periodic_save = completed;
+            }
         }
     }
+
+    if let Some(path) = save_path {
+        save_live_profile(&state, path);
+    }
+    println!("oxide-flash serve: shutting down");
     Ok(())
 }
 

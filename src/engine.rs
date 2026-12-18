@@ -1088,6 +1088,17 @@ impl LoadedEngine {
         })
     }
 
+    /// Persist the live `.oxf` expert frequency profile to `path`.
+    ///
+    /// Returns the number of non-zero experts written, or `Ok(0)` when the
+    /// engine has no `.oxf` backend or has not processed any tokens yet.
+    pub fn save_live_profile(&self, path: &std::path::Path) -> Result<usize> {
+        match self.controller.oxf_backend.as_ref() {
+            Some(oxf) => oxf.save_frequency_profile(path),
+            None => Ok(0),
+        }
+    }
+
     pub(crate) fn raw_engine(&self) -> *mut OxideEngine {
         self.engine
     }

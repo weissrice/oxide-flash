@@ -16,7 +16,7 @@ use crate::quant::{
 };
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -2466,6 +2466,54 @@ impl OxfLiveMoeBackend {
             vram.vram_evictions = 0;
         }
         Ok((vram_loaded, ram_loaded, t0.elapsed().as_secs_f64() * 1000.0))
+    }
+
+    /// Save the live per-layer expert frequency table as a valid `.prof` file.
+    ///
+    /// Written to `<path>.tmp` and atomically renamed into place. Returns the
+    /// number of experts with a non-zero frequency, or `Ok(0)` without writing
+    /// when no tokens have been processed yet.
+    pub fn save_frequency_profile(&self, path: &Path) -> Result<usize> {
+        if self.tokens_processed == 0 {
+            return Ok(0);
+        }
+        let header = &self.oxf.header;
+        let nonzero = self.expert_freq.iter().filter(|&&count| count > 0).count();
+        if nonzero == 0 || header.expert_count == 0 || header.num_layers == 0 {
+            return Ok(0);
+        }
+        let profiler = crate::profile::CoActivationProfiler::from_activation_counts(
+            header.first_layer,
+            header.num_layers,
+            header.expert_count,
+            &self.expert_freq,
+        );
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_os);
+        let total_layers = header.first_layer.saturating_add(header.num_layers);
+        let save_result = profiler
+            .save_profile(&tmp_path, header.first_layer, total_layers, header.expert_count)
+            .with_context(|| {
+                format!(
+                    "failed to write temporary frequency profile {}",
+                    tmp_path.display()
+                )
+            })
+            .and_then(|()| {
+                std::fs::rename(&tmp_path, path).with_context(|| {
+                    format!(
+                        "failed to rename {} to {}",
+                        tmp_path.display(),
+                        path.display()
+                    )
+                })
+            });
+        if let Err(err) = save_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        Ok(nonzero)
     }
 
     pub fn first_layer(&self) -> u32 {

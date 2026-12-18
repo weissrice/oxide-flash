@@ -51,6 +51,76 @@ impl CoActivationProfiler {
         Self::default()
     }
 
+    /// Build a profiler from per-layer activation counts as stored in the live
+    /// `.oxf` frequency table (`num_layers * expert_count` entries, row-major by
+    /// layer relative to `first_layer`).
+    ///
+    /// Pair counts are unknown, so greedy ordering starts at the hottest expert
+    /// in each layer and fills the rest by ascending expert id. Synthetic
+    /// single-expert traces preserve the relative activation frequencies so
+    /// `prewarm_from_profile` still ranks the hottest experts first.
+    pub fn from_activation_counts(
+        first_layer: u32,
+        num_layers: u32,
+        expert_count: u32,
+        counts: &[u16],
+    ) -> Self {
+        let mut profiler = Self::new();
+        profiler.set_total_experts(expert_count);
+        if num_layers == 0 || expert_count == 0 {
+            return profiler;
+        }
+        let per_layer = expert_count as usize;
+        let mut max_expert: Option<u32> = None;
+        let mut entries: Vec<(u32, u32, u32)> = Vec::new();
+        for rel_layer in 0..num_layers as usize {
+            let start = rel_layer * per_layer;
+            let Some(row) = counts.get(start..start + per_layer) else {
+                break;
+            };
+            let layer = first_layer.saturating_add(rel_layer as u32);
+            for (expert, &count) in row.iter().enumerate() {
+                if count == 0 {
+                    continue;
+                }
+                let expert = expert as u32;
+                profiler
+                    .expert_counts
+                    .insert((layer, expert), count as u32);
+                max_expert = Some(max_expert.map_or(expert, |m| m.max(expert)));
+                entries.push((layer, expert, count as u32));
+            }
+        }
+        profiler.max_expert = max_expert;
+
+        entries.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        let total_weight: u64 = entries.iter().map(|&(_, _, count)| count as u64).sum();
+        if total_weight > 0 {
+            let budget = MAX_TRACES as u64;
+            let mut emitted = 0u64;
+            for (layer, expert, count) in entries {
+                if emitted >= budget {
+                    break;
+                }
+                let weight = if total_weight <= budget {
+                    count as u64
+                } else {
+                    (count as u64 * budget / total_weight).max(1)
+                };
+                let weight = weight.min(budget - emitted);
+                for _ in 0..weight {
+                    profiler.observed_traces.push((layer, vec![expert]));
+                }
+                emitted += weight;
+            }
+        }
+        profiler
+    }
+
     /// Provide the model's true expert count so the summary can compare active
     /// experts against the full expert population instead of inferring it.
     pub fn set_total_experts(&mut self, total_experts: u32) {
@@ -613,6 +683,55 @@ mod tests {
 
         assert!(profiler.compute_layer_permutations(5, 5, 8).is_empty());
         assert!(profiler.compute_layer_permutations(0, 3, 0).is_empty());
+    }
+
+    #[test]
+    fn activation_counts_round_trip_preserves_hottest_experts() -> Result<()> {
+        // Layers 2..4, 4 experts per layer.
+        let counts = [1u16, 0, 9, 3, 0, 7, 0, 2];
+        let profiler = CoActivationProfiler::from_activation_counts(2, 2, 4, &counts);
+
+        let path = std::env::temp_dir().join(format!(
+            "oxide-flash-activation-profile-test-{}.prof",
+            std::process::id()
+        ));
+        let result = (|| -> Result<()> {
+            profiler.save_profile(&path, 2, 4, 4)?;
+            let saved = load_profile(&path)?;
+
+            assert_eq!(saved.first_layer, 2);
+            assert_eq!(saved.total_layers, 4);
+            assert_eq!(saved.expert_count, 4);
+            assert_eq!(saved.perms.len(), 2);
+
+            // Hottest expert per layer leads its packing permutation.
+            assert_eq!(saved.perms.get(&2).map(|p| p[0]), Some(2));
+            assert_eq!(saved.perms.get(&3).map(|p| p[0]), Some(1));
+            for perm in saved.perms.values() {
+                let mut sorted = perm.clone();
+                sorted.sort_unstable();
+                assert_eq!(sorted, vec![0, 1, 2, 3]);
+            }
+
+            // Synthetic traces preserve relative heat for prewarm ranking.
+            assert_eq!(saved.traces.first(), Some(&(2, vec![2])));
+            let count_expert = |layer: u32, expert: u32| {
+                saved
+                    .traces
+                    .iter()
+                    .filter(|(l, ids)| *l == layer && ids.contains(&expert))
+                    .count()
+            };
+            assert_eq!(count_expert(2, 2), 9);
+            assert_eq!(count_expert(2, 3), 3);
+            assert_eq!(count_expert(2, 0), 1);
+            assert_eq!(count_expert(2, 1), 0);
+            assert_eq!(count_expert(3, 1), 7);
+            assert_eq!(count_expert(3, 3), 2);
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(&path);
+        result
     }
 
     #[test]

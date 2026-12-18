@@ -135,6 +135,9 @@ enum Commands {
         /// Disable automatic .oxf packing/detection for MoE models
         #[arg(long, default_value_t = false)]
         no_auto_pack: bool,
+        /// Disable automatic saving of a live expert frequency profile (.prof) on serve shutdown
+        #[arg(long, default_value_t = false)]
+        no_auto_profile: bool,
         /// Path to a GGUF LoRA adapter to apply with scale 1.0
         #[arg(long, value_name = "PATH")]
         lora: Option<PathBuf>,
@@ -464,6 +467,7 @@ fn main() -> Result<()> {
             port,
             oxf,
             no_auto_pack,
+            no_auto_profile,
             lora,
             prewarm_profile,
             vram_cache_mb,
@@ -480,6 +484,11 @@ fn main() -> Result<()> {
         } => {
             let oxf = resolve_or_auto_pack_oxf(&model, oxf, !no_auto_pack)?;
             let prewarm_profile = resolve_prewarm_profile(&model, oxf.as_deref(), prewarm_profile);
+            let save_profile = if !no_auto_profile && prewarm_profile.is_none() {
+                oxf.as_ref().map(|path| path.with_extension("prof"))
+            } else {
+                None
+            };
             let run_params = engine::RunParams {
                 cpu_layers,
                 cache_mb,
@@ -491,7 +500,7 @@ fn main() -> Result<()> {
                 madvise_evict: false,
                 prefetch: false,
                 profile: false,
-                save_profile: None,
+                save_profile,
                 oxf,
                 drop_miss_weight,
                 vram_cache_mb,
