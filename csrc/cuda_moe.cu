@@ -2140,6 +2140,16 @@ struct OxideCudaMoeCtx {
     size_t max_hidden = 0;
     size_t max_inter = 0;
     cudaStream_t stream = nullptr;
+
+    // Dedicated stream and 2-slot pinned staging ring so host-to-device expert
+    // uploads overlap with compute on ctx->stream.
+    cudaStream_t copy_stream = nullptr;
+    uint8_t* h_stage[2] = {nullptr, nullptr};
+    cudaEvent_t stage_done[2] = {nullptr, nullptr};
+    cudaEvent_t upload_done = nullptr;
+    int stage_idx = 0;
+    bool stage_armed[2] = {false, false};
+    bool upload_pending = false;
 };
 
 static size_t align_up(size_t n, size_t a) {
@@ -2184,8 +2194,35 @@ OxideCudaMoeCtx* oxide_cuda_moe_create(
     ctx->max_hidden = max_hidden;
     ctx->max_inter = max_inter;
 
+    auto cleanup = [ctx]() {
+        if (ctx->upload_done) cudaEventDestroy(ctx->upload_done);
+        for (int i = 0; i < 2; ++i) {
+            if (ctx->stage_done[i]) cudaEventDestroy(ctx->stage_done[i]);
+            if (ctx->h_stage[i]) cudaFreeHost(ctx->h_stage[i]);
+        }
+        if (ctx->copy_stream) cudaStreamDestroy(ctx->copy_stream);
+        if (ctx->stream) cudaStreamDestroy(ctx->stream);
+        if (ctx->d_slab) cudaFree(ctx->d_slab);
+        if (ctx->d_x) cudaFree(ctx->d_x);
+        if (ctx->d_act) cudaFree(ctx->d_act);
+        if (ctx->d_out) cudaFree(ctx->d_out);
+        if (ctx->d_ptrs) cudaFree(ctx->d_ptrs);
+        if (ctx->d_weights) cudaFree(ctx->d_weights);
+        if (ctx->d_batch_meta) cudaFree(ctx->d_batch_meta);
+        if (ctx->h_x) cudaFreeHost(ctx->h_x);
+        if (ctx->h_out) cudaFreeHost(ctx->h_out);
+        if (ctx->h_ptrs) cudaFreeHost(ctx->h_ptrs);
+        if (ctx->h_weights) cudaFreeHost(ctx->h_weights);
+        if (ctx->h_batch_meta) cudaFreeHost(ctx->h_batch_meta);
+        delete ctx;
+    };
+
     if (cudaStreamCreateWithFlags(&ctx->stream, cudaStreamNonBlocking) != cudaSuccess) {
         delete ctx;
+        return nullptr;
+    }
+    if (cudaStreamCreateWithFlags(&ctx->copy_stream, cudaStreamNonBlocking) != cudaSuccess) {
+        cleanup();
         return nullptr;
     }
 
@@ -2204,6 +2241,19 @@ OxideCudaMoeCtx* oxide_cuda_moe_create(
     ok = ok && (cudaHostAlloc(&ctx->h_weights, MAX_EXPERTS_K * sizeof(float), cudaHostAllocDefault) == cudaSuccess);
     ok = ok && (cudaHostAlloc(&ctx->h_batch_meta, sizeof(OxideBatchMeta), cudaHostAllocDefault) == cudaSuccess);
 
+    // Two write-combined pinned staging buffers let the copy stream fill the
+    // next slot while compute consumes the previous one.
+    const size_t slot_bytes = ctx->slot_stride;
+    for (int i = 0; i < 2; ++i) {
+        if (cudaHostAlloc(reinterpret_cast<void**>(&ctx->h_stage[i]), slot_bytes,
+                          cudaHostAllocWriteCombined) != cudaSuccess) {
+            ok = ok && (cudaMallocHost(reinterpret_cast<void**>(&ctx->h_stage[i]), slot_bytes) == cudaSuccess);
+        }
+    }
+    ok = ok && (cudaEventCreateWithFlags(&ctx->stage_done[0], cudaEventDisableTiming) == cudaSuccess);
+    ok = ok && (cudaEventCreateWithFlags(&ctx->stage_done[1], cudaEventDisableTiming) == cudaSuccess);
+    ok = ok && (cudaEventCreateWithFlags(&ctx->upload_done, cudaEventDisableTiming) == cudaSuccess);
+
     if (ok) {
         // Batched kernels hold 4 tokens of Q8_1 activations in shared memory; opt in
         // to >48 KiB dynamic shared memory when the model dimensions require it.
@@ -2218,20 +2268,7 @@ OxideCudaMoeCtx* oxide_cuda_moe_create(
     }
 
     if (!ok) {
-        if (ctx->d_slab) cudaFree(ctx->d_slab);
-        if (ctx->d_x) cudaFree(ctx->d_x);
-        if (ctx->d_act) cudaFree(ctx->d_act);
-        if (ctx->d_out) cudaFree(ctx->d_out);
-        if (ctx->d_ptrs) cudaFree(ctx->d_ptrs);
-        if (ctx->d_weights) cudaFree(ctx->d_weights);
-        if (ctx->d_batch_meta) cudaFree(ctx->d_batch_meta);
-        if (ctx->h_x) cudaFreeHost(ctx->h_x);
-        if (ctx->h_out) cudaFreeHost(ctx->h_out);
-        if (ctx->h_ptrs) cudaFreeHost(ctx->h_ptrs);
-        if (ctx->h_weights) cudaFreeHost(ctx->h_weights);
-        if (ctx->h_batch_meta) cudaFreeHost(ctx->h_batch_meta);
-        if (ctx->stream) cudaStreamDestroy(ctx->stream);
-        delete ctx;
+        cleanup();
         return nullptr;
     }
     return ctx;
@@ -2239,10 +2276,17 @@ OxideCudaMoeCtx* oxide_cuda_moe_create(
 
 void oxide_cuda_moe_destroy(OxideCudaMoeCtx* ctx) {
     if (!ctx) return;
-    if (ctx->stream) {
-        cudaStreamSynchronize(ctx->stream);
-        cudaStreamDestroy(ctx->stream);
+    // Synchronize both streams before releasing pinned staging memory that an
+    // in-flight H2D copy may still be reading.
+    if (ctx->stream) cudaStreamSynchronize(ctx->stream);
+    if (ctx->copy_stream) cudaStreamSynchronize(ctx->copy_stream);
+    if (ctx->upload_done) cudaEventDestroy(ctx->upload_done);
+    for (int i = 0; i < 2; ++i) {
+        if (ctx->stage_done[i]) cudaEventDestroy(ctx->stage_done[i]);
+        if (ctx->h_stage[i]) cudaFreeHost(ctx->h_stage[i]);
     }
+    if (ctx->copy_stream) cudaStreamDestroy(ctx->copy_stream);
+    if (ctx->stream) cudaStreamDestroy(ctx->stream);
     if (ctx->d_slab) cudaFree(ctx->d_slab);
     if (ctx->d_x) cudaFree(ctx->d_x);
     if (ctx->d_act) cudaFree(ctx->d_act);
@@ -2268,7 +2312,26 @@ bool oxide_cuda_moe_upload_slot(
         return false;
     }
     uint8_t* dst = ctx->d_slab + slot_idx * ctx->slot_stride;
-    return cudaMemcpyAsync(dst, host_data, bytes, cudaMemcpyHostToDevice, ctx->stream) == cudaSuccess;
+
+    const int idx = ctx->stage_idx;
+    ctx->stage_idx ^= 1;
+    // Do not overwrite a staging buffer while the copy stream is still reading it.
+    // stage_done is only recorded (and armed) after the first use of a slot.
+    if (ctx->stage_armed[idx] && cudaEventSynchronize(ctx->stage_done[idx]) != cudaSuccess) {
+        return false;
+    }
+    memcpy(ctx->h_stage[idx], host_data, bytes);
+    if (cudaMemcpyAsync(dst, ctx->h_stage[idx], bytes, cudaMemcpyHostToDevice,
+                        ctx->copy_stream) != cudaSuccess) {
+        return false;
+    }
+    if (cudaEventRecord(ctx->stage_done[idx], ctx->copy_stream) != cudaSuccess ||
+        cudaEventRecord(ctx->upload_done, ctx->copy_stream) != cudaSuccess) {
+        return false;
+    }
+    ctx->stage_armed[idx] = true;
+    ctx->upload_pending = true;
+    return true;
 }
 
 bool oxide_cuda_moe_launch_async(
@@ -2300,6 +2363,13 @@ bool oxide_cuda_moe_launch_async(
     const size_t gate_row_bytes = row_bytes_for_ttype(gate_ttype, hidden_dim);
     const size_t up_row_bytes = row_bytes_for_ttype(up_ttype, hidden_dim);
     const size_t down_row_bytes = row_bytes_for_ttype(down_ttype, inter_dim);
+
+    // The compute stream must not read expert weights until the copy stream
+    // has finished the pending H2D uploads they depend on.
+    if (ctx->upload_pending) {
+        if (cudaStreamWaitEvent(ctx->stream, ctx->upload_done, 0) != cudaSuccess) return false;
+        ctx->upload_pending = false;
+    }
 
     dim3 grid1((inter_dim + 7) / 8, k, 1);
     const size_t smem1 = (size_t)(hidden_dim / 32) * sizeof(BlockQ8_1);
@@ -2423,6 +2493,12 @@ bool oxide_cuda_moe_launch_batched_async(
     const size_t gate_row_bytes = row_bytes_for_ttype(gate_ttype, hidden_dim);
     const size_t up_row_bytes = row_bytes_for_ttype(up_ttype, hidden_dim);
     const size_t down_row_bytes = row_bytes_for_ttype(down_ttype, inter_dim);
+
+    // Order expert weight uploads on copy_stream before the first compute kernel.
+    if (ctx->upload_pending) {
+        if (cudaStreamWaitEvent(ctx->stream, ctx->upload_done, 0) != cudaSuccess) return false;
+        ctx->upload_pending = false;
+    }
 
     dim3 grid1((inter_dim + 7) / 8, num_unique, 1);
     const size_t smem_b1 = (size_t)4 * (size_t)(hidden_dim >> 5) * sizeof(BlockQ8_1);
