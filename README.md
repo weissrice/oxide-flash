@@ -6,6 +6,13 @@
 
 oxide-flash keeps attention, shared weights, KV cache, and hot experts in RAM/VRAM while streaming only the cold routed experts from a packed `.oxf` file — `io_uring` + `O_DIRECT` on Linux, `F_NOCACHE` + `pread` on macOS. No OS page cache thrash, no dense-model VRAM requirements.
 
+## What's New in v0.6.0
+
+- **Lossless speculative decoding everywhere** — `--prompt-lookup N` now works at `temperature > 0` via rejection sampling that preserves the target distribution exactly, and `--seed` makes sampled output deterministic and reproducible.
+- **Complete OpenAI API surface** — `stop` sequences, `POST /v1/completions`, `tools` / `tool_calls`, and `GET /metrics` JSON telemetry.
+- **Zero-config `serve`** — auto-calibrating `.prof` pre-warming on startup plus graceful `SIGINT` / `SIGTERM` shutdown that saves the live `.prof` before exiting.
+- **Three prebuilt tarballs** — `x86_64-linux-cuda`, `x86_64-linux-cpu`, and `aarch64-macos-metal`.
+
 ## Verified Benchmarks
 
 Hardware: AMD Ryzen 5 7535HS, 7.0 GiB usable RAM, NVIDIA RTX 4050 Laptop 6 GB VRAM, Gen4 NVMe, CachyOS Linux.
@@ -100,8 +107,9 @@ For MoE models, oxide-flash can create or reuse a packed `.oxf` automatically:
 
 ## Prebuilt Release Tarballs
 
-Tagged releases include ready-to-run tarballs for both supported platforms:
+Tagged releases include ready-to-run tarballs for three targets:
 
+- `oxide-flash-vX.Y.Z-x86_64-linux-cuda.tar.gz` — Linux, CUDA (`sm_75`–`sm_90` + PTX) + AVX2 MoE path
 - `oxide-flash-vX.Y.Z-x86_64-linux-cpu.tar.gz` — Linux, CPU/AVX2 MoE path
 - `oxide-flash-vX.Y.Z-aarch64-macos-metal.tar.gz` — Apple Silicon, Metal + CPU
 
@@ -115,7 +123,7 @@ export DYLD_LIBRARY_PATH="$PWD/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"  # 
 ./oxide-flash serve model.gguf --oxf model-all.oxf
 ```
 
-The macOS build uses `F_NOCACHE` instead of `O_DIRECT` and builds ik_llama.cpp with `GGML_METAL=ON`; CUDA is only used on Linux.
+The macOS build uses `F_NOCACHE` instead of `O_DIRECT` and builds ik_llama.cpp with `GGML_METAL=ON`; CUDA is only used on Linux. The `x86_64-linux-cuda` tarball expects the CUDA runtime under `/usr/local/cuda/lib64` (a standard CUDA Toolkit install); the `x86_64-linux-cpu` tarball has no CUDA dependency.
 
 ## CPU-only Linux Builds
 
@@ -156,6 +164,6 @@ oxide-flash is built on top of a minimal patched `ik_llama.cpp` (an 8-file exter
 
 ## Limitations & Roadmap
 
-- **v0.3 supports Linux (`io_uring`, CUDA/AVX2) and macOS (`F_NOCACHE`, Apple Silicon Metal/CPU) for MoE models.** Windows is not yet supported.
+- **v0.6 supports Linux (`io_uring`, CUDA/AVX2) and macOS (`F_NOCACHE`, Apple Silicon Metal/CPU) for MoE models.** Windows is not yet supported.
 - Dense model offload is not yet supported; the streaming path targets routed MoE experts.
 - Roadmap: additional quantization formats and broader GPU/toolkit coverage.

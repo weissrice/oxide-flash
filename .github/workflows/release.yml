@@ -75,3 +75,66 @@ jobs:
         with:
           files: oxide-flash-*.tar.gz
           generate_release_notes: true
+
+  build-linux-cuda:
+    name: x86_64-linux-cuda
+    runs-on: ubuntu-latest
+    # The devel image already ships the full CUDA 12.6 toolkit (~3 GB), which
+    # avoids installing `cuda-toolkit-12-6` via apt on a bare runner.
+    container: nvidia/cuda:12.6.3-devel-ubuntu24.04
+    steps:
+      - name: Install system dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential cmake git pkg-config curl liburing-dev ca-certificates
+          rm -rf /var/lib/apt/lists/*
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache ik_llama.cpp build (CUDA)
+        uses: actions/cache@v4
+        with:
+          path: third_party/ik_llama.cpp
+          key: ${{ runner.os }}-ik-llama-cuda-release-${{ hashFiles('patches/ik_llama.patch', 'scripts/setup-ik-llama.sh') }}
+
+      - name: Build ik_llama.cpp (CUDA)
+        env:
+          CUDA_HOME: /usr/local/cuda
+          # CUDA 12.6 has no sm_120; restrict the CUDA arches so the build is clean.
+          CMAKE_CUDA_ARCHITECTURES: '75;80;86;89;90'
+        run: ./scripts/setup-ik-llama.sh
+
+      - name: Build oxide-flash (CUDA)
+        env:
+          CUDA_HOME: /usr/local/cuda
+          OXIDE_CUDA_ARCHS: '75,80,86,89,90'
+        run: cargo build --release
+
+      - name: Package release tarball
+        shell: bash
+        env:
+          TARGET: x86_64-linux-cuda
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          stage="staging"
+          archive="oxide-flash-${REF_NAME}-${TARGET}.tar.gz"
+          rm -rf "${stage}" "${archive}"
+          mkdir -p "${stage}/lib"
+          cp target/release/oxide-flash "${stage}/"
+          find third_party/ik_llama.cpp/build \( -type f -o -type l \) \
+            \( -name 'libllama*.so*' -o -name 'libggml*.so*' \) \
+            -exec cp -a {} "${stage}/lib/" \;
+          cp serve.sh README.md LICENSE "${stage}/"
+          tar -czf "${archive}" -C "${stage}" .
+
+      - name: Attach tarball to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: oxide-flash-*.tar.gz
+          generate_release_notes: true

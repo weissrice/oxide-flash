@@ -1,6 +1,6 @@
 [package]
 name = "oxide-flash"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 description = "NVMe-streaming Mixture-of-Experts (MoE) LLM inference engine with io_uring O_DIRECT, 3-tier TinyLFU caching, and custom CUDA DP4A kernels"
 license = "MIT"
