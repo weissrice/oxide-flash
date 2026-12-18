@@ -1033,6 +1033,7 @@ extern "C" int32_t oxide_engine_generate_sampled(OxideEngine * eng,
                                                  float top_p,
                                                  int32_t top_k,
                                                  float repeat_penalty,
+                                                 int64_t seed,
                                                  const volatile int32_t * cancel_flag,
                                                  void (*on_piece)(void * ud, const char * ptr, int32_t len),
                                                  void * ud,
@@ -1173,59 +1174,49 @@ extern "C" int32_t oxide_engine_generate_sampled(OxideEngine * eng,
             return -5;
         }
 
-        std::mt19937_64 rng(static_cast<uint64_t>(std::random_device{}()) ^
-                            static_cast<uint64_t>(
-                                std::chrono::steady_clock::now().time_since_epoch().count()));
+        const uint64_t rng_seed = (seed >= 0)
+            ? static_cast<uint64_t>(seed)
+            : (static_cast<uint64_t>(std::random_device{}()) ^
+               static_cast<uint64_t>(
+                   std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::mt19937_64 rng(rng_seed);
         std::vector<float> logits_copy;
         std::vector<int32_t> candidates;
         std::vector<float> probs;
         std::vector<llama_token> recent;
         recent.reserve(64);
 
-        auto sample_next = [&](const float * src_logits) -> llama_token {
+        auto prepare_dist = [&](const float * src_logits,
+                                const std::vector<llama_token> & rec,
+                                int32_t & out_keep,
+                                double & out_kept_sum) -> bool {
             logits_copy.assign(src_logits, src_logits + n_vocab);
-            if (repeat_penalty > 1.0f && !recent.empty()) {
+            if (repeat_penalty > 1.0f && !rec.empty()) {
                 std::vector<llama_token> seen;
-                seen.reserve(recent.size());
-                for (auto it = recent.rbegin(); it != recent.rend(); ++it) {
+                seen.reserve(rec.size());
+                for (auto it = rec.rbegin(); it != rec.rend(); ++it) {
                     const llama_token t = *it;
-                    if (t < 0 || t >= n_vocab) {
-                        continue;
-                    }
-                    if (std::find(seen.begin(), seen.end(), t) != seen.end()) {
-                        continue;
-                    }
+                    if (t < 0 || t >= n_vocab) continue;
+                    if (std::find(seen.begin(), seen.end(), t) != seen.end()) continue;
                     seen.push_back(t);
                     float & v = logits_copy[static_cast<size_t>(t)];
-                    if (v > 0.0f) {
-                        v /= repeat_penalty;
-                    } else {
-                        v *= repeat_penalty;
-                    }
+                    if (v > 0.0f) v /= repeat_penalty;
+                    else v *= repeat_penalty;
                 }
             }
             if (!(temperature > 0.0f)) {
-                return oxide_argmax(logits_copy.data(), n_vocab);
+                return false;
             }
-
             int32_t k = top_k > 0 ? top_k : 40;
-            if (k > n_vocab) {
-                k = n_vocab;
-            }
+            if (k > n_vocab) k = n_vocab;
             candidates.resize(static_cast<size_t>(n_vocab));
-            for (int32_t i = 0; i < n_vocab; ++i) {
-                candidates[static_cast<size_t>(i)] = i;
-            }
+            for (int32_t i = 0; i < n_vocab; ++i) candidates[static_cast<size_t>(i)] = i;
             std::partial_sort(candidates.begin(), candidates.begin() + k, candidates.end(),
                               [&](int32_t a, int32_t b) {
                                   const float la = logits_copy[static_cast<size_t>(a)];
                                   const float lb = logits_copy[static_cast<size_t>(b)];
-                                  if (la != lb) {
-                                      return la > lb;
-                                  }
-                                  return a < b;
+                                  return la != lb ? la > lb : a < b;
                               });
-
             const float max_logit = logits_copy[static_cast<size_t>(candidates[0])];
             probs.assign(static_cast<size_t>(k), 0.0f);
             double sum = 0.0;
@@ -1237,17 +1228,17 @@ extern "C" int32_t oxide_engine_generate_sampled(OxideEngine * eng,
                 sum += p;
             }
             if (!(sum > 0.0) || !std::isfinite(sum)) {
-                return static_cast<llama_token>(candidates[0]);
+                out_keep = 1;
+                probs[0] = 1.0f;
+                out_kept_sum = 1.0;
+                return true;
             }
             for (int32_t i = 0; i < k; ++i) {
                 probs[static_cast<size_t>(i)] = static_cast<float>(
                     static_cast<double>(probs[static_cast<size_t>(i)]) / sum);
             }
-
             float p_threshold = top_p;
-            if (!(p_threshold > 0.0f) || p_threshold > 1.0f) {
-                p_threshold = 1.0f;
-            }
+            if (!(p_threshold > 0.0f) || p_threshold > 1.0f) p_threshold = 1.0f;
             int32_t keep = k;
             if (p_threshold < 1.0f) {
                 double cum = 0.0;
@@ -1255,17 +1246,23 @@ extern "C" int32_t oxide_engine_generate_sampled(OxideEngine * eng,
                 for (int32_t i = 0; i < k; ++i) {
                     cum += probs[static_cast<size_t>(i)];
                     keep = i + 1;
-                    if (cum >= static_cast<double>(p_threshold)) {
-                        break;
-                    }
+                    if (cum >= static_cast<double>(p_threshold)) break;
                 }
-                if (keep <= 0) {
-                    keep = 1;
-                }
+                if (keep <= 0) keep = 1;
             }
             double kept_sum = 0.0;
-            for (int32_t i = 0; i < keep; ++i) {
-                kept_sum += probs[static_cast<size_t>(i)];
+            for (int32_t i = 0; i < keep; ++i) kept_sum += probs[static_cast<size_t>(i)];
+            out_keep = keep;
+            out_kept_sum = kept_sum;
+            return true;
+        };
+
+        auto sample_next_with = [&](const float * src_logits,
+                                    const std::vector<llama_token> & rec) -> llama_token {
+            int32_t keep = 0;
+            double kept_sum = 0.0;
+            if (!prepare_dist(src_logits, rec, keep, kept_sum)) {
+                return oxide_argmax(logits_copy.data(), n_vocab);
             }
             if (!(kept_sum > 0.0) || !std::isfinite(kept_sum)) {
                 return static_cast<llama_token>(candidates[0]);
@@ -1282,6 +1279,64 @@ extern "C" int32_t oxide_engine_generate_sampled(OxideEngine * eng,
                 }
             }
             return static_cast<llama_token>(candidates[static_cast<size_t>(chosen)]);
+        };
+
+        auto sample_next = [&](const float * src_logits) -> llama_token {
+            return sample_next_with(src_logits, recent);
+        };
+
+        // Exact lossless speculative rejection sampling for a deterministic
+        // point-mass draft token `draft_tok` (q(draft_tok) = 1):
+        //   accept with probability p(draft_tok);
+        //   on reject, sample from residual p'(x) proportional to p(x) for x != draft_tok.
+        auto verify_draft_token = [&](const float * src_logits,
+                                      const std::vector<llama_token> & rec,
+                                      llama_token draft_tok,
+                                      bool & accepted) -> llama_token {
+            int32_t keep = 0;
+            double kept_sum = 0.0;
+            if (!prepare_dist(src_logits, rec, keep, kept_sum)) {
+                const llama_token tgt = oxide_argmax(logits_copy.data(), n_vocab);
+                accepted = (tgt == draft_tok);
+                return tgt;
+            }
+            if (!(kept_sum > 0.0) || !std::isfinite(kept_sum)) {
+                const llama_token tgt = static_cast<llama_token>(candidates[0]);
+                accepted = (tgt == draft_tok);
+                return tgt;
+            }
+            int32_t draft_idx = -1;
+            double p_draft = 0.0;
+            for (int32_t i = 0; i < keep; ++i) {
+                if (static_cast<llama_token>(candidates[static_cast<size_t>(i)]) == draft_tok) {
+                    draft_idx = i;
+                    p_draft = static_cast<double>(probs[static_cast<size_t>(i)]) / kept_sum;
+                    break;
+                }
+            }
+            std::uniform_real_distribution<double> u01(0.0, 1.0);
+            if (draft_idx >= 0 && u01(rng) < p_draft) {
+                accepted = true;
+                return draft_tok;
+            }
+            accepted = false;
+            const double rem_sum = (draft_idx >= 0)
+                ? (kept_sum - static_cast<double>(probs[static_cast<size_t>(draft_idx)]))
+                : kept_sum;
+            if (!(rem_sum > 0.0) || !std::isfinite(rem_sum)) {
+                return static_cast<llama_token>(candidates[0]);
+            }
+            std::uniform_real_distribution<double> rdist(0.0, rem_sum);
+            const double r = rdist(rng);
+            double acc = 0.0;
+            int32_t chosen = -1;
+            for (int32_t i = 0; i < keep; ++i) {
+                if (i == draft_idx) continue;
+                chosen = i;
+                acc += probs[static_cast<size_t>(i)];
+                if (r < acc) break;
+            }
+            return static_cast<llama_token>(candidates[static_cast<size_t>(chosen >= 0 ? chosen : 0)]);
         };
 
         llama_token cur = sample_next(logits);
@@ -1314,8 +1369,8 @@ extern "C" int32_t oxide_engine_generate_sampled(OxideEngine * eng,
         decoded_tokens.reserve(static_cast<size_t>(n_prompt + std::max<int32_t>(0, max_tokens)));
 
         auto tg_start = std::chrono::steady_clock::now();
-        if (eng->prompt_lookup_drafts > 0 && !(temperature > 0.0f) && repeat_penalty <= 1.0f) {
-            // Lossless Prompt-Lookup (n-gram) Speculative Decoding for greedy serve requests.
+        if (eng->prompt_lookup_drafts > 0) {
+            // Lossless Prompt-Lookup (n-gram) Speculative Decoding (both greedy & sampled).
             if (!cancelled() && max_tokens > 0 && emit_token(cur)) {
                 int32_t n_past = n_prompt;
                 std::vector<int32_t> history;
@@ -1369,7 +1424,7 @@ extern "C" int32_t oxide_engine_generate_sampled(OxideEngine * eng,
                             llama_batch_free(batch);
                             return -5;
                         }
-                        cur = oxide_argmax(logits, n_vocab);
+                        cur = sample_next(logits);
                         if (!emit_token(cur)) {
                             break;
                         }
@@ -1405,18 +1460,30 @@ extern "C" int32_t oxide_engine_generate_sampled(OxideEngine * eng,
 
                     ids.clear();
                     int32_t n_acc = 0;
+                    std::vector<llama_token> spec_recent = recent;
                     for (int32_t j = 0; j <= k_draft; ++j) {
                         const float * vl = llama_get_logits_ith(eng->ctx, j);
                         if (!vl) {
                             llama_batch_free(batch);
                             return -5;
                         }
-                        const llama_token tgt = oxide_argmax(vl, n_vocab);
-                        ids.push_back(tgt);
-                        if (j < k_draft && tgt == static_cast<llama_token>(drafts[static_cast<size_t>(j)])) {
-                            ++n_acc;
+                        if (j < k_draft) {
+                            bool accepted = false;
+                            const llama_token draft_tok =
+                                static_cast<llama_token>(drafts[static_cast<size_t>(j)]);
+                            const llama_token tgt =
+                                verify_draft_token(vl, spec_recent, draft_tok, accepted);
+                            ids.push_back(tgt);
+                            if (accepted) {
+                                ++n_acc;
+                                if (spec_recent.size() >= 64) spec_recent.erase(spec_recent.begin());
+                                spec_recent.push_back(tgt);
+                            } else {
+                                break;
+                            }
                         } else {
-                            break;
+                            const llama_token bonus = sample_next_with(vl, spec_recent);
+                            ids.push_back(bonus);
                         }
                     }
 

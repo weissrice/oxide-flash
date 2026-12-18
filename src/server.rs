@@ -652,6 +652,8 @@ pub struct ChatRequest {
     #[serde(default = "default_repeat_penalty")]
     pub repeat_penalty: f32,
     #[serde(default)]
+    pub seed: Option<i64>,
+    #[serde(default)]
     pub stream: bool,
     #[serde(default = "default_enable_thinking")]
     pub enable_thinking: bool,
@@ -977,6 +979,7 @@ fn handle_chat_complete(
             chat.top_p,
             chat.top_k,
             chat.repeat_penalty,
+            chat.seed,
             |chunk| {
                 output.push_str(chunk);
                 true
@@ -1183,6 +1186,7 @@ fn handle_chat_stream(
             chat.top_p,
             chat.top_k,
             chat.repeat_penalty,
+            chat.seed,
             |piece| {
                 full_output.push_str(piece);
                 if tools_active {

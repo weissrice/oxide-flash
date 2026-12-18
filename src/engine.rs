@@ -91,6 +91,7 @@ extern "C" {
         top_p: f32,
         top_k: i32,
         repeat_penalty: f32,
+        seed: i64,
         cancel_flag: *const AtomicI32,
         on_piece: Option<extern "C" fn(*mut c_void, *const c_char, i32)>,
         ud: *mut c_void,
@@ -1109,6 +1110,7 @@ impl LoadedEngine {
         top_p: f32,
         top_k: i32,
         repeat_penalty: f32,
+        seed: Option<i64>,
         mut on_chunk: F,
     ) -> Result<StreamGenReport> {
         let prompt_c = CString::new(prompt.as_bytes()).context("prompt contains NUL")?;
@@ -1129,6 +1131,7 @@ impl LoadedEngine {
                 top_p,
                 top_k,
                 repeat_penalty,
+                seed.unwrap_or(-1),
                 &cancel_flag,
                 Some(on_chunk_trampoline::<F>),
                 (&mut state as *mut ChunkState<'_, F>).cast::<c_void>(),
