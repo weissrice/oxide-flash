@@ -2886,8 +2886,8 @@ unsafe fn vec_dot_iq4_xs_f32_neon(row_bytes: &[u8], x: &[f32]) -> f32 {
         let scales_l = &block[4..8];
         let qs = &block[8..136];
         for ib in 0..8usize {
-            let ls = (((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0f)
-                | (((scales_h >> (2 * ib)) & 0x03) << 4)) as i32;
+            let ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0f) as i32
+                | ((((scales_h >> (2 * ib)) & 0x03) as i32) << 4);
             let dl = d * ((ls - 32) as f32);
             let qsub = &qs[ib * 16..(ib + 1) * 16];
             for j in 0..16usize {
