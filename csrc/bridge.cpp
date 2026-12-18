@@ -38,6 +38,7 @@ typedef struct OxideGenStats {
     int32_t mtp_rounds;
     double mtp_ms;
     double verify_ms;
+    int32_t n_cached;
 } OxideGenStats;
 
 } // extern "C"
@@ -450,6 +451,7 @@ extern "C" int32_t oxide_engine_generate(OxideEngine * eng,
         stats->mtp_rounds = 0;
         stats->mtp_ms = 0.0;
         stats->verify_ms = 0.0;
+        stats->n_cached = 0;
     }
 
     try {
@@ -1048,22 +1050,29 @@ extern "C" int32_t oxide_engine_generate_sampled(OxideEngine * eng,
         stats->mtp_rounds = 0;
         stats->mtp_ms = 0.0;
         stats->verify_ms = 0.0;
+        stats->n_cached = 0;
     }
 
     auto cancelled = [&]() -> bool {
         return cancel_flag != nullptr && *cancel_flag != 0;
     };
+    int32_t n_cached_tokens = 0;
+    int32_t sampled_mtp_drafted = 0;
+    int32_t sampled_mtp_accepted = 0;
+    int32_t sampled_mtp_rounds = 0;
+    double sampled_verify_ms = 0.0;
     auto write_stats = [&](int32_t n_prompt, int32_t n_gen, double pp_ms, double tg_ms) {
         if (stats) {
             stats->n_prompt = n_prompt;
             stats->n_gen = n_gen;
             stats->pp_ms = pp_ms;
             stats->tg_ms = tg_ms;
-            stats->mtp_drafted = 0;
-            stats->mtp_accepted = 0;
-            stats->mtp_rounds = 0;
+            stats->mtp_drafted = sampled_mtp_drafted;
+            stats->mtp_accepted = sampled_mtp_accepted;
+            stats->mtp_rounds = sampled_mtp_rounds;
             stats->mtp_ms = 0.0;
-            stats->verify_ms = 0.0;
+            stats->verify_ms = sampled_verify_ms;
+            stats->n_cached = n_cached_tokens;
         }
     };
 
@@ -1089,16 +1098,25 @@ extern "C" int32_t oxide_engine_generate_sampled(OxideEngine * eng,
             return -4;
         }
 
-        // Multi-turn KV prefix reuse: keep the longest common prefix in the KV cache
-        // (capped at n_prompt - 1 so we always decode >= 1 token to obtain logits).
+        // Multi-turn KV + DeltaNet/SSM prefix reuse:
+        // 1) Pure append (`n_common == eng->last_tokens.size()`): skip seq_rm
+        //    entirely so hybrid DeltaNet/SSM models (Qwen3.6/Qwen4) reuse their
+        //    entire recurrent + KV state with zero rollback.
+        // 2) Partial prefix (`0 < n_common < last_tokens.size()`): try seq_rm;
+        //    on standard attention models this trims the suffix, while on
+        //    recurrent models it returns false and safely falls back to clear.
         int32_t n_common = 0;
-        const int32_t max_common = std::min<int32_t>(
-            n_prompt - 1, static_cast<int32_t>(eng->last_tokens.size()));
+        const int32_t prev_len = static_cast<int32_t>(eng->last_tokens.size());
+        const int32_t max_common = std::min<int32_t>(n_prompt - 1, prev_len);
         while (n_common < max_common &&
                tokens[static_cast<size_t>(n_common)] == eng->last_tokens[static_cast<size_t>(n_common)]) {
             ++n_common;
         }
-        if (n_common > 0 && llama_kv_cache_seq_rm(eng->ctx, 0, n_common, -1)) {
+        if (n_common > 0 && n_common == prev_len) {
+            if (eng->ctx_mtp) {
+                llama_kv_cache_clear(eng->ctx_mtp);
+            }
+        } else if (n_common > 0 && llama_kv_cache_seq_rm(eng->ctx, 0, n_common, -1)) {
             if (eng->ctx_mtp) {
                 llama_kv_cache_clear(eng->ctx_mtp);
             }
@@ -1109,6 +1127,7 @@ extern "C" int32_t oxide_engine_generate_sampled(OxideEngine * eng,
                 llama_kv_cache_clear(eng->ctx_mtp);
             }
         }
+        n_cached_tokens = n_common;
         eng->last_tokens.clear();
 
         const int32_t max_batch = std::max<int32_t>(1, std::min<int32_t>(128, n_ctx));
@@ -1295,6 +1314,151 @@ extern "C" int32_t oxide_engine_generate_sampled(OxideEngine * eng,
         decoded_tokens.reserve(static_cast<size_t>(n_prompt + std::max<int32_t>(0, max_tokens)));
 
         auto tg_start = std::chrono::steady_clock::now();
+        if (eng->prompt_lookup_drafts > 0 && !(temperature > 0.0f) && repeat_penalty <= 1.0f) {
+            // Lossless Prompt-Lookup (n-gram) Speculative Decoding for greedy serve requests.
+            if (!cancelled() && max_tokens > 0 && emit_token(cur)) {
+                int32_t n_past = n_prompt;
+                std::vector<int32_t> history;
+                history.reserve(static_cast<size_t>(n_prompt + max_tokens));
+                for (int32_t pi = 0; pi < n_prompt; ++pi) {
+                    history.push_back(static_cast<int32_t>(tokens[static_cast<size_t>(pi)]));
+                }
+                history.push_back(static_cast<int32_t>(cur));
+
+                llama_ckpt_data ckpt_data{ LLAMA_CHECKPOINT_SPEC, 0, 0 };
+                int ckpt_mode = llama_spec_ckpt_init(
+                    eng->ctx, ckpt_data, LLAMA_SPEC_CKPT_PER_STEP, eng->prompt_lookup_drafts + 1);
+                if (ckpt_mode == LLAMA_SPEC_CKPT_NONE) {
+                    ckpt_mode = llama_spec_ckpt_init(
+                        eng->ctx, ckpt_data, LLAMA_SPEC_CKPT_AUTO, eng->prompt_lookup_drafts + 1);
+                }
+
+                std::vector<int32_t> drafts(static_cast<size_t>(eng->prompt_lookup_drafts));
+                std::vector<llama_token> ids;
+                ids.reserve(static_cast<size_t>(eng->prompt_lookup_drafts) + 1);
+
+                bool done = false;
+                while (!done && !cancelled() && n_gen < max_tokens && n_past + 1 < n_ctx) {
+                    const int32_t remaining = max_tokens - n_gen;
+                    const int32_t max_d = std::min<int32_t>(
+                        eng->prompt_lookup_drafts,
+                        std::min<int32_t>(remaining - 1, n_ctx - n_past - 2));
+                    const int32_t k_draft = (max_d > 0)
+                        ? oxide_prompt_lookup_draft(
+                              history.data(),
+                              static_cast<int32_t>(history.size()),
+                              max_d,
+                              drafts.data())
+                        : 0;
+
+                    if (k_draft <= 0) {
+                        batch.n_tokens = 1;
+                        batch.token[0] = cur;
+                        batch.pos[0] = n_past;
+                        batch.n_seq_id[0] = 1;
+                        batch.seq_id[0][0] = 0;
+                        batch.logits[0] = 1;
+                        if (llama_decode(eng->ctx, batch) != 0) {
+                            llama_batch_free(batch);
+                            return -6;
+                        }
+                        decoded_tokens.push_back(cur);
+                        ++n_past;
+                        logits = llama_get_logits_ith(eng->ctx, -1);
+                        if (!logits) {
+                            llama_batch_free(batch);
+                            return -5;
+                        }
+                        cur = oxide_argmax(logits, n_vocab);
+                        if (!emit_token(cur)) {
+                            break;
+                        }
+                        history.push_back(static_cast<int32_t>(cur));
+                        continue;
+                    }
+
+                    auto ver_t0 = std::chrono::steady_clock::now();
+                    const int32_t n_verify = 1 + k_draft;
+                    if (ckpt_mode != LLAMA_SPEC_CKPT_NONE) {
+                        llama_spec_ckpt_init(eng->ctx, ckpt_data, ckpt_mode, n_verify);
+                    }
+                    const bool ckpt_ok = (ckpt_mode != LLAMA_SPEC_CKPT_NONE) &&
+                                         llama_spec_ckpt_save(eng->ctx, ckpt_data, 0);
+
+                    batch.n_tokens = n_verify;
+                    batch.token[0] = cur;
+                    batch.pos[0] = n_past;
+                    batch.n_seq_id[0] = 1;
+                    batch.seq_id[0][0] = 0;
+                    batch.logits[0] = 1;
+                    for (int32_t j = 0; j < k_draft; ++j) {
+                        batch.token[j + 1] = static_cast<llama_token>(drafts[static_cast<size_t>(j)]);
+                        batch.pos[j + 1] = n_past + 1 + j;
+                        batch.n_seq_id[j + 1] = 1;
+                        batch.seq_id[j + 1][0] = 0;
+                        batch.logits[j + 1] = 1;
+                    }
+                    if (llama_decode(eng->ctx, batch) != 0) {
+                        llama_batch_free(batch);
+                        return -6;
+                    }
+
+                    ids.clear();
+                    int32_t n_acc = 0;
+                    for (int32_t j = 0; j <= k_draft; ++j) {
+                        const float * vl = llama_get_logits_ith(eng->ctx, j);
+                        if (!vl) {
+                            llama_batch_free(batch);
+                            return -5;
+                        }
+                        const llama_token tgt = oxide_argmax(vl, n_vocab);
+                        ids.push_back(tgt);
+                        if (j < k_draft && tgt == static_cast<llama_token>(drafts[static_cast<size_t>(j)])) {
+                            ++n_acc;
+                        } else {
+                            break;
+                        }
+                    }
+
+                    if (n_acc < k_draft) {
+                        if (ckpt_ok) {
+                            llama_spec_ckpt_restore_ex(
+                                eng->ctx, ckpt_data, 0,
+                                static_cast<llama_pos>(n_past + n_acc + 1),
+                                n_acc + 1);
+                        } else {
+                            llama_kv_cache_seq_rm(eng->ctx, 0, n_past + n_acc + 1, -1);
+                        }
+                    } else if (ckpt_ok) {
+                        llama_spec_ckpt_discard(eng->ctx, ckpt_data);
+                    }
+                    auto ver_t1 = std::chrono::steady_clock::now();
+                    sampled_verify_ms += std::chrono::duration<double, std::milli>(ver_t1 - ver_t0).count();
+                    sampled_mtp_rounds += 1;
+                    sampled_mtp_drafted += k_draft;
+                    sampled_mtp_accepted += n_acc;
+
+                    decoded_tokens.push_back(cur);
+                    for (int32_t j = 0; j < n_acc; ++j) {
+                        decoded_tokens.push_back(static_cast<llama_token>(drafts[static_cast<size_t>(j)]));
+                    }
+                    n_past += n_acc + 1;
+
+                    for (size_t j = 0; j < ids.size(); ++j) {
+                        if (cancelled() || n_gen >= max_tokens) {
+                            done = true;
+                            break;
+                        }
+                        if (!emit_token(ids[j])) {
+                            done = true;
+                            break;
+                        }
+                        history.push_back(static_cast<int32_t>(ids[j]));
+                        cur = ids[j];
+                    }
+                }
+            }
+        } else {
         for (int32_t i = 0; i < max_tokens; ++i) {
             if (cancelled()) {
                 break;
@@ -1327,6 +1491,7 @@ extern "C" int32_t oxide_engine_generate_sampled(OxideEngine * eng,
                 return -5;
             }
             cur = sample_next(logits);
+        }
         }
         auto tg_end = std::chrono::steady_clock::now();
 

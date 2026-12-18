@@ -857,6 +857,7 @@ fn oxide_telemetry(report: &StreamGenReport) -> serde_json::Value {
     json!({
         "pp_tps": pp_tps(report),
         "tg_tps": tg_tps(report),
+        "cached_prompt_tokens": report.n_cached,
         "vram_hit_pct": report.vram_hit_pct,
         "io_ms": report.io_ms,
         "rss_mib": report.rss_mib,

@@ -50,6 +50,7 @@ pub struct OxideGenStats {
     pub mtp_rounds: i32,
     pub mtp_ms: f64,
     pub verify_ms: f64,
+    pub n_cached: i32,
 }
 
 #[repr(C)]
@@ -806,6 +807,7 @@ impl Utf8StreamBuffer {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StreamGenReport {
     pub n_prompt: i32,
+    pub n_cached: i32,
     pub n_gen: i32,
     pub pp_ms: f64,
     pub tg_ms: f64,
@@ -1183,6 +1185,7 @@ impl LoadedEngine {
         let rss_mib = KernelTelemetry::read().vm_rss_kb as f64 / 1024.0;
         Ok(StreamGenReport {
             n_prompt: gen_stats.n_prompt,
+            n_cached: gen_stats.n_cached,
             n_gen: gen_stats.n_gen,
             pp_ms: gen_stats.pp_ms,
             tg_ms: gen_stats.tg_ms,
