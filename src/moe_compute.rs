@@ -72,6 +72,104 @@ fn silu(x: f32) -> f32 {
 /// Compute a TinyLFU admission/priority delta from router weight and layer depth.
 /// Shallower layers get a small multiplier (1.35x at layer 0 tapering to 1.0x at
 /// the deepest layer) so early-layer experts are preferentially retained in VRAM.
+/// Load tiny F32/F16 router gate matrices (`blk.{L}.ffn_gate_inp.weight`) from
+/// the GGUF so layer `L` can predict layer `L+1`'s top experts with zero training
+/// (Fate-style hidden-state lookahead prefetch).
+fn load_router_weights(
+    model: &GgufModel,
+    first_layer: u32,
+    end_layer: u32,
+) -> HashMap<u32, (usize, usize, Vec<f32>)> {
+    let mut out = HashMap::new();
+    for layer in first_layer..end_layer {
+        let name = format!("blk.{layer}.ffn_gate_inp.weight");
+        let Some(t) = model.tensors.iter().find(|t| t.name == name) else {
+            continue;
+        };
+        if t.dims.len() != 2 || (t.ttype != 0 && t.ttype != 1) {
+            continue;
+        }
+        let hidden_dim = t.dims[0] as usize;
+        let n_expert = t.dims[1] as usize;
+        let count = hidden_dim.saturating_mul(n_expert);
+        let Some(shard_path) = model.shard_paths.get(t.shard_index as usize) else {
+            continue;
+        };
+        let Ok(mut f) = std::fs::File::open(shard_path) else {
+            continue;
+        };
+        use std::io::{Read, Seek, SeekFrom};
+        if f.seek(SeekFrom::Start(t.abs_offset)).is_err() {
+            continue;
+        }
+        let mut raw = vec![0u8; t.byte_size as usize];
+        if f.read_exact(&mut raw).is_err() {
+            continue;
+        }
+        let mut weights = Vec::with_capacity(count);
+        if t.ttype == 0 && raw.len() >= count * 4 {
+            for chunk in raw[..count * 4].chunks_exact(4) {
+                weights.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+        } else if t.ttype == 1 && raw.len() >= count * 2 {
+            for chunk in raw[..count * 2].chunks_exact(2) {
+                weights.push(crate::quant::f16_to_f32(u16::from_le_bytes([
+                    chunk[0], chunk[1],
+                ])));
+            }
+        } else {
+            continue;
+        }
+        out.insert(layer, (n_expert, hidden_dim, weights));
+    }
+    out
+}
+
+/// Predict the top-`top_k` expert IDs for layer `L+1` by dotting layer `L`'s
+/// hidden state `x` against layer `L+1`'s router matrix `[n_expert, hidden_dim]`.
+pub fn predict_next_layer_experts(
+    router_w: &[f32],
+    n_expert: usize,
+    hidden_dim: usize,
+    x: &[f32],
+    top_k: usize,
+) -> Vec<u32> {
+    if n_expert == 0 || hidden_dim == 0 || x.len() < hidden_dim || router_w.len() < n_expert * hidden_dim || top_k == 0 {
+        return Vec::new();
+    }
+    let x_slice = &x[..hidden_dim];
+    let mut scores: Vec<(u32, f32)> = Vec::with_capacity(n_expert);
+    for e in 0..n_expert {
+        let row = &router_w[e * hidden_dim..(e + 1) * hidden_dim];
+        let mut acc0 = 0.0f32;
+        let mut acc1 = 0.0f32;
+        let mut acc2 = 0.0f32;
+        let mut acc3 = 0.0f32;
+        let mut i = 0usize;
+        let n4 = hidden_dim & !3;
+        while i < n4 {
+            acc0 += row[i] * x_slice[i];
+            acc1 += row[i + 1] * x_slice[i + 1];
+            acc2 += row[i + 2] * x_slice[i + 2];
+            acc3 += row[i + 3] * x_slice[i + 3];
+            i += 4;
+        }
+        let mut sum = (acc0 + acc1) + (acc2 + acc3);
+        while i < hidden_dim {
+            sum += row[i] * x_slice[i];
+            i += 1;
+        }
+        scores.push((e as u32, sum));
+    }
+    let k = top_k.min(n_expert);
+    scores.select_nth_unstable_by(k.saturating_sub(1), |a, b| {
+        b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    scores.truncate(k);
+    scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    scores.into_iter().map(|(id, _)| id).collect()
+}
+
 pub fn compute_lfu_delta(weight: f32, layer: u32, total_layers: u32) -> u16 {
     let base = ((weight.clamp(0.0, 1.0) * 16.0).round() as u16).max(1);
     let shallow_mult = if total_layers > 1 {
@@ -2029,9 +2127,12 @@ pub struct OxfLiveMoeBackend {
     /// that survives RAM cache eviction so genuinely hot experts earn VRAM admission.
     expert_freq: Vec<u16>,
     freq_routes: u64,
-    /// Previous token's selected experts per layer, used for non-blocking
+    /// Previous token's selected experts per layer, used as fallback for
     /// cross-layer `io_uring` lookahead prefetch during decode.
     last_layer_experts: HashMap<u32, Vec<u32>>,
+    /// Tiny F32 router matrices (`blk.{L}.ffn_gate_inp.weight`) for Fate-style
+    /// zero-training next-layer hidden-state lookahead prefetch.
+    router_weights: HashMap<u32, (usize, usize, Vec<f32>)>,
     inflight_prefetch: Option<InflightPrefetch>,
     fixed_io_active: bool,
     total_layers: u32,
@@ -2123,6 +2224,7 @@ impl OxfLiveMoeBackend {
         } else {
             false
         };
+        let router_weights = load_router_weights(model, first, end);
         Ok(Self {
             oxf,
             reader,
@@ -2137,6 +2239,7 @@ impl OxfLiveMoeBackend {
             expert_freq: vec![0u16; num_layers.saturating_mul(expert_count)],
             freq_routes: 0,
             last_layer_experts: HashMap::with_capacity(num_layers),
+            router_weights,
             inflight_prefetch: None,
             fixed_io_active,
             total_layers: model.info.block_count,
@@ -2396,17 +2499,29 @@ impl OxfLiveMoeBackend {
         Ok(())
     }
 
-    fn launch_next_layer_prefetch(&mut self, next_layer: u32) -> Result<()> {
+    fn launch_next_layer_prefetch(
+        &mut self,
+        next_layer: u32,
+        hidden_state: Option<&[f32]>,
+    ) -> Result<()> {
         if self.inflight_prefetch.is_some() || !self.geoms.contains_key(&next_layer) {
             return Ok(());
         }
-        let Some(prev_ids) = self.last_layer_experts.get(&next_layer) else {
+        // Prefer Fate-style zero-training router lookahead using layer L's hidden
+        // state + layer L+1's tiny router weights; fall back to previous token's
+        // experts if router weights are unavailable.
+        let predicted: Vec<u32> = if let (Some(x), Some((n_exp, h_dim, rw))) =
+            (hidden_state, self.router_weights.get(&next_layer))
+        {
+            predict_next_layer_experts(rw, *n_exp, *h_dim, x, 4)
+        } else if let Some(prev_ids) = self.last_layer_experts.get(&next_layer) {
+            prev_ids.iter().copied().take(2).collect()
+        } else {
             return Ok(());
         };
         let mut staged: Vec<(ExpertKey, AlignedBuf, usize)> = Vec::new();
         let mut targets: Vec<DirectReadTarget> = Vec::new();
-        // Prefetch up to 2 uncached high-weight experts predicted from previous token's layer L+1
-        for &eid in prev_ids.iter().take(2) {
+        for eid in predicted {
             let key = ExpertKey {
                 layer: next_layer,
                 expert: eid,
@@ -3074,7 +3189,7 @@ impl OxfLiveMoeBackend {
                 ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
                 self.last_layer_experts
                     .insert(layer, ranked.into_iter().map(|(id, _)| id).collect());
-                self.launch_next_layer_prefetch(layer + 1)?;
+                self.launch_next_layer_prefetch(layer + 1, Some(x_tok))?;
             }
 
             let comp_t0 = Instant::now();
@@ -3231,5 +3346,23 @@ mod m15_tests {
             "expected shallow={shallow} > deep={deep}"
         );
         assert_eq!(compute_lfu_delta(0.0, 39, 40), 1);
+    }
+
+    #[test]
+    fn zero_training_router_lookahead_predicts_exact_top_k_experts() {
+        // 4 experts x 8 hidden dims
+        let n_expert = 4;
+        let hidden_dim = 8;
+        let mut router_w = vec![0.0f32; n_expert * hidden_dim];
+        // Expert 2 strongly aligned with x, expert 0 second, expert 3 negative, expert 1 neutral
+        for i in 0..hidden_dim {
+            router_w[0 * hidden_dim + i] = 0.5;
+            router_w[1 * hidden_dim + i] = 0.1;
+            router_w[2 * hidden_dim + i] = 2.0;
+            router_w[3 * hidden_dim + i] = -1.0;
+        }
+        let x = vec![1.0f32; hidden_dim];
+        let top2 = predict_next_layer_experts(&router_w, n_expert, hidden_dim, &x, 2);
+        assert_eq!(top2, vec![2, 0]);
     }
 }

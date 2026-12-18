@@ -209,6 +209,7 @@ impl DirectUringReader {
         ok
     }
 
+    #[allow(dead_code)]
     pub fn has_fixed_buffers(&self) -> bool {
         self.fixed_buffers_registered
     }
@@ -607,6 +608,7 @@ impl DirectUringReader {
         false
     }
 
+    #[allow(dead_code)]
     pub fn has_fixed_buffers(&self) -> bool {
         self.fixed_buffers_registered
     }
