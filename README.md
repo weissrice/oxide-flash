@@ -19,10 +19,12 @@ Hardware: AMD Ryzen 5 7535HS, 7.0 GiB usable RAM, NVIDIA RTX 4050 Laptop 6 GB VR
 ## How It Works
 
 - **Page-aligned `.oxf` packed expert format** — 4 KiB aligned contiguous gate/up/down slabs per expert, with optional activation-profile clustering to place co-activated experts next to each other on disk.
-- **Pure-Rust `io_uring` + `O_DIRECT` async NVMe streaming on Linux; `F_NOCACHE` + `pread` on macOS** — bypasses the OS page cache and pipelines reads with compute.
-- **Dual-stream CUDA H2D/compute overlap** — a 2-slot pinned staging ring keeps host→device transfers running on one stream while the MoE kernels compute on another (+~2% decode throughput).
-- **Exclusive 3-tier NVMe → RAM → VRAM TinyLFU cache** — decaying persistent expert frequencies with `--vram-cache-mb auto` sizing.
-- **Custom multi-arch CUDA DP4A MoE kernels** — `sm_75`–`sm_120` plus PTX, 0 register spills; pure-Rust AVX2 CPU fallback for MoE inference.
+- **Pure-Rust `io_uring` + `O_DIRECT` + `ReadFixed` zero-copy NVMe streaming on Linux; `F_NOCACHE` + `pread` on macOS** — registers CUDA pinned staging buffers with `io_uring_register_buffers` (with automatic `ulimit -l` fallback) so cold experts DMA straight from NVMe into CUDA pinned memory with zero OS page cache thrash.
+- **Dual-stream CUDA H2D/compute overlap** — a 2-slot pinned staging ring keeps host→device transfers running on `copy_stream` while DP4A MoE kernels compute on `stream`.
+- **Shallow-favoring router-weighted 3-tier TinyLFU cache** — weights VRAM admission priority by normalized router importance × shallow-layer bias with `--vram-cache-mb auto` sizing.
+- **Zero-training next-layer router lookahead prefetching** — uses layer $L$'s hidden state and layer $L+1$'s tiny router weights to prefetch layer $L+1$'s cold experts asynchronously with zero quality loss.
+- **Zero-VRAM prompt-lookup speculative decoding (`--prompt-lookup N`)** — lossless n-gram drafting + batched target verification using 0 MB extra VRAM (ideal for coding/editing/long-context).
+- **Custom multi-arch CUDA DP4A MoE kernels** — `sm_75`–`sm_120` plus PTX, 0 register spills across all 11 formats; pure-Rust **AVX2 (x86_64)** and **ARM NEON (Apple Silicon / aarch64)** CPU kernels.
 - **Elastic Top-K (`--drop-miss-weight`) & scale-invariant cache-aware routing (`--beta-rel`)** — trades a small amount of routing quality for fewer cold NVMe misses.
 - **Quantized KV cache (`--kv-type q4_0`, `q8_0`, `f16`, and more) & multi-turn KV prefix reuse** — long-context inference that fits constrained VRAM/RAM.
 - **Zero-bloat OpenAI-compatible HTTP/SSE server** — `oxide-flash serve` includes automatic GGUF chat template detection (ChatML, Qwen3/4 `<think>`, Llama 3, DeepSeek, Mistral, Gemma) and an embedded web UI.

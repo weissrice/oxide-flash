@@ -2742,6 +2742,167 @@ pub unsafe fn vec_dot_iq4_nl_q8_k_avx2(row_bytes: &[u8], x_q8: &[BlockQ8K]) -> f
     total
 }
 
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn neon_dot_i8x16_f32(q_ptr: *const i8, x_ptr: *const f32) -> f32 {
+    use std::arch::aarch64::*;
+    let q16 = vld1q_s8(q_ptr);
+    let lo8 = vmovl_s8(vget_low_s8(q16));
+    let hi8 = vmovl_s8(vget_high_s8(q16));
+
+    let f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo8)));
+    let f1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo8)));
+    let f2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi8)));
+    let f3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi8)));
+
+    let mut acc = vmulq_f32(f0, vld1q_f32(x_ptr));
+    acc = vfmaq_f32(acc, f1, vld1q_f32(x_ptr.add(4)));
+    acc = vfmaq_f32(acc, f2, vld1q_f32(x_ptr.add(8)));
+    acc = vfmaq_f32(acc, f3, vld1q_f32(x_ptr.add(12)));
+    vaddvq_f32(acc)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn neon_dot_u8x16_f32(q_ptr: *const u8, x_ptr: *const f32) -> (f32, f32) {
+    use std::arch::aarch64::*;
+    let q16 = vld1q_u8(q_ptr);
+    let lo8 = vmovl_u8(vget_low_u8(q16));
+    let hi8 = vmovl_u8(vget_high_u8(q16));
+
+    let f0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo8)));
+    let f1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo8)));
+    let f2 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi8)));
+    let f3 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi8)));
+
+    let x0 = vld1q_f32(x_ptr);
+    let x1 = vld1q_f32(x_ptr.add(4));
+    let x2 = vld1q_f32(x_ptr.add(8));
+    let x3 = vld1q_f32(x_ptr.add(12));
+
+    let mut acc = vmulq_f32(f0, x0);
+    acc = vfmaq_f32(acc, f1, x1);
+    acc = vfmaq_f32(acc, f2, x2);
+    acc = vfmaq_f32(acc, f3, x3);
+
+    let xsum = vaddq_f32(vaddq_f32(x0, x1), vaddq_f32(x2, x3));
+    (vaddvq_f32(acc), vaddvq_f32(xsum))
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn vec_dot_q4_k_f32_neon(row_bytes: &[u8], x: &[f32]) -> f32 {
+    let nb = row_bytes.len() / BLOCK_Q4_K_BYTES;
+    let mut sum = 0.0f32;
+    let mut lo_buf = [0u8; 32];
+    let mut hi_buf = [0u8; 32];
+    for b in 0..nb {
+        let block = &row_bytes[b * BLOCK_Q4_K_BYTES..(b + 1) * BLOCK_Q4_K_BYTES];
+        let xb = &x[b * QK_K..(b + 1) * QK_K];
+        let d = load_f16(&block[0..2]);
+        let dmin = load_f16(&block[2..4]);
+        let scales = &block[4..16];
+        let qs = &block[16..144];
+        let mut is = 0usize;
+        for chunk in 0..4usize {
+            let (sc1, m1) = get_scale_min_k4(is, scales);
+            let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+            let d1 = d * (sc1 as f32);
+            let dm1 = dmin * (m1 as f32);
+            let d2 = d * (sc2 as f32);
+            let dm2 = dmin * (m2 as f32);
+
+            let q_off = chunk * 32;
+            for l in 0..32usize {
+                let q = qs[q_off + l];
+                lo_buf[l] = q & 0x0f;
+                hi_buf[l] = q >> 4;
+            }
+            let x_off = chunk * 64;
+            let (dot0, xs0) = neon_dot_u8x16_f32(lo_buf.as_ptr(), xb.as_ptr().add(x_off));
+            let (dot1, xs1) = neon_dot_u8x16_f32(lo_buf.as_ptr().add(16), xb.as_ptr().add(x_off + 16));
+            sum += d1 * (dot0 + dot1) - dm1 * (xs0 + xs1);
+
+            let (dot2, xs2) = neon_dot_u8x16_f32(hi_buf.as_ptr(), xb.as_ptr().add(x_off + 32));
+            let (dot3, xs3) = neon_dot_u8x16_f32(hi_buf.as_ptr().add(16), xb.as_ptr().add(x_off + 48));
+            sum += d2 * (dot2 + dot3) - dm2 * (xs2 + xs3);
+
+            is += 2;
+        }
+    }
+    sum
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn vec_dot_q8_0_f32_neon(row_bytes: &[u8], x: &[f32]) -> f32 {
+    let nb = row_bytes.len() / BLOCK_Q8_0_BYTES;
+    let mut sum = 0.0f32;
+    for b in 0..nb {
+        let block = &row_bytes[b * BLOCK_Q8_0_BYTES..(b + 1) * BLOCK_Q8_0_BYTES];
+        let xb = &x[b * QK8_0..(b + 1) * QK8_0];
+        let d = load_f16(&block[0..2]);
+        let q_ptr = block.as_ptr().add(2) as *const i8;
+        let dot0 = neon_dot_i8x16_f32(q_ptr, xb.as_ptr());
+        let dot1 = neon_dot_i8x16_f32(q_ptr.add(16), xb.as_ptr().add(16));
+        sum += d * (dot0 + dot1);
+    }
+    sum
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn vec_dot_iq4_nl_f32_neon(row_bytes: &[u8], x: &[f32]) -> f32 {
+    let nb = row_bytes.len() / BLOCK_IQ4_NL_BYTES;
+    let mut sum = 0.0f32;
+    let mut vals = [0i8; 32];
+    for b in 0..nb {
+        let block = &row_bytes[b * BLOCK_IQ4_NL_BYTES..(b + 1) * BLOCK_IQ4_NL_BYTES];
+        let xb = &x[b * QK4_NL..(b + 1) * QK4_NL];
+        let d = load_f16(&block[0..2]);
+        let qs = &block[2..18];
+        for j in 0..16usize {
+            vals[j] = KVALUES_IQ4NL[(qs[j] & 0x0f) as usize];
+            vals[j + 16] = KVALUES_IQ4NL[(qs[j] >> 4) as usize];
+        }
+        let dot0 = neon_dot_i8x16_f32(vals.as_ptr(), xb.as_ptr());
+        let dot1 = neon_dot_i8x16_f32(vals.as_ptr().add(16), xb.as_ptr().add(16));
+        sum += d * (dot0 + dot1);
+    }
+    sum
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn vec_dot_iq4_xs_f32_neon(row_bytes: &[u8], x: &[f32]) -> f32 {
+    let nb = row_bytes.len() / BLOCK_IQ4_XS_BYTES;
+    let mut sum = 0.0f32;
+    let mut vals = [0i8; 32];
+    for b in 0..nb {
+        let block = &row_bytes[b * BLOCK_IQ4_XS_BYTES..(b + 1) * BLOCK_IQ4_XS_BYTES];
+        let xb = &x[b * QK_K..(b + 1) * QK_K];
+        let d = load_f16(&block[0..2]);
+        let scales_h = u16::from_le_bytes([block[2], block[3]]);
+        let scales_l = &block[4..8];
+        let qs = &block[8..136];
+        for ib in 0..8usize {
+            let ls = (((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0f)
+                | (((scales_h >> (2 * ib)) & 0x03) << 4)) as i32;
+            let dl = d * ((ls - 32) as f32);
+            let qsub = &qs[ib * 16..(ib + 1) * 16];
+            for j in 0..16usize {
+                vals[j] = KVALUES_IQ4NL[(qsub[j] & 0x0f) as usize];
+                vals[j + 16] = KVALUES_IQ4NL[(qsub[j] >> 4) as usize];
+            }
+            let x_off = ib * 32;
+            let dot0 = neon_dot_i8x16_f32(vals.as_ptr(), xb.as_ptr().add(x_off));
+            let dot1 = neon_dot_i8x16_f32(vals.as_ptr().add(16), xb.as_ptr().add(x_off + 16));
+            sum += dl * (dot0 + dot1);
+        }
+    }
+    sum
+}
+
 pub fn vec_dot_q4_k_f32(row_bytes: &[u8], x: &[f32]) -> f32 {
     assert_eq!(row_bytes.len() % BLOCK_Q4_K_BYTES, 0);
     let nb = row_bytes.len() / BLOCK_Q4_K_BYTES;
@@ -2752,6 +2913,11 @@ pub fn vec_dot_q4_k_f32(row_bytes: &[u8], x: &[f32]) -> f32 {
             return unsafe { vec_dot_q4_k_f32_avx2(row_bytes, x) };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return unsafe { vec_dot_q4_k_f32_neon(row_bytes, x) };
+    }
+    #[allow(unreachable_code)]
     vec_dot_q4_k_f32_scalar(row_bytes, x)
 }
 
@@ -2778,6 +2944,11 @@ pub fn vec_dot_iq4_nl_f32(row_bytes: &[u8], x: &[f32]) -> f32 {
             return unsafe { vec_dot_iq4_nl_f32_avx2(row_bytes, x) };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return unsafe { vec_dot_iq4_nl_f32_neon(row_bytes, x) };
+    }
+    #[allow(unreachable_code)]
     vec_dot_iq4_nl_f32_scalar(row_bytes, x)
 }
 
@@ -2863,6 +3034,11 @@ pub fn vec_dot_iq4_xs_f32(row_bytes: &[u8], x: &[f32]) -> f32 {
     assert_eq!(row_bytes.len() % BLOCK_IQ4_XS_BYTES, 0);
     let nb = row_bytes.len() / BLOCK_IQ4_XS_BYTES;
     assert_eq!(x.len(), nb * QK_K);
+    #[cfg(target_arch = "aarch64")]
+    {
+        return unsafe { vec_dot_iq4_xs_f32_neon(row_bytes, x) };
+    }
+    #[allow(unreachable_code)]
     vec_dot_iq4_xs_f32_scalar(row_bytes, x)
 }
 
@@ -2870,6 +3046,11 @@ pub fn vec_dot_q8_0_f32(row_bytes: &[u8], x: &[f32]) -> f32 {
     assert_eq!(row_bytes.len() % BLOCK_Q8_0_BYTES, 0);
     let nb = row_bytes.len() / BLOCK_Q8_0_BYTES;
     assert_eq!(x.len(), nb * QK8_0);
+    #[cfg(target_arch = "aarch64")]
+    {
+        return unsafe { vec_dot_q8_0_f32_neon(row_bytes, x) };
+    }
+    #[allow(unreachable_code)]
     vec_dot_q8_0_f32_scalar(row_bytes, x)
 }
 
