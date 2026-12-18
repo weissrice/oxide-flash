@@ -31,8 +31,8 @@ static constexpr uint32_t TTYPE_IQ3_XXS = 18;
 static constexpr uint32_t TTYPE_IQ4_XS = 23;
 static constexpr uint32_t TTYPE_Q8_0 = 8;
 static constexpr int MAX_EXPERTS_K = 16;
-static constexpr int MAX_BATCH_T = 16;
-static constexpr int MAX_UNIQUE_E = 128;
+static constexpr int MAX_BATCH_T = 32;
+static constexpr int MAX_UNIQUE_E = 256;
 static constexpr int MAX_BATCH_PAIRS = MAX_BATCH_T * MAX_EXPERTS_K;
 
 __constant__ uint32_t d_iq3s_grid[512];
@@ -992,7 +992,7 @@ struct OxideExpertArgs {
 
 struct OxideBatchMeta {
     const uint8_t* u_ptrs[MAX_UNIQUE_E];
-    uint16_t u_tok_mask[MAX_UNIQUE_E];
+    uint32_t u_tok_mask[MAX_UNIQUE_E];
     uint16_t u_pair_off[MAX_UNIQUE_E];
     float pair_weights[MAX_BATCH_PAIRS];
     uint8_t pair_toks[MAX_BATCH_PAIRS];
@@ -1987,7 +1987,7 @@ __global__ void moe_gate_up_silu_batched_kernel(
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * 8 + warp_in_block;
     const int u = blockIdx.y;
-    const uint16_t mask = meta->u_tok_mask[u];
+    const uint32_t mask = meta->u_tok_mask[u];
     const int total_m = __popc((unsigned int)mask);
     if (total_m == 0) return;
 
@@ -2070,7 +2070,7 @@ __global__ void moe_down_reduce_batched_kernel(
     const int n_q8_groups = inter_dim >> 5;
 
     for (int u = 0; u < num_unique; ++u) {
-        const uint16_t mask = meta->u_tok_mask[u];
+        const uint32_t mask = meta->u_tok_mask[u];
         const int total_m = __popc((unsigned int)mask);
         if (total_m == 0) continue;
         const int pair_off = (int)meta->u_pair_off[u];
@@ -2507,7 +2507,7 @@ bool oxide_cuda_moe_forward(
 bool oxide_cuda_moe_launch_batched_async(
     OxideCudaMoeCtx* ctx,
     const uint32_t* unique_slots,
-    const uint16_t* unique_tok_masks,
+    const uint32_t* unique_tok_masks,
     const uint16_t* unique_pair_offs,
     int num_unique,
     const uint8_t* pair_toks,

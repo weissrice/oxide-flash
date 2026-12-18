@@ -94,7 +94,7 @@ extern "C" {
     fn oxide_cuda_moe_launch_batched_async(
         ctx: *mut c_void,
         unique_slots: *const u32,
-        unique_tok_masks: *const u16,
+        unique_tok_masks: *const u32,
         unique_pair_offs: *const u16,
         num_unique: i32,
         pair_toks: *const u8,
@@ -452,7 +452,7 @@ impl VramExpertPool {
     pub fn launch_batched_async(
         &mut self,
         unique_slots: &[u32],
-        unique_tok_masks: &[u16],
+        unique_tok_masks: &[u32],
         unique_pair_offs: &[u16],
         pair_toks: &[u8],
         pair_weights: &[f32],
@@ -746,7 +746,7 @@ mod tests {
             x_batched.extend_from_slice(&x0);
             x_batched.extend_from_slice(&x1);
             let unique_slots = [s0, s1];
-            let unique_tok_masks = [0b11u16, 0b11u16];
+            let unique_tok_masks = [0b11u32, 0b11u32];
             let unique_pair_offs = [0u16, 2u16];
             let pair_toks = [0u8, 1u8, 0u8, 1u8];
             let pair_weights = [weights[0], weights[0], weights[1], weights[1]];
@@ -893,7 +893,7 @@ mod tests {
             x_batched.extend_from_slice(&x0);
             x_batched.extend_from_slice(&x1);
             let unique_slots = [s0, s1];
-            let unique_tok_masks = [0b11u16, 0b11u16];
+            let unique_tok_masks = [0b11u32, 0b11u32];
             let unique_pair_offs = [0u16, 2u16];
             let pair_toks = [0u8, 1u8, 0u8, 1u8];
             let pair_weights = [weights[0], weights[0], weights[1], weights[1]];
@@ -1013,7 +1013,7 @@ mod tests {
             x_batched.extend_from_slice(&x0);
             x_batched.extend_from_slice(&x1);
             let unique_slots = [s0, s1];
-            let unique_tok_masks = [0b11u16, 0b11u16];
+            let unique_tok_masks = [0b11u32, 0b11u32];
             let unique_pair_offs = [0u16, 2u16];
             let pair_toks = [0u8, 1u8, 0u8, 1u8];
             let pair_weights = [weights[0], weights[0], weights[1], weights[1]];
@@ -1133,7 +1133,7 @@ mod tests {
             x_batched.extend_from_slice(&x0);
             x_batched.extend_from_slice(&x1);
             let unique_slots = [s0, s1];
-            let unique_tok_masks = [0b11u16, 0b11u16];
+            let unique_tok_masks = [0b11u32, 0b11u32];
             let unique_pair_offs = [0u16, 2u16];
             let pair_toks = [0u8, 1u8, 0u8, 1u8];
             let pair_weights = [weights[0], weights[0], weights[1], weights[1]];
@@ -1286,7 +1286,7 @@ impl VramExpertPool {
     pub fn launch_batched_async(
         &mut self,
         _unique_slots: &[u32],
-        _unique_tok_masks: &[u16],
+        _unique_tok_masks: &[u32],
         _unique_pair_offs: &[u16],
         _pair_toks: &[u8],
         _pair_weights: &[f32],

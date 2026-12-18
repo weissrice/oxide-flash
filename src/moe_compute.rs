@@ -2550,7 +2550,7 @@ impl OxfLiveMoeBackend {
         Ok(())
     }
 
-    /// Batched multi-token Split-Brain GPU+CPU forward pass for `n_tokens` (up to 16).
+    /// Batched multi-token Split-Brain GPU+CPU forward pass for `n_tokens` (up to 32).
     /// Deduplicates NVMe misses across the entire batch, groups VRAM hits by unique
     /// expert so each expert's weights are read ONCE from GDDR6 across all tokens in
     /// the batch, and executes cold RAM experts simultaneously on the AVX2 CPU pool.
@@ -2764,8 +2764,8 @@ impl OxfLiveMoeBackend {
         // Group VRAM-resident (and promoted) experts by unique expert key across all tokens.
         let mut unique_keys: Vec<ExpertKey> = Vec::with_capacity(n_tokens * n_used);
         let mut unique_slots: Vec<u32> = Vec::with_capacity(n_tokens * n_used);
-        let mut unique_tok_masks: Vec<u16> = Vec::with_capacity(n_tokens * n_used);
-        let mut unique_tok_weights: Vec<[f32; 16]> = Vec::with_capacity(n_tokens * n_used);
+        let mut unique_tok_masks: Vec<u32> = Vec::with_capacity(n_tokens * n_used);
+        let mut unique_tok_weights: Vec<[f32; 32]> = Vec::with_capacity(n_tokens * n_used);
         let mut cpu_per_tok: Vec<Vec<ExpertInput>> = vec![Vec::new(); n_tokens];
 
         {
@@ -2784,7 +2784,7 @@ impl OxfLiveMoeBackend {
                 for (idx, &key) in tok_keys[t].iter().enumerate() {
                     let w = tok_weights[t][idx];
                     if let Some(u_idx) = unique_keys.iter().position(|&k| k == key) {
-                        unique_tok_masks[u_idx] |= 1u16 << t;
+                        unique_tok_masks[u_idx] |= 1u32 << t;
                         unique_tok_weights[u_idx][t] += w;
                         vram.vram_hits += 1;
                         continue;
@@ -2794,8 +2794,8 @@ impl OxfLiveMoeBackend {
                         vram.set_hits(&key, freq);
                         unique_keys.push(key);
                         unique_slots.push(slot);
-                        unique_tok_masks.push(1u16 << t);
-                        let mut tw = [0.0f32; 16];
+                        unique_tok_masks.push(1u32 << t);
+                        let mut tw = [0.0f32; 32];
                         tw[t] = w;
                         unique_tok_weights.push(tw);
                     } else {
@@ -2812,8 +2812,8 @@ impl OxfLiveMoeBackend {
                                 self.cache.remove_and_recycle(&key);
                                 unique_keys.push(key);
                                 unique_slots.push(slot);
-                                unique_tok_masks.push(1u16 << t);
-                                let mut tw = [0.0f32; 16];
+                                unique_tok_masks.push(1u32 << t);
+                                let mut tw = [0.0f32; 32];
                                 tw[t] = w;
                                 unique_tok_weights.push(tw);
                             } else {
@@ -2920,7 +2920,7 @@ impl OxfLiveMoeBackend {
         self.tokens_processed += n_tokens as u64;
 
         if n_tokens > 1 && self.vram.is_some() {
-            const MAX_BATCH_T: usize = 16;
+            const MAX_BATCH_T: usize = 32;
             let mut total_changed = 0u64;
             let mut total_slots = 0u64;
             let mut t_start = 0usize;
