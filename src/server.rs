@@ -398,6 +398,7 @@ fn route(stream: &mut TcpStream, req: &HttpRequest, state: &ServerState) -> io::
             send_json(stream, 200, "OK", &body.to_string())
         }
         ("POST", "/v1/chat/completions") => handle_chat(stream, req, state),
+        ("POST", "/v1/completions") => handle_completions(stream, req, state),
         ("GET", "/favicon.ico") => send_empty(stream, 204, "No Content"),
         _ => {
             let body = json!({
@@ -604,6 +605,70 @@ where
     }
 }
 
+fn deserialize_stop<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StopRepr {
+        One(String),
+        Many(Vec<serde_json::Value>),
+    }
+
+    let repr = Option::<StopRepr>::deserialize(deserializer)?;
+    let mut stops = Vec::new();
+    match repr {
+        None => {}
+        Some(StopRepr::One(s)) => {
+            if !s.is_empty() {
+                stops.push(s);
+            }
+        }
+        Some(StopRepr::Many(items)) => {
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    if !s.is_empty() {
+                        stops.push(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+    stops.truncate(8);
+    Ok(stops)
+}
+
+fn deserialize_prompt<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum PromptRepr {
+        Text(String),
+        Parts(Vec<serde_json::Value>),
+    }
+
+    let repr = Option::<PromptRepr>::deserialize(deserializer)?;
+    Ok(match repr {
+        None => String::new(),
+        Some(PromptRepr::Text(s)) => s,
+        Some(PromptRepr::Parts(parts)) => {
+            let mut out = String::new();
+            for part in parts {
+                if let Some(s) = part.as_str() {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(s);
+                }
+            }
+            out
+        }
+    })
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct ChatMessage {
     pub role: String,
@@ -655,6 +720,8 @@ pub struct ChatRequest {
     pub seed: Option<i64>,
     #[serde(default)]
     pub stream: bool,
+    #[serde(default, deserialize_with = "deserialize_stop")]
+    pub stop: Vec<String>,
     #[serde(default = "default_enable_thinking")]
     pub enable_thinking: bool,
     #[serde(default)]
@@ -662,6 +729,33 @@ pub struct ChatRequest {
     #[allow(dead_code)]
     #[serde(default)]
     pub tool_choice: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CompletionRequest {
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub model: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_prompt")]
+    pub prompt: String,
+    #[serde(default = "default_max_tokens")]
+    pub max_tokens: i32,
+    #[serde(default = "default_temperature")]
+    pub temperature: f32,
+    #[serde(default = "default_top_p")]
+    pub top_p: f32,
+    #[serde(default = "default_top_k")]
+    pub top_k: i32,
+    #[serde(default = "default_repeat_penalty")]
+    pub repeat_penalty: f32,
+    #[serde(default)]
+    pub seed: Option<i64>,
+    #[serde(default)]
+    pub stream: bool,
+    #[serde(default, deserialize_with = "deserialize_stop")]
+    pub stop: Vec<String>,
+    #[serde(default)]
+    pub n: Option<i32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -918,6 +1012,93 @@ fn oxide_telemetry(report: &StreamGenReport) -> serde_json::Value {
     })
 }
 
+/// Streaming stop-sequence filter.
+///
+/// Text is buffered just long enough to ensure a partial stop prefix never
+/// leaks to the client. When a stop sequence is observed, everything strictly
+/// before its earliest occurrence is returned and the filter enters a stopped
+/// state so the generation callback can cancel decoding.
+#[derive(Debug, Clone, Default)]
+pub struct StopSequenceFilter {
+    stops: Vec<String>,
+    buf: String,
+    stopped: bool,
+}
+
+impl StopSequenceFilter {
+    pub fn new(stops: Vec<String>) -> Self {
+        Self {
+            stops,
+            buf: String::new(),
+            stopped: false,
+        }
+    }
+
+    fn find_stop(&self, text: &str) -> Option<usize> {
+        self.stops
+            .iter()
+            .filter_map(|stop| text.find(stop.as_str()))
+            .min()
+    }
+
+    /// Longest suffix of `text` that is a proper prefix of any stop sequence.
+    fn holdback_len(&self, text: &str) -> usize {
+        let bytes = text.as_bytes();
+        let mut holdback = 0;
+        for stop in &self.stops {
+            let stop_bytes = stop.as_bytes();
+            let limit = stop_bytes.len().min(bytes.len());
+            for len in 1..=limit {
+                if len == stop_bytes.len() {
+                    // A complete stop would already have been found by `find_stop`.
+                    continue;
+                }
+                let start = bytes.len() - len;
+                if !text.is_char_boundary(start) {
+                    continue;
+                }
+                if stop_bytes.starts_with(&bytes[start..]) && len > holdback {
+                    holdback = len;
+                }
+            }
+        }
+        holdback
+    }
+
+    /// Feed a chunk. Returns `(text_to_emit, stop_hit)`.
+    pub fn push(&mut self, chunk: &str) -> (String, bool) {
+        if self.stopped {
+            return (String::new(), true);
+        }
+        if self.stops.is_empty() {
+            return (chunk.to_string(), false);
+        }
+
+        self.buf.push_str(chunk);
+        if let Some(pos) = self.find_stop(&self.buf) {
+            let emit = self.buf[..pos].to_string();
+            self.buf.clear();
+            self.stopped = true;
+            return (emit, true);
+        }
+
+        let holdback = self.holdback_len(&self.buf);
+        let cut = self.buf.len() - holdback;
+        let emit = self.buf[..cut].to_string();
+        self.buf.drain(..cut);
+        (emit, false)
+    }
+
+    /// Flush any text still buffered because it looked like a stop prefix.
+    pub fn finish(&mut self) -> String {
+        if self.stopped {
+            String::new()
+        } else {
+            std::mem::take(&mut self.buf)
+        }
+    }
+}
+
 fn handle_chat(stream: &mut TcpStream, req: &HttpRequest, state: &ServerState) -> io::Result<()> {
     let chat: ChatRequest = match serde_json::from_slice(&req.body) {
         Ok(chat) => chat,
@@ -967,6 +1148,8 @@ fn handle_chat_complete(
     let id = completion_id();
     let created = unix_now();
     let mut output = String::from(opening_prefix.unwrap_or(""));
+    let mut stop_filter = StopSequenceFilter::new(chat.stop.clone());
+    let mut stopped = false;
     let report = {
         let mut engine = state
             .engine
@@ -981,7 +1164,12 @@ fn handle_chat_complete(
             chat.repeat_penalty,
             chat.seed,
             |chunk| {
-                output.push_str(chunk);
+                let (emit, hit) = stop_filter.push(chunk);
+                output.push_str(&emit);
+                if hit {
+                    stopped = true;
+                    return false;
+                }
                 true
             },
         )
@@ -990,12 +1178,23 @@ fn handle_chat_complete(
     match report {
         Ok(report) => {
             state.record_report(&report);
-            let (cleaned, tool_calls) = if tools_active {
+            if !stopped {
+                output.push_str(&stop_filter.finish());
+            }
+            let (cleaned, tool_calls) = if !stopped && tools_active {
                 parse_tool_calls(&output)
             } else {
                 (output.clone(), Vec::new())
             };
-            let (message, finish_reason) = if tools_active && !tool_calls.is_empty() {
+            let (message, finish_reason) = if stopped {
+                (
+                    json!({
+                        "role": "assistant",
+                        "content": output
+                    }),
+                    "stop",
+                )
+            } else if tools_active && !tool_calls.is_empty() {
                 let tool_calls_json: Vec<serde_json::Value> = tool_calls
                     .iter()
                     .map(|tc| {
@@ -1173,6 +1372,8 @@ fn handle_chat_stream(
     let mut write_failed = false;
     let mut full_output = String::from(opening_prefix.unwrap_or(""));
     let mut pending = String::new();
+    let mut stop_filter = StopSequenceFilter::new(chat.stop.clone());
+    let mut stopped = false;
 
     let report = {
         let mut engine = state
@@ -1188,29 +1389,35 @@ fn handle_chat_stream(
             chat.repeat_penalty,
             chat.seed,
             |piece| {
-                full_output.push_str(piece);
-                if tools_active {
-                    pending.push_str(piece);
-                    let flush_len = safe_content_flush_len(&pending);
-                    if flush_len > 0 {
-                        let safe: String = pending.drain(..flush_len).collect();
-                        if !safe.is_empty() {
-                            let chunk = sse_content_chunk(&id, created, &state.model_name, &safe);
-                            if write_sse_chunk(stream, &chunk).is_err() {
-                                write_failed = true;
-                                return false;
+                let (emit, hit) = stop_filter.push(piece);
+                if hit {
+                    stopped = true;
+                }
+                if !emit.is_empty() {
+                    full_output.push_str(&emit);
+                    if tools_active {
+                        pending.push_str(&emit);
+                        let flush_len = safe_content_flush_len(&pending);
+                        if flush_len > 0 {
+                            let safe: String = pending.drain(..flush_len).collect();
+                            if !safe.is_empty() {
+                                let chunk =
+                                    sse_content_chunk(&id, created, &state.model_name, &safe);
+                                if write_sse_chunk(stream, &chunk).is_err() {
+                                    write_failed = true;
+                                    return false;
+                                }
                             }
                         }
+                    } else {
+                        let chunk = sse_content_chunk(&id, created, &state.model_name, &emit);
+                        if write_sse_chunk(stream, &chunk).is_err() {
+                            write_failed = true;
+                            return false;
+                        }
                     }
-                    true
-                } else {
-                    let chunk = sse_content_chunk(&id, created, &state.model_name, piece);
-                    if write_sse_chunk(stream, &chunk).is_err() {
-                        write_failed = true;
-                        return false;
-                    }
-                    true
                 }
+                !hit
             },
         )
     };
@@ -1223,6 +1430,41 @@ fn handle_chat_stream(
     match report {
         Ok(report) => {
             state.record_report(&report);
+            if stopped {
+                if tools_active && !pending.is_empty() {
+                    let chunk = sse_content_chunk(&id, created, &state.model_name, &pending);
+                    pending.clear();
+                    if write_sse_chunk(stream, &chunk).is_err() {
+                        return Ok(());
+                    }
+                }
+                let final_chunk = sse_final_chunk(&id, created, &state.model_name, &report, "stop");
+                if write_sse_chunk(stream, &final_chunk).is_err() {
+                    return Ok(());
+                }
+                if write_sse_chunk(stream, "data: [DONE]\n\n").is_err() {
+                    return Ok(());
+                }
+                let _ = stream.write_all(b"0\r\n\r\n");
+                let _ = stream.flush();
+                return Ok(());
+            }
+
+            // No stop sequence was hit: flush any text held back as a potential
+            // stop prefix before finalizing the response.
+            let tail = stop_filter.finish();
+            if !tail.is_empty() {
+                full_output.push_str(&tail);
+                if tools_active {
+                    pending.push_str(&tail);
+                } else {
+                    let chunk = sse_content_chunk(&id, created, &state.model_name, &tail);
+                    if write_sse_chunk(stream, &chunk).is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+
             if tools_active {
                 let (cleaned, tool_calls) = parse_tool_calls(&full_output);
                 // Emit any content before tool calls that wasn't flushed yet.
@@ -1293,6 +1535,276 @@ fn handle_chat_stream(
             let _ = stream.flush();
         }
     }
+    Ok(())
+}
+
+fn legacy_completion_id() -> String {
+    let n = COMPLETION_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("cmpl-{}-{}", unix_now(), n)
+}
+
+fn completion_count(n: Option<i32>) -> usize {
+    n.unwrap_or(1).clamp(1, 8) as usize
+}
+
+fn sse_completion_chunk(id: &str, created: u64, model: &str, index: usize, piece: &str) -> String {
+    let payload = json!({
+        "id": id,
+        "object": "text_completion",
+        "created": created,
+        "model": model,
+        "choices": [{
+            "index": index,
+            "text": piece,
+            "logprobs": null,
+            "finish_reason": null
+        }]
+    });
+    format!("data: {}\n\n", payload)
+}
+
+fn sse_completion_final_chunk(
+    id: &str,
+    created: u64,
+    model: &str,
+    index: usize,
+    report: &StreamGenReport,
+    finish_reason: &str,
+) -> String {
+    let payload = json!({
+        "id": id,
+        "object": "text_completion",
+        "created": created,
+        "model": model,
+        "choices": [{
+            "index": index,
+            "text": "",
+            "logprobs": null,
+            "finish_reason": finish_reason
+        }],
+        "x_oxide": oxide_telemetry(report)
+    });
+    format!("data: {}\n\n", payload)
+}
+
+fn handle_completions(
+    stream: &mut TcpStream,
+    req: &HttpRequest,
+    state: &ServerState,
+) -> io::Result<()> {
+    let comp: CompletionRequest = match serde_json::from_slice(&req.body) {
+        Ok(comp) => comp,
+        Err(err) => {
+            let body = json!({
+                "error": {
+                    "message": format!("invalid JSON request: {err}"),
+                    "type": "invalid_request_error"
+                }
+            });
+            return send_json(stream, 400, "Bad Request", &body.to_string());
+        }
+    };
+    if comp.prompt.is_empty() {
+        let body = json!({
+            "error": {
+                "message": "prompt must be a non-empty string",
+                "type": "invalid_request_error"
+            }
+        });
+        return send_json(stream, 400, "Bad Request", &body.to_string());
+    }
+
+    if comp.stream {
+        handle_completions_stream(stream, &comp, state)
+    } else {
+        handle_completions_complete(stream, &comp, state)
+    }
+}
+
+fn handle_completions_complete(
+    stream: &mut TcpStream,
+    comp: &CompletionRequest,
+    state: &ServerState,
+) -> io::Result<()> {
+    let id = legacy_completion_id();
+    let created = unix_now();
+    let mut choices = Vec::new();
+    let mut last_report = StreamGenReport::default();
+    let mut prompt_tokens = 0;
+    let mut completion_tokens = 0;
+
+    for index in 0..completion_count(comp.n) {
+        let mut stop_filter = StopSequenceFilter::new(comp.stop.clone());
+        let mut text = String::new();
+        let mut stopped = false;
+        let report = {
+            let mut engine = state
+                .engine
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            engine.generate_stream(
+                &comp.prompt,
+                comp.max_tokens,
+                comp.temperature,
+                comp.top_p,
+                comp.top_k,
+                comp.repeat_penalty,
+                comp.seed,
+                |chunk| {
+                    let (emit, hit) = stop_filter.push(chunk);
+                    text.push_str(&emit);
+                    if hit {
+                        stopped = true;
+                        return false;
+                    }
+                    true
+                },
+            )
+        };
+
+        match report {
+            Ok(report) => {
+                if !stopped {
+                    text.push_str(&stop_filter.finish());
+                }
+                state.record_report(&report);
+                prompt_tokens = report.n_prompt;
+                completion_tokens += report.n_gen;
+                last_report = report;
+                choices.push(json!({
+                    "index": index,
+                    "text": text,
+                    "logprobs": null,
+                    "finish_reason": "stop"
+                }));
+            }
+            Err(err) => {
+                let body = json!({
+                    "error": {
+                        "message": format!("{err:#}"),
+                        "type": "server_error"
+                    }
+                });
+                return send_json(stream, 500, "Internal Server Error", &body.to_string());
+            }
+        }
+    }
+
+    let body = json!({
+        "id": id,
+        "object": "text_completion",
+        "created": created,
+        "model": state.model_name,
+        "choices": choices,
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens
+        },
+        "x_oxide": oxide_telemetry(&last_report)
+    });
+    send_json(stream, 200, "OK", &body.to_string())
+}
+
+fn handle_completions_stream(
+    stream: &mut TcpStream,
+    comp: &CompletionRequest,
+    state: &ServerState,
+) -> io::Result<()> {
+    let id = legacy_completion_id();
+    let created = unix_now();
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n{CORS_HEADERS}\r\n"
+    )?;
+    stream.flush()?;
+
+    for index in 0..completion_count(comp.n) {
+        let mut stop_filter = StopSequenceFilter::new(comp.stop.clone());
+        let mut stopped = false;
+        let mut write_failed = false;
+        let report = {
+            let mut engine = state
+                .engine
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            engine.generate_stream(
+                &comp.prompt,
+                comp.max_tokens,
+                comp.temperature,
+                comp.top_p,
+                comp.top_k,
+                comp.repeat_penalty,
+                comp.seed,
+                |piece| {
+                    let (emit, hit) = stop_filter.push(piece);
+                    if hit {
+                        stopped = true;
+                    }
+                    if !emit.is_empty() {
+                        let chunk =
+                            sse_completion_chunk(&id, created, &state.model_name, index, &emit);
+                        if write_sse_chunk(stream, &chunk).is_err() {
+                            write_failed = true;
+                            return false;
+                        }
+                    }
+                    !hit
+                },
+            )
+        };
+
+        if write_failed {
+            return Ok(());
+        }
+
+        match report {
+            Ok(report) => {
+                state.record_report(&report);
+                if !stopped {
+                    let tail = stop_filter.finish();
+                    if !tail.is_empty() {
+                        let chunk =
+                            sse_completion_chunk(&id, created, &state.model_name, index, &tail);
+                        if write_sse_chunk(stream, &chunk).is_err() {
+                            return Ok(());
+                        }
+                    }
+                }
+                let final_chunk = sse_completion_final_chunk(
+                    &id,
+                    created,
+                    &state.model_name,
+                    index,
+                    &report,
+                    "stop",
+                );
+                if write_sse_chunk(stream, &final_chunk).is_err() {
+                    return Ok(());
+                }
+            }
+            Err(err) => {
+                let body = json!({
+                    "error": {
+                        "message": format!("{err:#}"),
+                        "type": "server_error"
+                    }
+                });
+                let event = format!("data: {}\n\n", body);
+                let _ = write_sse_chunk(stream, &event);
+                let _ = write_sse_chunk(stream, "data: [DONE]\n\n");
+                let _ = stream.write_all(b"0\r\n\r\n");
+                let _ = stream.flush();
+                return Ok(());
+            }
+        }
+    }
+
+    if write_sse_chunk(stream, "data: [DONE]\n\n").is_err() {
+        return Ok(());
+    }
+    let _ = stream.write_all(b"0\r\n\r\n");
+    let _ = stream.flush();
     Ok(())
 }
 
@@ -1679,5 +2191,116 @@ mod tests {
         assert!(!clean.contains("<tool_call>"));
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "lookup");
+    }
+
+    #[test]
+    fn deserializes_stop_sequences() {
+        let single: ChatRequest = serde_json::from_str(r#"{"messages":[],"stop":"END"}"#).unwrap();
+        assert_eq!(single.stop, vec!["END"]);
+
+        let many: ChatRequest =
+            serde_json::from_str(r#"{"messages":[],"stop":["a","","b"]}"#).unwrap();
+        assert_eq!(many.stop, vec!["a", "b"]);
+
+        let null: ChatRequest = serde_json::from_str(r#"{"messages":[],"stop":null}"#).unwrap();
+        assert!(null.stop.is_empty());
+
+        let missing: ChatRequest = serde_json::from_str(r#"{"messages":[]}"#).unwrap();
+        assert!(missing.stop.is_empty());
+
+        let capped: ChatRequest = serde_json::from_str(
+            r#"{"messages":[],"stop":["1","2","3","4","5","6","7","8","9","10"]}"#,
+        )
+        .unwrap();
+        assert_eq!(capped.stop.len(), 8);
+    }
+
+    #[test]
+    fn splits_stop_sequences_across_chunks() {
+        // A partial stop prefix is held back and never leaks.
+        let mut filter = StopSequenceFilter::new(vec!["END".to_string(), "STOP".to_string()]);
+        let (out, hit) = filter.push("hello EN");
+        assert_eq!(out, "hello ");
+        assert!(!hit);
+        let (out, hit) = filter.push("D world");
+        assert_eq!(out, "");
+        assert!(hit);
+        assert_eq!(filter.finish(), "");
+
+        // A buffer that is entirely a stop prefix is held, not leaked.
+        let mut filter = StopSequenceFilter::new(vec!["END".to_string()]);
+        let (out, hit) = filter.push("EN");
+        assert_eq!(out, "");
+        assert!(!hit);
+        let (out, hit) = filter.push("D");
+        assert_eq!(out, "");
+        assert!(hit);
+
+        // Once stopped, further chunks are swallowed and generation stays canceled.
+        let (out, hit) = filter.push("more");
+        assert_eq!(out, "");
+        assert!(hit);
+
+        // The earliest stop wins when several appear in one buffer.
+        let mut filter = StopSequenceFilter::new(vec!["bc".to_string(), "ab".to_string()]);
+        let (out, hit) = filter.push("zabxbc");
+        assert_eq!(out, "z");
+        assert!(hit);
+
+        // Held-back text is flushed when no stop arrives.
+        let mut filter = StopSequenceFilter::new(vec!["END".to_string()]);
+        let (out, hit) = filter.push("tail EN");
+        assert_eq!(out, "tail ");
+        assert!(!hit);
+        assert_eq!(filter.finish(), "EN");
+        assert_eq!(filter.finish(), "");
+
+        // Multi-byte characters are never split by the holdback.
+        let mut filter = StopSequenceFilter::new(vec!["日本".to_string()]);
+        let (out, hit) = filter.push("こんにちは日");
+        assert_eq!(out, "こんにちは");
+        assert!(!hit);
+        let (out, hit) = filter.push("本");
+        assert_eq!(out, "");
+        assert!(hit);
+
+        // Non-prefix multi-byte text passes through intact.
+        let mut filter = StopSequenceFilter::new(vec!["END".to_string()]);
+        let (out, hit) = filter.push("héllo 🌍");
+        assert_eq!(out, "héllo 🌍");
+        assert!(!hit);
+    }
+
+    #[test]
+    fn deserializes_legacy_completions_request() {
+        let req: CompletionRequest = serde_json::from_str(
+            r#"{
+                "model": "m",
+                "prompt": "Hello",
+                "max_tokens": 16,
+                "temperature": 0.2,
+                "top_p": 0.9,
+                "stop": ["\n"],
+                "stream": true,
+                "n": 2
+            }"#,
+        )
+        .expect("completion request should deserialize");
+        assert_eq!(req.model.as_deref(), Some("m"));
+        assert_eq!(req.prompt, "Hello");
+        assert_eq!(req.max_tokens, 16);
+        assert_eq!(req.stop, vec!["\n"]);
+        assert!(req.stream);
+        assert_eq!(req.n, Some(2));
+
+        let array_prompt: CompletionRequest =
+            serde_json::from_str(r#"{"prompt":["a","b"],"stop":"x"}"#).unwrap();
+        assert_eq!(array_prompt.prompt, "a\nb");
+        assert_eq!(array_prompt.stop, vec!["x"]);
+        assert_eq!(array_prompt.max_tokens, 512);
+
+        let empty: CompletionRequest = serde_json::from_str(r#"{"prompt":null}"#).unwrap();
+        assert_eq!(empty.prompt, "");
+        assert!(empty.stop.is_empty());
     }
 }
