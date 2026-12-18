@@ -330,6 +330,35 @@ fn default_oxf_path(model: &Path) -> PathBuf {
     model.with_file_name(format!("{stem}.oxf"))
 }
 
+fn resolve_prewarm_profile(
+    model: &Path,
+    oxf: Option<&Path>,
+    explicit: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if explicit.is_some() {
+        return explicit;
+    }
+    if let Some(oxf_path) = oxf {
+        let candidate = oxf_path.with_extension("prof");
+        if candidate.is_file() {
+            println!(
+                "oxide-flash: auto-detected prewarm profile at {}",
+                candidate.display()
+            );
+            return Some(candidate);
+        }
+    }
+    let model_candidate = default_oxf_path(model).with_extension("prof");
+    if model_candidate.is_file() {
+        println!(
+            "oxide-flash: auto-detected prewarm profile at {}",
+            model_candidate.display()
+        );
+        return Some(model_candidate);
+    }
+    None
+}
+
 fn resolve_or_auto_pack_oxf(
     model: &Path,
     explicit_oxf: Option<PathBuf>,
@@ -450,6 +479,7 @@ fn main() -> Result<()> {
             prompt_lookup,
         } => {
             let oxf = resolve_or_auto_pack_oxf(&model, oxf, !no_auto_pack)?;
+            let prewarm_profile = resolve_prewarm_profile(&model, oxf.as_deref(), prewarm_profile);
             let run_params = engine::RunParams {
                 cpu_layers,
                 cache_mb,

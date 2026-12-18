@@ -24,10 +24,10 @@ Hardware: AMD Ryzen 5 7535HS, 7.0 GiB usable RAM, NVIDIA RTX 4050 Laptop 6 GB VR
 - **Shallow-favoring router-weighted 3-tier TinyLFU cache** — weights VRAM admission priority by normalized router importance × shallow-layer bias with `--vram-cache-mb auto` sizing.
 - **Zero-training next-layer router lookahead prefetching** — uses layer $L$'s hidden state and layer $L+1$'s tiny router weights to prefetch layer $L+1$'s cold experts asynchronously with zero quality loss.
 - **Zero-VRAM prompt-lookup speculative decoding (`--prompt-lookup N`)** — lossless n-gram drafting + batched target verification using 0 MB extra VRAM (ideal for coding/editing/long-context).
-- **Custom multi-arch CUDA DP4A MoE kernels** — `sm_75`–`sm_120` plus PTX, 0 register spills across all 11 formats; pure-Rust **AVX2 (x86_64)** and **ARM NEON (Apple Silicon / aarch64)** CPU kernels.
+- **32-token expert-grouped batched prefill + custom multi-arch CUDA DP4A MoE kernels** — `sm_75`–`sm_120` plus PTX, 0 register spills across all 11 formats; pure-Rust **AVX2 (x86_64)** and **complete 11/11 ARM NEON (Apple Silicon / aarch64)** CPU kernels.
 - **Elastic Top-K (`--drop-miss-weight`) & scale-invariant cache-aware routing (`--beta-rel`)** — trades a small amount of routing quality for fewer cold NVMe misses.
-- **Quantized KV cache (`--kv-type q4_0`, `q8_0`, `f16`, and more) & multi-turn KV prefix reuse** — long-context inference that fits constrained VRAM/RAM.
-- **Zero-bloat OpenAI-compatible HTTP/SSE server** — `oxide-flash serve` includes automatic GGUF chat template detection (ChatML, Qwen3/4 `<think>`, Llama 3, DeepSeek, Mistral, Gemma) and an embedded web UI.
+- **Quantized KV cache (`--kv-type q4_0`, `q8_0`, `f16`, and more) & pure-append DeltaNet/KV prefix reuse** — multi-turn chats reuse the entire cached prefix with zero rollback on hybrid SSM/DeltaNet models (Qwen3.6/Qwen4) and standard Transformers.
+- **Zero-bloat OpenAI-compatible HTTP/SSE server** — `oxide-flash serve` includes automatic GGUF chat template detection (ChatML, Qwen3/4 `<think>`, Llama 3, DeepSeek, Mistral, Gemma), auto-detected `.prof` pre-warming, live `GET /metrics` JSON telemetry, and an embedded web UI.
 - **OpenAI tool calling** — `tools` / `tool_calls` support for coding agents (OpenCode, Cline, Cursor, etc.) via `/v1/chat/completions`.
 
 ## Supported Quant Formats

@@ -1,4 +1,4 @@
-use crate::engine::{LoadedEngine, RunParams, StreamGenReport};
+use crate::engine::{KernelTelemetry, LoadedEngine, RunParams, StreamGenReport};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::json;
@@ -12,10 +12,40 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const INDEX_HTML: &str = include_str!("../assets/chat.html");
 const CORS_HEADERS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
 
+#[derive(Default)]
+struct ServerMetrics {
+    requests_total: u64,
+    prompt_tokens_total: u64,
+    cached_prompt_tokens_total: u64,
+    generated_tokens_total: u64,
+    last_pp_tps: f64,
+    last_tg_tps: f64,
+    last_vram_hit_pct: f64,
+    last_io_ms: f64,
+}
+
 struct ServerState {
     engine: Arc<Mutex<LoadedEngine>>,
     model_name: String,
     chat_template: ChatTemplateKind,
+    metrics: Mutex<ServerMetrics>,
+}
+
+impl ServerState {
+    fn record_report(&self, report: &StreamGenReport) {
+        let mut m = self
+            .metrics
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        m.requests_total += 1;
+        m.prompt_tokens_total += report.n_prompt.max(0) as u64;
+        m.cached_prompt_tokens_total += report.n_cached.max(0) as u64;
+        m.generated_tokens_total += report.n_gen.max(0) as u64;
+        m.last_pp_tps = pp_tps(report);
+        m.last_tg_tps = tg_tps(report);
+        m.last_vram_hit_pct = report.vram_hit_pct;
+        m.last_io_ms = report.io_ms;
+    }
 }
 
 /// Automatically detected chat prompt format.
@@ -283,6 +313,7 @@ pub fn serve(model: &Path, run: &RunParams, host: &str, port: u16) -> Result<()>
         engine,
         model_name,
         chat_template,
+        metrics: Mutex::new(ServerMetrics::default()),
     });
 
     println!("oxide-flash serve");
@@ -331,6 +362,27 @@ fn route(stream: &mut TcpStream, req: &HttpRequest, state: &ServerState) -> io::
                 "status": "ok",
                 "model": state.model_name,
                 "chat_template": state.chat_template.as_str()
+            });
+            send_json(stream, 200, "OK", &body.to_string())
+        }
+        ("GET", "/metrics") => {
+            let m = state
+                .metrics
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let rss_mib = KernelTelemetry::read().vm_rss_kb as f64 / 1024.0;
+            let body = json!({
+                "model": state.model_name,
+                "chat_template": state.chat_template.as_str(),
+                "requests_total": m.requests_total,
+                "prompt_tokens_total": m.prompt_tokens_total,
+                "cached_prompt_tokens_total": m.cached_prompt_tokens_total,
+                "generated_tokens_total": m.generated_tokens_total,
+                "last_pp_tps": m.last_pp_tps,
+                "last_tg_tps": m.last_tg_tps,
+                "last_vram_hit_pct": m.last_vram_hit_pct,
+                "last_io_ms": m.last_io_ms,
+                "rss_mib": rss_mib,
             });
             send_json(stream, 200, "OK", &body.to_string())
         }
@@ -934,6 +986,7 @@ fn handle_chat_complete(
 
     match report {
         Ok(report) => {
+            state.record_report(&report);
             let (cleaned, tool_calls) = if tools_active {
                 parse_tool_calls(&output)
             } else {
@@ -1165,6 +1218,7 @@ fn handle_chat_stream(
 
     match report {
         Ok(report) => {
+            state.record_report(&report);
             if tools_active {
                 let (cleaned, tool_calls) = parse_tool_calls(&full_output);
                 // Emit any content before tool calls that wasn't flushed yet.
