@@ -33,6 +33,26 @@ extern "C" {
         bytes: usize,
     ) -> bool;
 
+    fn oxide_cuda_moe_get_stage_buffers(
+        ctx: *mut c_void,
+        ptr0: *mut *mut u8,
+        ptr1: *mut *mut u8,
+        buf_bytes: *mut usize,
+    ) -> bool;
+
+    fn oxide_cuda_moe_acquire_stage(
+        ctx: *mut c_void,
+        out_idx: *mut i32,
+        out_ptr: *mut *mut u8,
+    ) -> bool;
+
+    fn oxide_cuda_moe_commit_stage_upload(
+        ctx: *mut c_void,
+        slot_idx: usize,
+        stage_idx: i32,
+        bytes: usize,
+    ) -> bool;
+
     fn oxide_cuda_moe_launch_async(
         ctx: *mut c_void,
         slot_indices: *const u32,
@@ -293,6 +313,93 @@ impl VramExpertPool {
         );
         self.vram_uploads += 1;
         self.vram_bytes_uploaded += blob.len() as u64;
+        Ok(slot)
+    }
+
+    /// Return the two CUDA-pinned staging buffers (ptr, capacity bytes) used for
+    /// zero-copy NVMe->GPU uploads. The pointers are valid for the pool lifetime.
+    pub fn stage_buffers(&self) -> Option<[(*mut u8, usize); 2]> {
+        let mut p0: *mut u8 = std::ptr::null_mut();
+        let mut p1: *mut u8 = std::ptr::null_mut();
+        let mut bytes: usize = 0;
+        let ok = unsafe {
+            oxide_cuda_moe_get_stage_buffers(self.ctx, &mut p0, &mut p1, &mut bytes)
+        };
+        if !ok || p0.is_null() || p1.is_null() || bytes == 0 {
+            None
+        } else {
+            Some([(p0, bytes), (p1, bytes)])
+        }
+    }
+
+    /// Acquire the next pinned staging buffer for a direct NVMe read.
+    /// Waits for any in-flight DMA that previously used this buffer.
+    /// Returns (stage_idx, ptr, capacity_bytes).
+    pub fn acquire_stage(&mut self) -> Result<(usize, *mut u8, usize)> {
+        let mut idx: i32 = 0;
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let ok = unsafe { oxide_cuda_moe_acquire_stage(self.ctx, &mut idx, &mut ptr) };
+        if !ok || ptr.is_null() || idx < 0 {
+            bail!("oxide_cuda_moe_acquire_stage failed");
+        }
+        Ok((idx as usize, ptr, self.slot_bytes))
+    }
+
+    /// Commit a staging buffer (filled by the caller, e.g. via io_uring read)
+    /// as an async H2D upload into a VRAM slot for `key`. Allocates/evicts a slot
+    /// like `upload_expert`, then launches cudaMemcpyAsync on the copy stream.
+    pub fn commit_stage_upload(
+        &mut self,
+        key: ExpertKey,
+        stage_idx: usize,
+        bytes: usize,
+        protected: &[ExpertKey],
+        initial_hits: u16,
+    ) -> Result<u32> {
+        if bytes > self.slot_bytes {
+            bail!("stage upload size {bytes} exceeds slot capacity {}", self.slot_bytes);
+        }
+
+        if let Some(entry) = self.entries.get_mut(&key) {
+            self.tick = self.tick.wrapping_add(1);
+            entry.last_used = self.tick;
+            return Ok(entry.slot);
+        }
+
+        let slot = if let Some(s) = self.free_slots.pop() {
+            s
+        } else {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(k, _)| !protected.contains(k))
+                .min_by_key(|(_, e)| (e.hits, e.last_used))
+                .map(|(k, _)| *k)
+                .ok_or_else(|| anyhow!("no evictable VRAM slot available"))?;
+            let evicted = self.entries.remove(&victim).expect("victim existed");
+            self.vram_evictions += 1;
+            evicted.slot
+        };
+
+        let ok = unsafe {
+            oxide_cuda_moe_commit_stage_upload(self.ctx, slot as usize, stage_idx as i32, bytes)
+        };
+        if !ok {
+            self.free_slots.push(slot);
+            bail!("oxide_cuda_moe_commit_stage_upload failed for slot {slot}");
+        }
+
+        self.tick = self.tick.wrapping_add(1);
+        self.entries.insert(
+            key,
+            VramEntry {
+                slot,
+                last_used: self.tick,
+                hits: initial_hits,
+            },
+        );
+        self.vram_uploads += 1;
+        self.vram_bytes_uploaded += bytes as u64;
         Ok(slot)
     }
 
@@ -1133,6 +1240,25 @@ impl VramExpertPool {
         &mut self,
         _key: ExpertKey,
         _blob: &[u8],
+        _protected: &[ExpertKey],
+        _initial_hits: u16,
+    ) -> Result<u32> {
+        bail!("oxide-flash was built without CUDA support; VRAM cache is unavailable")
+    }
+
+    pub fn stage_buffers(&self) -> Option<[(*mut u8, usize); 2]> {
+        None
+    }
+
+    pub fn acquire_stage(&mut self) -> Result<(usize, *mut u8, usize)> {
+        bail!("oxide-flash was built without CUDA support; VRAM cache is unavailable")
+    }
+
+    pub fn commit_stage_upload(
+        &mut self,
+        _key: ExpertKey,
+        _stage_idx: usize,
+        _bytes: usize,
         _protected: &[ExpertKey],
         _initial_hits: u16,
     ) -> Result<u32> {

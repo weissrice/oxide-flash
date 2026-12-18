@@ -69,6 +69,20 @@ fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
+/// Compute a TinyLFU admission/priority delta from router weight and layer depth.
+/// Shallower layers get a small multiplier (1.35x at layer 0 tapering to 1.0x at
+/// the deepest layer) so early-layer experts are preferentially retained in VRAM.
+pub fn compute_lfu_delta(weight: f32, layer: u32, total_layers: u32) -> u16 {
+    let base = ((weight.clamp(0.0, 1.0) * 16.0).round() as u16).max(1);
+    let shallow_mult = if total_layers > 1 {
+        let depth = (layer as f32) / ((total_layers - 1) as f32);
+        1.35 - 0.35 * depth.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    ((base as f32) * shallow_mult).round().max(1.0) as u16
+}
+
 #[allow(clippy::too_many_arguments)]
 fn forward_expert_with_buffers(
     blob: &[u8],
@@ -2019,6 +2033,8 @@ pub struct OxfLiveMoeBackend {
     /// cross-layer `io_uring` lookahead prefetch during decode.
     last_layer_experts: HashMap<u32, Vec<u32>>,
     inflight_prefetch: Option<InflightPrefetch>,
+    fixed_io_active: bool,
+    total_layers: u32,
     pub io_time: Duration,
     pub compute_time: Duration,
     pub bytes_read: u64,
@@ -2055,7 +2071,7 @@ impl OxfLiveMoeBackend {
     ) -> Result<Self> {
         let oxf = OxfFile::open_header(oxf_path)
             .with_context(|| format!("failed to open .oxf header {}", oxf_path.display()))?;
-        let reader = DirectUringReader::open(oxf_path)
+        let mut reader = DirectUringReader::open(oxf_path)
             .with_context(|| format!("failed to open .oxf for io_uring {}", oxf_path.display()))?;
         let mut geoms = HashMap::with_capacity(oxf.header.num_layers as usize);
         let first = oxf.header.first_layer;
@@ -2098,6 +2114,15 @@ impl OxfLiveMoeBackend {
         } else {
             None
         };
+        let fixed_io_active = if let Some(ref v) = vram {
+            if let Some(bufs) = v.stage_buffers() {
+                reader.register_fixed_buffers(&bufs)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         Ok(Self {
             oxf,
             reader,
@@ -2113,6 +2138,8 @@ impl OxfLiveMoeBackend {
             freq_routes: 0,
             last_layer_experts: HashMap::with_capacity(num_layers),
             inflight_prefetch: None,
+            fixed_io_active,
+            total_layers: model.info.block_count,
             io_time: Duration::ZERO,
             compute_time: Duration::ZERO,
             bytes_read: 0,
@@ -2141,6 +2168,11 @@ impl OxfLiveMoeBackend {
             self.max_inter,
         )?;
         let slots = pool.num_slots();
+        if !self.fixed_io_active {
+            if let Some(bufs) = pool.stage_buffers() {
+                self.fixed_io_active = self.reader.register_fixed_buffers(&bufs);
+            }
+        }
         self.vram = Some(pool);
         Ok(slots)
     }
@@ -2157,13 +2189,14 @@ impl OxfLiveMoeBackend {
     }
 
     #[inline]
-    fn record_freq(&mut self, key: ExpertKey) -> u16 {
+    fn record_freq(&mut self, key: ExpertKey, weight: f32) -> u16 {
+        let delta = compute_lfu_delta(weight, key.layer, self.total_layers);
         if let Some(idx) = self.freq_index(key) {
-            let v = self.expert_freq[idx].saturating_add(1);
+            let v = self.expert_freq[idx].saturating_add(delta);
             self.expert_freq[idx] = v;
             v
         } else {
-            1
+            delta
         }
     }
 
@@ -2469,16 +2502,6 @@ impl OxfLiveMoeBackend {
             } else {
                 selected_ids.extend_from_slice(orig_ids);
             }
-            for &id in &selected_ids {
-                if id >= 0 {
-                    self.record_freq(ExpertKey {
-                        layer,
-                        expert: id as u32,
-                    });
-                }
-            }
-            self.maybe_age_freq();
-
             let mut w_sum = 0.0f32;
             for &id in &selected_ids {
                 let p = if id >= 0 && (id as usize) < n_expert {
@@ -2495,6 +2518,18 @@ impl OxfLiveMoeBackend {
                     *w *= inv;
                 }
             }
+            for (&id, &w) in selected_ids.iter().zip(norm_weights.iter()) {
+                if id >= 0 {
+                    self.record_freq(
+                        ExpertKey {
+                            layer,
+                            expert: id as u32,
+                        },
+                        w,
+                    );
+                }
+            }
+            self.maybe_age_freq();
 
             let mut best_idx = 0usize;
             for (i, &w) in norm_weights.iter().enumerate() {
@@ -2842,16 +2877,6 @@ impl OxfLiveMoeBackend {
             } else {
                 selected_ids.extend_from_slice(orig_ids);
             }
-            for &id in &selected_ids {
-                if id >= 0 {
-                    self.record_freq(ExpertKey {
-                        layer,
-                        expert: id as u32,
-                    });
-                }
-            }
-            self.maybe_age_freq();
-
             let mut w_sum = 0.0f32;
             for &id in &selected_ids {
                 let p = if id >= 0 && (id as usize) < n_expert {
@@ -2868,6 +2893,18 @@ impl OxfLiveMoeBackend {
                     *w *= inv;
                 }
             }
+            for (&id, &w) in selected_ids.iter().zip(norm_weights.iter()) {
+                if id >= 0 {
+                    self.record_freq(
+                        ExpertKey {
+                            layer,
+                            expert: id as u32,
+                        },
+                        w,
+                    );
+                }
+            }
+            self.maybe_age_freq();
 
             let ids_tok = selected_ids.as_slice();
             let w_tok = norm_weights.as_slice();
@@ -2932,6 +2969,54 @@ impl OxfLiveMoeBackend {
                 let payload_len =
                     (slot.gate_len as usize) + (slot.up_len as usize) + (slot.down_len as usize);
                 let read_len = slot.padded_len as usize;
+
+                // Zero-copy NVMe -> io_uring ReadFixed -> CUDA pinned staging -> VRAM!
+                if self.fixed_io_active {
+                    let freq = self
+                        .freq_index(key)
+                        .map(|idx| self.expert_freq[idx])
+                        .unwrap_or(1);
+                    if let Some(ref mut vram) = self.vram {
+                        let promote = match vram.min_unprotected_hits(&active_keys) {
+                            None => true,
+                            Some(min_vram_hits) => freq > min_vram_hits.saturating_add(1),
+                        };
+                        if promote && read_len <= vram.slot_bytes() {
+                            if let Ok((stage_idx, stage_ptr, stage_cap)) = vram.acquire_stage() {
+                                if read_len <= stage_cap {
+                                    let io_t0 = Instant::now();
+                                    if self
+                                        .reader
+                                        .read_fixed_into(
+                                            stage_idx as u16,
+                                            stage_ptr,
+                                            slot.offset,
+                                            read_len,
+                                        )
+                                        .is_ok()
+                                    {
+                                        self.io_time += io_t0.elapsed();
+                                        self.bytes_read += read_len as u64;
+                                        self.sqes += 1;
+                                        if vram
+                                            .commit_stage_upload(
+                                                key,
+                                                stage_idx,
+                                                payload_len,
+                                                &active_keys,
+                                                freq,
+                                            )
+                                            .is_ok()
+                                        {
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let buf = self.cache.checkout_slot(read_len)?;
                 staged.push((key, buf, payload_len, slot.offset, read_len));
             }
@@ -3130,5 +3215,21 @@ mod m15_tests {
         // Additive with explicit beta
         let eb_combo = OxfLiveMoeBackend::effective_beta(&p256, &ids256, 0.005, 0.5);
         assert!((eb_combo - 0.015).abs() < 1e-6, "got {eb_combo}");
+    }
+
+    #[test]
+    fn router_weighted_shallow_lfu_prioritizes_dominant_and_early_experts() {
+        let low_w = compute_lfu_delta(0.04, 10, 40);
+        let high_w = compute_lfu_delta(0.45, 10, 40);
+        assert!(low_w >= 1);
+        assert!(high_w > low_w, "expected high_w={high_w} > low_w={low_w}");
+
+        let shallow = compute_lfu_delta(0.25, 0, 40);
+        let deep = compute_lfu_delta(0.25, 39, 40);
+        assert!(
+            shallow > deep,
+            "expected shallow={shallow} > deep={deep}"
+        );
+        assert_eq!(compute_lfu_delta(0.0, 39, 40), 1);
     }
 }

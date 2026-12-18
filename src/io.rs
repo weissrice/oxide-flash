@@ -129,6 +129,8 @@ pub struct DirectUringReader {
     pending_lens: Vec<Option<usize>>,
     pending: usize,
     pub direct_io: bool,
+    fixed_buffers_registered: bool,
+    fixed_buf_lens: Vec<usize>,
 }
 
 #[cfg(target_os = "linux")]
@@ -167,6 +169,8 @@ impl DirectUringReader {
             pending_lens: Vec::with_capacity(RING_DEPTH as usize),
             pending: 0,
             direct_io,
+            fixed_buffers_registered: false,
+            fixed_buf_lens: Vec::new(),
         })
     }
 
@@ -174,6 +178,110 @@ impl DirectUringReader {
     #[allow(dead_code)]
     pub fn pending_direct_reads(&self) -> usize {
         self.pending
+    }
+
+    /// Register caller-owned buffers as fixed io_uring buffers for `ReadFixed`.
+    /// Returns `true` on success; on failure (e.g. ENOMEM from low `ulimit -l`)
+    /// returns `false` and leaves the reader usable with normal `Read`.
+    pub fn register_fixed_buffers(&mut self, bufs: &[(*mut u8, usize)]) -> bool {
+        if bufs.is_empty() {
+            return false;
+        }
+        let mut iovecs: Vec<libc::iovec> = Vec::with_capacity(bufs.len());
+        let mut lens: Vec<usize> = Vec::with_capacity(bufs.len());
+        for &(ptr, len) in bufs {
+            if ptr.is_null() || len == 0 {
+                return false;
+            }
+            iovecs.push(libc::iovec {
+                iov_base: ptr as *mut libc::c_void,
+                iov_len: len,
+            });
+            lens.push(len);
+        }
+        // SAFETY: iovecs point to caller-owned buffers that remain valid for the
+        // lifetime of this reader (or until buffers are unregistered on drop).
+        let ok = unsafe { self.ring.submitter().register_buffers(&iovecs) }.is_ok();
+        if ok {
+            self.fixed_buffers_registered = true;
+            self.fixed_buf_lens = lens;
+        }
+        ok
+    }
+
+    pub fn has_fixed_buffers(&self) -> bool {
+        self.fixed_buffers_registered
+    }
+
+    /// Read `len` bytes at `offset` into a previously registered fixed buffer.
+    /// Uses `ReadFixed` when fixed buffers are registered; falls back to a normal
+    /// `Read` otherwise. Blocks until the completion is reaped.
+    pub fn read_fixed_into(
+        &mut self,
+        buf_index: u16,
+        dst: *mut u8,
+        offset: u64,
+        len: usize,
+    ) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        if dst.is_null() {
+            bail!("read_fixed_into: dst is null");
+        }
+        if offset.checked_add(len as u64).is_none() || offset + (len as u64) > self.file_size {
+            bail!(
+                "read_fixed_into [{}..{}) exceeds file size {}",
+                offset,
+                offset + len as u64,
+                self.file_size
+            );
+        }
+
+        let use_fixed = self.fixed_buffers_registered
+            && (buf_index as usize) < self.fixed_buf_lens.len()
+            && len <= self.fixed_buf_lens[buf_index as usize];
+
+        if use_fixed {
+            let sqe = opcode::ReadFixed::new(types::Fd(self.fd), dst, len as u32, buf_index)
+                .offset(offset)
+                .build()
+                .user_data(0xFFFF_FFFF_FFFF_FF00u64 | buf_index as u64);
+            unsafe {
+                self.ring
+                    .submission()
+                    .push(&sqe)
+                    .map_err(|e| anyhow!("failed to push ReadFixed SQE: {e:?}"))?;
+            }
+        } else {
+            let sqe = opcode::Read::new(types::Fd(self.fd), dst, len as u32)
+                .offset(offset)
+                .build()
+                .user_data(0xFFFF_FFFF_FFFF_FE00u64);
+            unsafe {
+                self.ring
+                    .submission()
+                    .push(&sqe)
+                    .map_err(|e| anyhow!("failed to push Read SQE: {e:?}"))?;
+            }
+        }
+
+        self.ring.submit_and_wait(1).context("io_uring submit_and_wait failed")?;
+        let cqe = loop {
+            if let Some(cqe) = self.ring.completion().next() {
+                break cqe;
+            }
+            self.ring.submit_and_wait(1).context("io_uring submit_and_wait failed")?;
+        };
+        let res = cqe.result();
+        if res < 0 {
+            return Err(std::io::Error::from_raw_os_error(-res))
+                .with_context(|| format!("io_uring read_fixed_into failed with errno {}", -res));
+        }
+        if res as usize != len {
+            bail!("short io_uring read_fixed_into: expected {} bytes, got {}", len, res);
+        }
+        Ok(())
     }
 
     /// Submit up to the ring capacity of zero-copy `O_DIRECT` reads directly
@@ -439,6 +547,8 @@ pub struct DirectUringReader {
     pending: Vec<(u64, usize, *mut u8)>,
     file_size: u64,
     pub direct_io: bool,
+    fixed_buffers_registered: bool,
+    fixed_buf_lens: Vec<usize>,
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -479,6 +589,8 @@ impl DirectUringReader {
             pending: Vec::with_capacity(RING_DEPTH as usize),
             file_size: st.st_size.max(0) as u64,
             direct_io,
+            fixed_buffers_registered: false,
+            fixed_buf_lens: Vec::new(),
         })
     }
 
@@ -486,6 +598,70 @@ impl DirectUringReader {
     #[allow(dead_code)]
     pub fn pending_direct_reads(&self) -> usize {
         self.pending.len()
+    }
+
+    /// No io_uring on this platform; fixed-buffer registration is unsupported.
+    pub fn register_fixed_buffers(&mut self, _bufs: &[(*mut u8, usize)]) -> bool {
+        self.fixed_buffers_registered = false;
+        self.fixed_buf_lens.clear();
+        false
+    }
+
+    pub fn has_fixed_buffers(&self) -> bool {
+        self.fixed_buffers_registered
+    }
+
+    /// Fallback positioned read (no io_uring ReadFixed on this platform).
+    pub fn read_fixed_into(
+        &mut self,
+        _buf_index: u16,
+        dst: *mut u8,
+        offset: u64,
+        len: usize,
+    ) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        if dst.is_null() {
+            bail!("read_fixed_into: dst is null");
+        }
+        if offset.checked_add(len as u64).is_none() || offset + (len as u64) > self.file_size {
+            bail!(
+                "read_fixed_into [{}..{}) exceeds file size {}",
+                offset,
+                offset + len as u64,
+                self.file_size
+            );
+        }
+        let mut done = 0usize;
+        while done < len {
+            let ret = unsafe {
+                libc::pread(
+                    self.fd,
+                    dst.add(done).cast::<libc::c_void>(),
+                    len - done,
+                    (offset + done as u64) as libc::off_t,
+                )
+            };
+            if ret < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err)
+                    .with_context(|| format!("pread failed at offset {}", offset + done as u64));
+            }
+            if ret == 0 {
+                bail!(
+                    "short pread: expected {} bytes, got {} at offset {}",
+                    len,
+                    done,
+                    offset
+                );
+            }
+            done += ret as usize;
+        }
+        Ok(())
     }
 
     /// Queue up to the ring capacity of positioned reads into caller-owned
@@ -786,6 +962,54 @@ mod tests {
                 assert_eq!(buf.as_ptr() as usize, addrs[i], "buffer pointer changed");
                 assert_eq!(&buf.as_slice()[..], &data[i * ALIGN..(i + 1) * ALIGN]);
             }
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_file(&path);
+        result
+    }
+
+    #[test]
+    fn register_fixed_buffers_and_read_fixed_into_roundtrip() -> Result<()> {
+        let data: Vec<u8> = (0..(2 * ALIGN)).map(|v| ((v * 7) % 251) as u8).collect();
+        let path = std::env::temp_dir().join(format!(
+            "oxide-flash-fixed-read-test-{}.bin",
+            std::process::id()
+        ));
+        {
+            let mut f = std::fs::File::create(&path)?;
+            f.write_all(&data)?;
+            f.sync_all()?;
+        }
+
+        let result = (|| -> Result<()> {
+            let mut reader = DirectUringReader::open(&path)?;
+            let mut bufs: Vec<AlignedBuf> = (0..2)
+                .map(|_| AlignedBuf::new(ALIGN))
+                .collect::<Result<Vec<_>>>()?;
+
+            let reg: Vec<(*mut u8, usize)> = bufs
+                .iter_mut()
+                .map(|b| (b.as_mut_ptr(), b.capacity()))
+                .collect();
+            let registered = reader.register_fixed_buffers(&reg);
+            // May succeed (Linux io_uring) or gracefully fall back (non-Linux / ENOMEM).
+            assert_eq!(reader.has_fixed_buffers(), registered);
+
+            // Read first page into buf 0.
+            let ptr0 = bufs[0].as_mut_ptr();
+            reader.read_fixed_into(0, ptr0, 0, ALIGN)?;
+            assert_eq!(&bufs[0].as_slice()[..ALIGN], &data[0..ALIGN]);
+
+            // Read second page into buf 1.
+            let ptr1 = bufs[1].as_mut_ptr();
+            reader.read_fixed_into(1, ptr1, ALIGN as u64, ALIGN)?;
+            assert_eq!(&bufs[1].as_slice()[..ALIGN], &data[ALIGN..2 * ALIGN]);
+
+            // Out-of-bounds read should fail cleanly.
+            let oob = reader.read_fixed_into(0, ptr0, (3 * ALIGN) as u64, ALIGN);
+            assert!(oob.is_err());
+
             Ok(())
         })();
 

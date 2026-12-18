@@ -2241,12 +2241,14 @@ OxideCudaMoeCtx* oxide_cuda_moe_create(
     ok = ok && (cudaHostAlloc(&ctx->h_weights, MAX_EXPERTS_K * sizeof(float), cudaHostAllocDefault) == cudaSuccess);
     ok = ok && (cudaHostAlloc(&ctx->h_batch_meta, sizeof(OxideBatchMeta), cudaHostAllocDefault) == cudaSuccess);
 
-    // Two write-combined pinned staging buffers let the copy stream fill the
-    // next slot while compute consumes the previous one.
+    // Two page-locked default pinned staging buffers let the copy stream fill
+    // the next slot while compute consumes the previous one. cudaHostAllocDefault
+    // makes them DMA-coherent for both NVMe O_DIRECT writes and PCIe H2D DMA,
+    // so io_uring fixed-buffer reads can land directly in h_stage with no memcpy.
     const size_t slot_bytes = ctx->slot_stride;
     for (int i = 0; i < 2; ++i) {
         if (cudaHostAlloc(reinterpret_cast<void**>(&ctx->h_stage[i]), slot_bytes,
-                          cudaHostAllocWriteCombined) != cudaSuccess) {
+                          cudaHostAllocDefault) != cudaSuccess) {
             ok = ok && (cudaMallocHost(reinterpret_cast<void**>(&ctx->h_stage[i]), slot_bytes) == cudaSuccess);
         }
     }
@@ -2331,6 +2333,60 @@ bool oxide_cuda_moe_upload_slot(
     }
     ctx->stage_armed[idx] = true;
     ctx->upload_pending = true;
+    return true;
+}
+
+bool oxide_cuda_moe_get_stage_buffers(
+    OxideCudaMoeCtx* ctx,
+    uint8_t** ptr0,
+    uint8_t** ptr1,
+    size_t* buf_bytes
+) {
+    if (!ctx || !ptr0 || !ptr1 || !buf_bytes) return false;
+    if (!ctx->h_stage[0] || !ctx->h_stage[1]) return false;
+    *ptr0 = ctx->h_stage[0];
+    *ptr1 = ctx->h_stage[1];
+    *buf_bytes = ctx->slot_stride;
+    return true;
+}
+
+bool oxide_cuda_moe_acquire_stage(
+    OxideCudaMoeCtx* ctx,
+    int* out_idx,
+    uint8_t** out_ptr
+) {
+    if (!ctx || !out_idx || !out_ptr) return false;
+    const int idx = ctx->stage_idx;
+    if (ctx->stage_armed[idx] && cudaEventSynchronize(ctx->stage_done[idx]) != cudaSuccess) {
+        return false;
+    }
+    *out_idx = idx;
+    *out_ptr = ctx->h_stage[idx];
+    return (*out_ptr != nullptr);
+}
+
+bool oxide_cuda_moe_commit_stage_upload(
+    OxideCudaMoeCtx* ctx,
+    size_t slot_idx,
+    int stage_idx,
+    size_t bytes
+) {
+    if (!ctx || slot_idx >= ctx->num_slots || bytes > ctx->slot_stride) return false;
+    if (stage_idx < 0 || stage_idx > 1) return false;
+    if (!ctx->h_stage[stage_idx]) return false;
+    uint8_t* dst = ctx->d_slab + slot_idx * ctx->slot_stride;
+    if (cudaMemcpyAsync(dst, ctx->h_stage[stage_idx], bytes, cudaMemcpyHostToDevice,
+                        ctx->copy_stream) != cudaSuccess) {
+        return false;
+    }
+    if (cudaEventRecord(ctx->stage_done[stage_idx], ctx->copy_stream) != cudaSuccess ||
+        cudaEventRecord(ctx->upload_done, ctx->copy_stream) != cudaSuccess) {
+        return false;
+    }
+    ctx->stage_armed[stage_idx] = true;
+    ctx->upload_pending = true;
+    // Advance ring so the next acquire picks the other buffer.
+    ctx->stage_idx = stage_idx ^ 1;
     return true;
 }
 
