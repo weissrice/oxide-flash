@@ -96,6 +96,16 @@ extern "C" {
         stats: *mut OxideGenStats,
     ) -> i32;
 
+    fn oxide_engine_set_prompt_lookup(eng: *mut OxideEngine, max_drafts: i32);
+
+    #[cfg(test)]
+    fn oxide_prompt_lookup_draft(
+        history: *const i32,
+        len: i32,
+        max_draft: i32,
+        out_drafts: *mut i32,
+    ) -> i32;
+
     fn oxide_engine_destroy(eng: *mut OxideEngine);
 }
 
@@ -666,6 +676,7 @@ pub struct InferenceParams {
     pub vram_cache_mb: VramCacheBudget,
     pub prewarm_profile: Option<PathBuf>,
     pub mtp_drafts: i32,
+    pub prompt_lookup: i32,
     pub lora: Option<PathBuf>,
     pub kv_type: String,
 }
@@ -689,6 +700,7 @@ pub struct RunParams {
     pub vram_cache_mb: VramCacheBudget,
     pub prewarm_profile: Option<PathBuf>,
     pub mtp_drafts: i32,
+    pub prompt_lookup: i32,
     pub lora: Option<PathBuf>,
     pub kv_type: String,
 }
@@ -712,6 +724,7 @@ impl RunParams {
             vram_cache_mb: params.vram_cache_mb,
             prewarm_profile: params.prewarm_profile.clone(),
             mtp_drafts: params.mtp_drafts,
+            prompt_lookup: params.prompt_lookup,
             lora: params.lora.clone(),
             kv_type: params.kv_type.clone(),
         }
@@ -1001,6 +1014,11 @@ impl LoadedEngine {
         };
         if engine.is_null() {
             bail!("failed to initialize llama engine for {}", path.display());
+        }
+        if params.prompt_lookup > 0 {
+            unsafe {
+                oxide_engine_set_prompt_lookup(engine, params.prompt_lookup);
+            }
         }
 
         // Allocate Tier-1 VRAM expert cache AFTER the base model + KV cache + LoRA
@@ -1530,5 +1548,34 @@ mod tests {
         assert_eq!(ctrl.profiler.token_count(), 1);
         assert_eq!(ctrl.profiler.pair_count(0, 0, 1), 1);
         assert_eq!(ctrl.profiler.expert_activation_count(0, 1), 1);
+    }
+
+    #[test]
+    fn prompt_lookup_ngram_drafter_matches_longest_suffix() {
+        // History has "10, 20, 30, 40, 50, 60" earlier, and ends with "10, 20, 30"
+        let history = [1, 10, 20, 30, 40, 50, 60, 2, 3, 10, 20, 30];
+        let mut drafts = [0i32; 4];
+        let n = unsafe {
+            oxide_prompt_lookup_draft(
+                history.as_ptr(),
+                history.len() as i32,
+                3,
+                drafts.as_mut_ptr(),
+            )
+        };
+        assert_eq!(n, 3);
+        assert_eq!(&drafts[..3], &[40, 50, 60]);
+
+        // No match -> returns 0 cleanly
+        let no_match = [1, 2, 3, 4, 5, 6];
+        let n0 = unsafe {
+            oxide_prompt_lookup_draft(
+                no_match.as_ptr(),
+                no_match.len() as i32,
+                3,
+                drafts.as_mut_ptr(),
+            )
+        };
+        assert_eq!(n0, 0);
     }
 }

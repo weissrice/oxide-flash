@@ -109,6 +109,9 @@ enum Commands {
         /// Native MTP speculative drafting depth (0 = off, 1..4 = draft N tokens via NextN layer)
         #[arg(long, default_value_t = 0)]
         mtp_drafts: i32,
+        /// Zero-VRAM prompt-lookup (n-gram) speculative drafting depth (0 = off, 1..8)
+        #[arg(long, default_value_t = 0)]
+        prompt_lookup: i32,
         /// Path to a GGUF LoRA adapter to apply with scale 1.0
         #[arg(long, value_name = "PATH")]
         lora: Option<PathBuf>,
@@ -168,6 +171,9 @@ enum Commands {
         /// Native MTP speculative drafting depth (0 = off, 1..4 = draft N tokens via NextN layer)
         #[arg(long, default_value_t = 0)]
         mtp_drafts: i32,
+        /// Zero-VRAM prompt-lookup (n-gram) speculative drafting depth (0 = off, 1..8)
+        #[arg(long, default_value_t = 0)]
+        prompt_lookup: i32,
     },
     /// Pack routed experts into a page-aligned .oxf file
     Pack {
@@ -393,6 +399,7 @@ fn main() -> Result<()> {
             vram_cache_mb,
             prewarm_profile,
             mtp_drafts,
+            prompt_lookup,
             lora,
             kv_type,
         } => {
@@ -416,6 +423,7 @@ fn main() -> Result<()> {
                 vram_cache_mb,
                 prewarm_profile,
                 mtp_drafts,
+                prompt_lookup,
                 lora,
                 kv_type,
             };
@@ -439,6 +447,7 @@ fn main() -> Result<()> {
             cpu_layers,
             kv_type,
             mtp_drafts,
+            prompt_lookup,
         } => {
             let oxf = resolve_or_auto_pack_oxf(&model, oxf, !no_auto_pack)?;
             let run_params = engine::RunParams {
@@ -458,6 +467,7 @@ fn main() -> Result<()> {
                 vram_cache_mb,
                 prewarm_profile,
                 mtp_drafts,
+                prompt_lookup,
                 lora,
                 kv_type,
             };
