@@ -2903,6 +2903,332 @@ unsafe fn vec_dot_iq4_xs_f32_neon(row_bytes: &[u8], x: &[f32]) -> f32 {
     sum
 }
 
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn vec_dot_q2_k_f32_neon(row_bytes: &[u8], x: &[f32]) -> f32 {
+    let nb = row_bytes.len() / BLOCK_Q2_K_BYTES;
+    let mut sum = 0.0f32;
+    let mut qbuf = [0u8; 16];
+    for b in 0..nb {
+        let block = &row_bytes[b * BLOCK_Q2_K_BYTES..(b + 1) * BLOCK_Q2_K_BYTES];
+        let xb = &x[b * QK_K..(b + 1) * QK_K];
+        let scales = &block[0..16];
+        let qs = &block[16..80];
+        let d = load_f16(&block[80..82]);
+        let min = load_f16(&block[82..84]);
+
+        let mut is = 0usize;
+        let mut qoff = 0usize;
+        let mut o = 0usize;
+        for _half in 0..2usize {
+            let mut shift = 0u32;
+            for _j in 0..4usize {
+                let sc = scales[is];
+                is += 1;
+                let dl = d * (sc & 0x0f) as f32;
+                let ml = min * (sc >> 4) as f32;
+                for l in 0..16usize {
+                    qbuf[l] = (qs[qoff + l] >> shift) & 3;
+                }
+                let (dot0, xs0) = neon_dot_u8x16_f32(qbuf.as_ptr(), xb.as_ptr().add(o));
+                sum += dl * dot0 - ml * xs0;
+
+                let sc = scales[is];
+                is += 1;
+                let dl = d * (sc & 0x0f) as f32;
+                let ml = min * (sc >> 4) as f32;
+                for l in 0..16usize {
+                    qbuf[l] = (qs[qoff + 16 + l] >> shift) & 3;
+                }
+                let (dot1, xs1) = neon_dot_u8x16_f32(qbuf.as_ptr(), xb.as_ptr().add(o + 16));
+                sum += dl * dot1 - ml * xs1;
+
+                o += 32;
+                shift += 2;
+            }
+            qoff += 32;
+        }
+    }
+    sum
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn vec_dot_q3_k_f32_neon(row_bytes: &[u8], x: &[f32]) -> f32 {
+    let nb = row_bytes.len() / BLOCK_Q3_K_BYTES;
+    let mut sum = 0.0f32;
+    let mut qbuf = [0i8; 16];
+    for b in 0..nb {
+        let block = &row_bytes[b * BLOCK_Q3_K_BYTES..(b + 1) * BLOCK_Q3_K_BYTES];
+        let xb = &x[b * QK_K..(b + 1) * QK_K];
+        let d_all = load_f16(&block[108..110]);
+        let hm = &block[0..32];
+        let q = &block[32..96];
+        let scales = q3_k_scales(block);
+
+        let mut is = 0usize;
+        let mut o = 0usize;
+        let mut m = 1u8;
+        for half in 0..2usize {
+            let mut shift = 0u32;
+            for _j in 0..4usize {
+                let dl = d_all * (scales[is] as i32 - 32) as f32;
+                is += 1;
+                for l in 0..16usize {
+                    let qv = ((q[half * 32 + l] >> shift) & 3) as i8;
+                    qbuf[l] = if hm[l] & m != 0 { qv } else { qv - 4 };
+                }
+                sum += dl * neon_dot_i8x16_f32(qbuf.as_ptr(), xb.as_ptr().add(o));
+                o += 16;
+
+                let dl = d_all * (scales[is] as i32 - 32) as f32;
+                is += 1;
+                for l in 0..16usize {
+                    let qv = ((q[half * 32 + l + 16] >> shift) & 3) as i8;
+                    qbuf[l] = if hm[l + 16] & m != 0 { qv } else { qv - 4 };
+                }
+                sum += dl * neon_dot_i8x16_f32(qbuf.as_ptr(), xb.as_ptr().add(o));
+                o += 16;
+
+                shift += 2;
+                m <<= 1;
+            }
+        }
+    }
+    sum
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn vec_dot_q5_k_f32_neon(row_bytes: &[u8], x: &[f32]) -> f32 {
+    let nb = row_bytes.len() / BLOCK_Q5_K_BYTES;
+    let mut sum = 0.0f32;
+    let mut lo_buf = [0u8; 32];
+    let mut hi_buf = [0u8; 32];
+    for b in 0..nb {
+        let block = &row_bytes[b * BLOCK_Q5_K_BYTES..(b + 1) * BLOCK_Q5_K_BYTES];
+        let xb = &x[b * QK_K..(b + 1) * QK_K];
+        let d = load_f16(&block[0..2]);
+        let min = load_f16(&block[2..4]);
+        let scales = &block[4..16];
+        let qh = &block[16..48];
+        let qs = &block[48..176];
+
+        let mut qoff = 0usize;
+        let mut is = 0usize;
+        let mut o = 0usize;
+        for chunk in 0..4usize {
+            let (sc1, m1) = get_scale_min_k4(is, scales);
+            let d1 = d * sc1 as f32;
+            let min1 = min * m1 as f32;
+            let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+            let d2 = d * sc2 as f32;
+            let min2 = min * m2 as f32;
+
+            let bit1 = 1u8 << (2 * chunk);
+            let bit2 = 1u8 << (2 * chunk + 1);
+            for l in 0..32usize {
+                let q = qs[qoff + l];
+                lo_buf[l] = (q & 0x0f) + if qh[l] & bit1 != 0 { 16 } else { 0 };
+                hi_buf[l] = (q >> 4) + if qh[l] & bit2 != 0 { 16 } else { 0 };
+            }
+            let (dot0, xs0) = neon_dot_u8x16_f32(lo_buf.as_ptr(), xb.as_ptr().add(o));
+            let (dot1, xs1) = neon_dot_u8x16_f32(lo_buf.as_ptr().add(16), xb.as_ptr().add(o + 16));
+            sum += d1 * (dot0 + dot1) - min1 * (xs0 + xs1);
+
+            let (dot2, xs2) = neon_dot_u8x16_f32(hi_buf.as_ptr(), xb.as_ptr().add(o + 32));
+            let (dot3, xs3) = neon_dot_u8x16_f32(hi_buf.as_ptr().add(16), xb.as_ptr().add(o + 48));
+            sum += d2 * (dot2 + dot3) - min2 * (xs2 + xs3);
+
+            qoff += 32;
+            o += 64;
+            is += 2;
+        }
+    }
+    sum
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn vec_dot_q6_k_f32_neon(row_bytes: &[u8], x: &[f32]) -> f32 {
+    let nb = row_bytes.len() / BLOCK_Q6_K_BYTES;
+    let mut sum = 0.0f32;
+    let mut q1_buf = [0i8; 32];
+    let mut q2_buf = [0i8; 32];
+    let mut q3_buf = [0i8; 32];
+    let mut q4_buf = [0i8; 32];
+    for b in 0..nb {
+        let block = &row_bytes[b * BLOCK_Q6_K_BYTES..(b + 1) * BLOCK_Q6_K_BYTES];
+        let xb = &x[b * QK_K..(b + 1) * QK_K];
+        let d = load_f16(&block[208..210]);
+        let ql = &block[0..128];
+        let qh = &block[128..192];
+        let sc = &block[192..208];
+
+        let mut o = 0usize;
+        let mut ql_off = 0usize;
+        let mut qh_off = 0usize;
+        let mut sc_off = 0usize;
+        for _half in 0..2usize {
+            for l in 0..32usize {
+                let qh_b = qh[qh_off + l];
+                let ql0 = ql[ql_off + l];
+                let ql1 = ql[ql_off + l + 32];
+                q1_buf[l] = (((ql0 & 0x0f) | ((qh_b & 3) << 4)) as i8).wrapping_sub(32);
+                q2_buf[l] = (((ql1 & 0x0f) | (((qh_b >> 2) & 3) << 4)) as i8).wrapping_sub(32);
+                q3_buf[l] = (((ql0 >> 4) | (((qh_b >> 4) & 3) << 4)) as i8).wrapping_sub(32);
+                q4_buf[l] = (((ql1 >> 4) | (((qh_b >> 6) & 3) << 4)) as i8).wrapping_sub(32);
+            }
+            for is in 0..2usize {
+                let off16 = is * 16;
+                sum += d * (sc[sc_off + is] as i8) as f32
+                    * neon_dot_i8x16_f32(q1_buf.as_ptr().add(off16), xb.as_ptr().add(o + off16));
+                sum += d * (sc[sc_off + is + 2] as i8) as f32
+                    * neon_dot_i8x16_f32(q2_buf.as_ptr().add(off16), xb.as_ptr().add(o + 32 + off16));
+                sum += d * (sc[sc_off + is + 4] as i8) as f32
+                    * neon_dot_i8x16_f32(q3_buf.as_ptr().add(off16), xb.as_ptr().add(o + 64 + off16));
+                sum += d * (sc[sc_off + is + 6] as i8) as f32
+                    * neon_dot_i8x16_f32(q4_buf.as_ptr().add(off16), xb.as_ptr().add(o + 96 + off16));
+            }
+            o += 128;
+            ql_off += 64;
+            qh_off += 32;
+            sc_off += 8;
+        }
+    }
+    sum
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn vec_dot_iq3_s_f32_neon(row_bytes: &[u8], x: &[f32]) -> f32 {
+    let nb = row_bytes.len() / BLOCK_IQ3_S_BYTES;
+    let mut sum = 0.0f32;
+    let mut vals = [0i8; 32];
+    for b in 0..nb {
+        let block = &row_bytes[b * BLOCK_IQ3_S_BYTES..(b + 1) * BLOCK_IQ3_S_BYTES];
+        let xb = &x[b * QK_K..(b + 1) * QK_K];
+        let d = load_f16(&block[0..2]);
+        let qs = &block[2..66];
+        let qh = &block[66..74];
+        let signs = &block[74..106];
+        let scales = &block[106..110];
+
+        let mut qs_off = 0usize;
+        let mut qh_off = 0usize;
+        let mut signs_off = 0usize;
+        let mut o = 0usize;
+
+        for ib32 in (0..8usize).step_by(2) {
+            let sc = scales[ib32 / 2];
+            let db1 = d * (1 + 2 * (sc & 0x0f) as i32) as f32;
+            let db2 = d * (1 + 2 * (sc >> 4) as i32) as f32;
+
+            for &(db, qh_byte) in &[(db1, qh[qh_off] as usize), (db2, qh[qh_off + 1] as usize)] {
+                for l in 0..4usize {
+                    let idx1 = qs[qs_off + 2 * l] as usize | ((qh_byte << (8 - 2 * l)) & 256);
+                    let idx2 = qs[qs_off + 2 * l + 1] as usize | ((qh_byte << (7 - 2 * l)) & 256);
+                    let g1 = IQ3S_GRID[idx1];
+                    let g2 = IQ3S_GRID[idx2];
+                    let sign = signs[signs_off + l];
+                    for j in 0..4usize {
+                        let v1 = ((g1 >> (8 * j)) & 0xff) as i8;
+                        let v2 = ((g2 >> (8 * j)) & 0xff) as i8;
+                        vals[8 * l + j] = if sign & (1u8 << j) != 0 { -v1 } else { v1 };
+                        vals[8 * l + j + 4] = if sign & (1u8 << (j + 4)) != 0 { -v2 } else { v2 };
+                    }
+                }
+                let dot0 = neon_dot_i8x16_f32(vals.as_ptr(), xb.as_ptr().add(o));
+                let dot1 = neon_dot_i8x16_f32(vals.as_ptr().add(16), xb.as_ptr().add(o + 16));
+                sum += db * (dot0 + dot1);
+                o += 32;
+                qs_off += 8;
+                signs_off += 4;
+            }
+            qh_off += 2;
+        }
+    }
+    sum
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn vec_dot_iq3_xxs_f32_neon(row_bytes: &[u8], x: &[f32]) -> f32 {
+    let nb = row_bytes.len() / BLOCK_IQ3_XXS_BYTES;
+    let mut sum = 0.0f32;
+    let mut vals = [0i8; 32];
+    for b in 0..nb {
+        let block = &row_bytes[b * BLOCK_IQ3_XXS_BYTES..(b + 1) * BLOCK_IQ3_XXS_BYTES];
+        let xb = &x[b * QK_K..(b + 1) * QK_K];
+        let d = load_f16(&block[0..2]);
+        let qs = &block[2..98];
+        let scales_and_signs = &block[66..98];
+
+        for ib32 in 0..8usize {
+            let aux32 = u32::from_le_bytes([
+                scales_and_signs[4 * ib32],
+                scales_and_signs[4 * ib32 + 1],
+                scales_and_signs[4 * ib32 + 2],
+                scales_and_signs[4 * ib32 + 3],
+            ]);
+            let db = d * (0.5 + (aux32 >> 28) as f32) * 0.5;
+            let qs_off = 8 * ib32;
+            let out_off = 32 * ib32;
+            for l in 0..4usize {
+                let signs = KSIGNS_IQ2XS[((aux32 >> (7 * l)) & 127) as usize];
+                let g1 = IQ3XXS_GRID[qs[qs_off + 2 * l] as usize];
+                let g2 = IQ3XXS_GRID[qs[qs_off + 2 * l + 1] as usize];
+                for j in 0..4usize {
+                    let v1 = ((g1 >> (8 * j)) & 0xff) as i8;
+                    let v2 = ((g2 >> (8 * j)) & 0xff) as i8;
+                    vals[8 * l + j] = if signs & (1u8 << j) != 0 { -v1 } else { v1 };
+                    vals[8 * l + j + 4] = if signs & (1u8 << (j + 4)) != 0 { -v2 } else { v2 };
+                }
+            }
+            let dot0 = neon_dot_i8x16_f32(vals.as_ptr(), xb.as_ptr().add(out_off));
+            let dot1 = neon_dot_i8x16_f32(vals.as_ptr().add(16), xb.as_ptr().add(out_off + 16));
+            sum += db * (dot0 + dot1);
+        }
+    }
+    sum
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn vec_dot_iq2_s_f32_neon(row_bytes: &[u8], x: &[f32]) -> f32 {
+    let nb = row_bytes.len() / BLOCK_IQ2_S_BYTES;
+    let mut sum = 0.0f32;
+    let mut vals = [0i8; 32];
+    for b in 0..nb {
+        let block = &row_bytes[b * BLOCK_IQ2_S_BYTES..(b + 1) * BLOCK_IQ2_S_BYTES];
+        let xb = &x[b * QK_K..(b + 1) * QK_K];
+        let d = load_f16(&block[0..2]);
+        let qs = &block[2..66];
+        let qh = &block[66..74];
+        let scales = &block[74..82];
+
+        for ib32 in 0..8usize {
+            let sc = scales[ib32];
+            let db0 = d * (0.5 + (sc & 0x0f) as f32) * 0.25;
+            let db1 = d * (0.5 + (sc >> 4) as f32) * 0.25;
+            let out_off = 32 * ib32;
+            for l in 0..4usize {
+                let idx = qs[4 * ib32 + l] as usize
+                    | (((qh[ib32] as usize) << (8 - 2 * l)) & 0x300);
+                let grid = IQ2S_GRID[idx];
+                let signs = qs[32 + 4 * ib32 + l];
+                for j in 0..8usize {
+                    let v = ((grid >> (8 * j)) & 0xff) as i8;
+                    vals[8 * l + j] = if signs & (1u8 << j) != 0 { -v } else { v };
+                }
+            }
+            sum += db0 * neon_dot_i8x16_f32(vals.as_ptr(), xb.as_ptr().add(out_off));
+            sum += db1 * neon_dot_i8x16_f32(vals.as_ptr().add(16), xb.as_ptr().add(out_off + 16));
+        }
+    }
+    sum
+}
+
 pub fn vec_dot_q4_k_f32(row_bytes: &[u8], x: &[f32]) -> f32 {
     assert_eq!(row_bytes.len() % BLOCK_Q4_K_BYTES, 0);
     let nb = row_bytes.len() / BLOCK_Q4_K_BYTES;
@@ -2931,6 +3257,11 @@ pub fn vec_dot_q2_k_f32(row_bytes: &[u8], x: &[f32]) -> f32 {
             return unsafe { vec_dot_q2_k_f32_avx2(row_bytes, x) };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return unsafe { vec_dot_q2_k_f32_neon(row_bytes, x) };
+    }
+    #[allow(unreachable_code)]
     vec_dot_q2_k_f32_scalar(row_bytes, x)
 }
 
@@ -2962,6 +3293,11 @@ pub fn vec_dot_iq3_xxs_f32(row_bytes: &[u8], x: &[f32]) -> f32 {
             return unsafe { vec_dot_iq3_xxs_f32_avx2(row_bytes, x) };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return unsafe { vec_dot_iq3_xxs_f32_neon(row_bytes, x) };
+    }
+    #[allow(unreachable_code)]
     vec_dot_iq3_xxs_f32_scalar(row_bytes, x)
 }
 
@@ -2975,6 +3311,11 @@ pub fn vec_dot_iq2_s_f32(row_bytes: &[u8], x: &[f32]) -> f32 {
             return unsafe { vec_dot_iq2_s_f32_avx2(row_bytes, x) };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return unsafe { vec_dot_iq2_s_f32_neon(row_bytes, x) };
+    }
+    #[allow(unreachable_code)]
     vec_dot_iq2_s_f32_scalar(row_bytes, x)
 }
 
@@ -2988,6 +3329,11 @@ pub fn vec_dot_iq3_s_f32(row_bytes: &[u8], x: &[f32]) -> f32 {
             return unsafe { vec_dot_iq3_s_f32_avx2(row_bytes, x) };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return unsafe { vec_dot_iq3_s_f32_neon(row_bytes, x) };
+    }
+    #[allow(unreachable_code)]
     vec_dot_iq3_s_f32_scalar(row_bytes, x)
 }
 
@@ -3001,6 +3347,11 @@ pub fn vec_dot_q3_k_f32(row_bytes: &[u8], x: &[f32]) -> f32 {
             return unsafe { vec_dot_q3_k_f32_avx2(row_bytes, x) };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return unsafe { vec_dot_q3_k_f32_neon(row_bytes, x) };
+    }
+    #[allow(unreachable_code)]
     vec_dot_q3_k_f32_scalar(row_bytes, x)
 }
 
@@ -3014,6 +3365,11 @@ pub fn vec_dot_q5_k_f32(row_bytes: &[u8], x: &[f32]) -> f32 {
             return unsafe { vec_dot_q5_k_f32_avx2(row_bytes, x) };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return unsafe { vec_dot_q5_k_f32_neon(row_bytes, x) };
+    }
+    #[allow(unreachable_code)]
     vec_dot_q5_k_f32_scalar(row_bytes, x)
 }
 
@@ -3027,6 +3383,11 @@ pub fn vec_dot_q6_k_f32(row_bytes: &[u8], x: &[f32]) -> f32 {
             return unsafe { vec_dot_q6_k_f32_avx2(row_bytes, x) };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return unsafe { vec_dot_q6_k_f32_neon(row_bytes, x) };
+    }
+    #[allow(unreachable_code)]
     vec_dot_q6_k_f32_scalar(row_bytes, x)
 }
 
