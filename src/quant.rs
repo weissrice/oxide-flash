@@ -3802,9 +3802,17 @@ mod tests {
         matvec_quant(&w_iq, TTYPE_IQ4_XS, n_rows, n_cols, &x, &mut out).unwrap();
         for r in 0..n_rows {
             let row = &w_iq[r * row_iq..(r + 1) * row_iq];
-            // Compare against a scalar f32 dot over the same Q8_K activation
-            // representation used internally by matvec_quant.
-            let ref_q8 = vec_dot_iq4_xs_f32_scalar(row, &x_from_q8);
+            // Compare against the same activation representation matvec_quant uses:
+            // Q8_K on x86_64 AVX2, exact f32 on non-AVX2 (e.g. aarch64/NEON).
+            #[cfg(target_arch = "x86_64")]
+            let ref_x: &[f32] = if is_x86_feature_detected!("avx2") {
+                &x_from_q8
+            } else {
+                &x
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let ref_x: &[f32] = &x;
+            let ref_q8 = vec_dot_iq4_xs_f32_scalar(row, ref_x);
             let tol = 1e-2 * ref_q8.abs().max(1.0);
             assert!(
                 (out[r] - ref_q8).abs() < tol,
@@ -3830,7 +3838,15 @@ mod tests {
         matvec_quant(&w_q8, TTYPE_Q8_0, n_rows, n_cols, &x, &mut out_q8).unwrap();
         for r in 0..n_rows {
             let row = &w_q8[r * row_q8..(r + 1) * row_q8];
-            let ref_q8 = vec_dot_q8_0_f32_scalar(row, &x_from_q8);
+            #[cfg(target_arch = "x86_64")]
+            let ref_x: &[f32] = if is_x86_feature_detected!("avx2") {
+                &x_from_q8
+            } else {
+                &x
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let ref_x: &[f32] = &x;
+            let ref_q8 = vec_dot_q8_0_f32_scalar(row, ref_x);
             let tol = 1e-2 * ref_q8.abs().max(1.0);
             assert!(
                 (out_q8[r] - ref_q8).abs() < tol,
@@ -4171,11 +4187,19 @@ mod tests {
             matvec_quant(&weights, ttype, n_rows, n_cols, &x, &mut out).unwrap();
             for r in 0..n_rows {
                 let row = &weights[r * row_bytes..(r + 1) * row_bytes];
-                // Compare against a scalar f32 dot over the same Q8_K activation
-                // representation matvec_quant uses internally on the AVX2 path.
+                // Compare against the same activation representation matvec_quant uses:
+                // Q8_K on x86_64 AVX2, exact f32 on non-AVX2 (e.g. aarch64/NEON).
+                #[cfg(target_arch = "x86_64")]
+                let ref_x: &[f32] = if is_x86_feature_detected!("avx2") {
+                    &x_from_q8
+                } else {
+                    &x
+                };
+                #[cfg(not(target_arch = "x86_64"))]
+                let ref_x: &[f32] = &x;
                 let ref_scalar = match ttype {
-                    TTYPE_Q2_K => vec_dot_q2_k_f32_scalar(row, &x_from_q8),
-                    TTYPE_IQ4_NL => vec_dot_iq4_nl_f32_scalar(row, &x_from_q8),
+                    TTYPE_Q2_K => vec_dot_q2_k_f32_scalar(row, ref_x),
+                    TTYPE_IQ4_NL => vec_dot_iq4_nl_f32_scalar(row, ref_x),
                     _ => unreachable!(),
                 };
                 let tol = 1e-2 * ref_scalar.abs().max(1.0);
