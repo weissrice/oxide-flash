@@ -885,13 +885,18 @@ extern "C" int32_t oxide_engine_generate(OxideEngine * eng,
                 ids.reserve(static_cast<size_t>(eng->draft_max) + 1);
 
                 bool done = false;
+                bool draft_disabled = false;
+                size_t draft_synced_len = 0;
+                int32_t recent_rounds = 0;
+                int32_t recent_drafted = 0;
+                int32_t recent_accepted = 0;
                 while (!done && n_gen < max_tokens && n_past + 1 < n_ctx) {
                     const int32_t remaining = max_tokens - n_gen;
                     const int32_t max_d = std::min<int32_t>(
                         eng->draft_max,
                         std::min<int32_t>(remaining - 1, n_ctx - n_past - 2));
 
-                    if (max_d <= 0) {
+                    if (draft_disabled || max_d <= 0) {
                         batch.n_tokens = 1;
                         batch.token[0] = cur;
                         batch.pos[0] = n_past;
@@ -903,17 +908,19 @@ extern "C" int32_t oxide_engine_generate(OxideEngine * eng,
                             llama_batch_free(batch);
                             return -6;
                         }
-                        // Keep draft_ctx in sync (no draft room, but advance by 1).
-                        dbatch.n_tokens = 1;
-                        dbatch.token[0] = cur;
-                        dbatch.pos[0] = n_past;
-                        dbatch.n_seq_id[0] = 1;
-                        dbatch.seq_id[0][0] = 0;
-                        dbatch.logits[0] = 0;
-                        if (llama_decode(eng->draft_ctx, dbatch) != 0) {
-                            llama_batch_free(dbatch);
-                            llama_batch_free(batch);
-                            return -6;
+                        if (!draft_disabled) {
+                            // Keep draft_ctx in sync (no draft room, but advance by 1).
+                            dbatch.n_tokens = 1;
+                            dbatch.token[0] = cur;
+                            dbatch.pos[0] = n_past;
+                            dbatch.n_seq_id[0] = 1;
+                            dbatch.seq_id[0][0] = 0;
+                            dbatch.logits[0] = 0;
+                            if (llama_decode(eng->draft_ctx, dbatch) != 0) {
+                                llama_batch_free(dbatch);
+                                llama_batch_free(batch);
+                                return -6;
+                            }
                         }
                         decoded_tokens.push_back(cur);
                         ++n_past;
@@ -1073,6 +1080,19 @@ extern "C" int32_t oxide_engine_generate(OxideEngine * eng,
                     }
                     n_past += 1 + n_acc;
 
+                    recent_rounds += 1;
+                    recent_drafted += k_draft;
+                    recent_accepted += n_acc;
+                    if (recent_rounds >= 8) {
+                        if (recent_drafted > 0 && recent_accepted * 100 < recent_drafted * 30) {
+                            draft_disabled = true;
+                            draft_synced_len = decoded_tokens.size();
+                        }
+                        recent_rounds = 0;
+                        recent_drafted = 0;
+                        recent_accepted = 0;
+                    }
+
                     for (size_t j = 0; j < ids.size(); ++j) {
                         if (n_gen >= max_tokens) {
                             done = true;
@@ -1086,7 +1106,13 @@ extern "C" int32_t oxide_engine_generate(OxideEngine * eng,
                     }
                 }
 
-                eng->draft_last_tokens = std::move(decoded_tokens);
+                if (draft_disabled) {
+                    eng->draft_last_tokens.assign(
+                        decoded_tokens.begin(),
+                        decoded_tokens.begin() + static_cast<ptrdiff_t>(draft_synced_len));
+                } else {
+                    eng->draft_last_tokens = std::move(decoded_tokens);
+                }
                 llama_batch_free(dbatch);
             }
         } else if (!use_mtp && eng->prompt_lookup_drafts <= 0) {
@@ -1917,13 +1943,18 @@ extern "C" int32_t oxide_engine_generate_sampled(OxideEngine * eng,
                 ids.reserve(static_cast<size_t>(eng->draft_max) + 1);
 
                 bool done = false;
+                bool draft_disabled = false;
+                size_t draft_synced_len = 0;
+                int32_t recent_rounds = 0;
+                int32_t recent_drafted = 0;
+                int32_t recent_accepted = 0;
                 while (!done && !cancelled() && n_gen < max_tokens && n_past + 1 < n_ctx) {
                     const int32_t remaining = max_tokens - n_gen;
                     const int32_t max_d = std::min<int32_t>(
                         eng->draft_max,
                         std::min<int32_t>(remaining - 1, n_ctx - n_past - 2));
 
-                    if (max_d <= 0) {
+                    if (draft_disabled || max_d <= 0) {
                         batch.n_tokens = 1;
                         batch.token[0] = cur;
                         batch.pos[0] = n_past;
@@ -1935,17 +1966,19 @@ extern "C" int32_t oxide_engine_generate_sampled(OxideEngine * eng,
                             llama_batch_free(batch);
                             return -6;
                         }
-                        // Keep draft_ctx in sync.
-                        dbatch.n_tokens = 1;
-                        dbatch.token[0] = cur;
-                        dbatch.pos[0] = n_past;
-                        dbatch.n_seq_id[0] = 1;
-                        dbatch.seq_id[0][0] = 0;
-                        dbatch.logits[0] = 0;
-                        if (llama_decode(eng->draft_ctx, dbatch) != 0) {
-                            llama_batch_free(dbatch);
-                            llama_batch_free(batch);
-                            return -6;
+                        if (!draft_disabled) {
+                            // Keep draft_ctx in sync.
+                            dbatch.n_tokens = 1;
+                            dbatch.token[0] = cur;
+                            dbatch.pos[0] = n_past;
+                            dbatch.n_seq_id[0] = 1;
+                            dbatch.seq_id[0][0] = 0;
+                            dbatch.logits[0] = 0;
+                            if (llama_decode(eng->draft_ctx, dbatch) != 0) {
+                                llama_batch_free(dbatch);
+                                llama_batch_free(batch);
+                                return -6;
+                            }
                         }
                         decoded_tokens.push_back(cur);
                         ++n_past;
@@ -2116,6 +2149,19 @@ extern "C" int32_t oxide_engine_generate_sampled(OxideEngine * eng,
                     }
                     n_past += n_acc + 1;
 
+                    recent_rounds += 1;
+                    recent_drafted += k_draft;
+                    recent_accepted += n_acc;
+                    if (recent_rounds >= 8) {
+                        if (recent_drafted > 0 && recent_accepted * 100 < recent_drafted * 30) {
+                            draft_disabled = true;
+                            draft_synced_len = decoded_tokens.size();
+                        }
+                        recent_rounds = 0;
+                        recent_drafted = 0;
+                        recent_accepted = 0;
+                    }
+
                     for (size_t j = 0; j < ids.size(); ++j) {
                         if (cancelled() || n_gen >= max_tokens) {
                             done = true;
@@ -2129,7 +2175,13 @@ extern "C" int32_t oxide_engine_generate_sampled(OxideEngine * eng,
                     }
                 }
 
-                eng->draft_last_tokens = decoded_tokens;
+                if (draft_disabled) {
+                    eng->draft_last_tokens.assign(
+                        decoded_tokens.begin(),
+                        decoded_tokens.begin() + static_cast<ptrdiff_t>(draft_synced_len));
+                } else {
+                    eng->draft_last_tokens = decoded_tokens;
+                }
                 llama_batch_free(dbatch);
             }
         } else if (eng->prompt_lookup_drafts > 0) {
