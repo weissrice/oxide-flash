@@ -705,6 +705,81 @@ extern "C" int32_t oxide_engine_load_draft_model(
     return 0;
 }
 
+extern "C" int32_t oxide_engine_cached_tokens(const OxideEngine * eng) {
+    if (!eng) {
+        return 0;
+    }
+    return static_cast<int32_t>(eng->last_tokens.size());
+}
+
+extern "C" int64_t oxide_engine_save_session(OxideEngine * eng, const char * path) {
+    if (!eng || !eng->ctx || !path || path[0] == '\0') {
+        return -1;
+    }
+    if (eng->last_tokens.empty()) {
+        return 0;
+    }
+    try {
+        const size_t written = llama_state_seq_save_file(
+            eng->ctx,
+            path,
+            0,
+            eng->last_tokens.data(),
+            eng->last_tokens.size());
+        return written > 0 ? static_cast<int64_t>(written) : -2;
+    } catch (...) {
+        return -3;
+    }
+}
+
+extern "C" int64_t oxide_engine_load_session(
+        OxideEngine * eng,
+        const char * path,
+        int32_t * out_tokens) {
+    if (out_tokens) {
+        *out_tokens = 0;
+    }
+    if (!eng || !eng->ctx || !path || path[0] == '\0') {
+        return -1;
+    }
+    try {
+        llama_kv_cache_clear(eng->ctx);
+        eng->last_tokens.clear();
+        if (eng->ctx_mtp) {
+            llama_kv_cache_clear(eng->ctx_mtp);
+        }
+        if (eng->draft_ctx) {
+            llama_kv_cache_clear(eng->draft_ctx);
+            eng->draft_last_tokens.clear();
+        }
+        const size_t cap = static_cast<size_t>(std::max<uint32_t>(1, llama_n_ctx(eng->ctx)));
+        std::vector<llama_token> buf(cap);
+        size_t n_tok = 0;
+        const size_t read_bytes = llama_state_seq_load_file(
+            eng->ctx,
+            path,
+            0,
+            buf.data(),
+            buf.size(),
+            &n_tok);
+        if (read_bytes == 0 || n_tok > buf.size()) {
+            llama_kv_cache_clear(eng->ctx);
+            eng->last_tokens.clear();
+            return -2;
+        }
+        buf.resize(n_tok);
+        eng->last_tokens = std::move(buf);
+        if (out_tokens) {
+            *out_tokens = static_cast<int32_t>(n_tok);
+        }
+        return static_cast<int64_t>(read_bytes);
+    } catch (...) {
+        llama_kv_cache_clear(eng->ctx);
+        eng->last_tokens.clear();
+        return -3;
+    }
+}
+
 extern "C" int32_t oxide_engine_generate(OxideEngine * eng,
                                          const char * prompt,
                                          int32_t max_tokens,
@@ -728,11 +803,6 @@ extern "C" int32_t oxide_engine_generate(OxideEngine * eng,
     }
 
     try {
-        llama_kv_cache_clear(eng->ctx);
-        if (eng->ctx_mtp) {
-            llama_kv_cache_clear(eng->ctx_mtp);
-        }
-
         const int32_t prompt_len = static_cast<int32_t>(std::strlen(prompt));
         std::vector<llama_token> tokens(static_cast<size_t>(prompt_len) + 8);
         int32_t n_prompt = llama_tokenize(eng->model, prompt, prompt_len,
@@ -755,6 +825,30 @@ extern "C" int32_t oxide_engine_generate(OxideEngine * eng,
         }
 
         const bool use_mtp = eng->mtp_drafts > 0 && eng->ctx_mtp != nullptr;
+        int32_t n_common = 0;
+        if (!use_mtp && !eng->last_tokens.empty()) {
+            const int32_t prev_len = static_cast<int32_t>(eng->last_tokens.size());
+            const int32_t max_common = std::min<int32_t>(n_prompt - 1, prev_len);
+            while (n_common < max_common &&
+                   tokens[static_cast<size_t>(n_common)] == eng->last_tokens[static_cast<size_t>(n_common)]) {
+                ++n_common;
+            }
+            if (n_common > 0 && n_common == prev_len) {
+                // Pure append on top of loaded/cached session state.
+            } else if (n_common > 0 && llama_kv_cache_seq_rm(eng->ctx, 0, n_common, -1)) {
+                // Partial prefix trim succeeded (standard attention model).
+            } else {
+                n_common = 0;
+                llama_kv_cache_clear(eng->ctx);
+            }
+        } else {
+            llama_kv_cache_clear(eng->ctx);
+        }
+        if (eng->ctx_mtp) {
+            llama_kv_cache_clear(eng->ctx_mtp);
+        }
+        eng->last_tokens.clear();
+
         const int32_t n_embd = llama_model_n_embd(eng->model);
         const int32_t max_batch = std::max<int32_t>(1, std::min<int32_t>(128, n_ctx));
         llama_batch batch = llama_batch_init(max_batch, 0, 1);
@@ -763,7 +857,8 @@ extern "C" int32_t oxide_engine_generate(OxideEngine * eng,
         std::vector<float> cond_hidden;
 
         auto pp_start = std::chrono::steady_clock::now();
-        int32_t pos = 0;
+        int32_t pos = n_common;
+        const int32_t n_prompt_eval = n_prompt - n_common;
         while (pos < n_prompt) {
             const int32_t chunk = std::min<int32_t>(max_batch, n_prompt - pos);
             batch.n_tokens = chunk;
@@ -1111,11 +1206,14 @@ extern "C" int32_t oxide_engine_generate(OxideEngine * eng,
                         decoded_tokens.begin(),
                         decoded_tokens.begin() + static_cast<ptrdiff_t>(draft_synced_len));
                 } else {
-                    eng->draft_last_tokens = std::move(decoded_tokens);
+                    eng->draft_last_tokens = decoded_tokens;
                 }
+                eng->last_tokens = std::move(decoded_tokens);
                 llama_batch_free(dbatch);
             }
         } else if (!use_mtp && eng->prompt_lookup_drafts <= 0) {
+            std::vector<llama_token> decoded_tokens = tokens;
+            decoded_tokens.reserve(static_cast<size_t>(n_prompt + max_tokens));
             for (int32_t i = 0; i < max_tokens; ++i) {
                 if (!emit_token(cur)) {
                     break;
@@ -1135,6 +1233,7 @@ extern "C" int32_t oxide_engine_generate(OxideEngine * eng,
                     llama_batch_free(batch);
                     return -6;
                 }
+                decoded_tokens.push_back(cur);
                 logits = llama_get_logits_ith(eng->ctx, -1);
                 if (!logits) {
                     llama_batch_free(batch);
@@ -1142,6 +1241,7 @@ extern "C" int32_t oxide_engine_generate(OxideEngine * eng,
                 }
                 cur = oxide_argmax(logits, n_vocab);
             }
+            eng->last_tokens = std::move(decoded_tokens);
         } else if (!use_mtp && eng->prompt_lookup_drafts > 0) {
             // Lossless Prompt-Lookup (n-gram) Speculative Decoding (0 MB extra VRAM).
             if (max_tokens > 0 && emit_token(cur)) {
@@ -1549,7 +1649,7 @@ extern "C" int32_t oxide_engine_generate(OxideEngine * eng,
         llama_batch_free(batch);
 
         if (stats) {
-            stats->n_prompt = n_prompt;
+            stats->n_prompt = n_prompt_eval;
             stats->n_gen = n_gen;
             stats->pp_ms = std::chrono::duration<double, std::milli>(pp_end - pp_start).count();
             stats->tg_ms = std::chrono::duration<double, std::milli>(tg_end - tg_start).count();
@@ -1558,6 +1658,7 @@ extern "C" int32_t oxide_engine_generate(OxideEngine * eng,
             stats->mtp_rounds = mtp_rounds;
             stats->mtp_ms = mtp_ms;
             stats->verify_ms = verify_ms;
+            stats->n_cached = n_common;
         }
         return 0;
     } catch (...) {

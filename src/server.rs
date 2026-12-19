@@ -4,13 +4,13 @@ use serde::Deserialize;
 use serde_json::json;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const INDEX_HTML: &str = include_str!("../assets/chat.html");
-const CORS_HEADERS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
+const CORS_HEADERS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n";
 
 #[derive(Default)]
 struct ServerMetrics {
@@ -29,6 +29,7 @@ struct ServerState {
     model_name: String,
     chat_template: ChatTemplateKind,
     metrics: Mutex<ServerMetrics>,
+    session_dir: Option<PathBuf>,
 }
 
 impl ServerState {
@@ -343,7 +344,13 @@ fn save_live_profile(state: &ServerState, path: &Path) {
 }
 
 /// Start the OpenAI-compatible HTTP server with an already-loaded model.
-pub fn serve(model: &Path, run: &RunParams, host: &str, port: u16) -> Result<()> {
+pub fn serve(
+    model: &Path,
+    run: &RunParams,
+    host: &str,
+    port: u16,
+    session_dir: Option<PathBuf>,
+) -> Result<()> {
     let listener = TcpListener::bind((host, port))
         .with_context(|| format!("failed to bind {host}:{port}"))?;
     listener
@@ -351,6 +358,11 @@ pub fn serve(model: &Path, run: &RunParams, host: &str, port: u16) -> Result<()>
         .context("failed to set listener non-blocking")?;
     SHUTDOWN_REQUESTED.store(false, Ordering::Relaxed);
     install_shutdown_signal_handlers();
+
+    if let Some(ref dir) = session_dir {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("failed to create session directory {}", dir.display()))?;
+    }
 
     let loaded = LoadedEngine::load(model, run)?;
     let model_name = loaded.model_name.clone();
@@ -361,6 +373,7 @@ pub fn serve(model: &Path, run: &RunParams, host: &str, port: u16) -> Result<()>
         model_name,
         chat_template,
         metrics: Mutex::new(ServerMetrics::default()),
+        session_dir,
     });
 
     println!("oxide-flash serve");
@@ -473,6 +486,12 @@ fn route(stream: &mut TcpStream, req: &HttpRequest, state: &ServerState) -> io::
         }
         ("POST", "/v1/chat/completions") => handle_chat(stream, req, state),
         ("POST", "/v1/completions") => handle_completions(stream, req, state),
+        ("GET", "/v1/sessions") => handle_sessions_list(stream, state),
+        ("POST", "/v1/sessions/save") => handle_session_save(stream, req, state),
+        ("POST", "/v1/sessions/load") => handle_session_load(stream, req, state),
+        ("DELETE", p) if p.starts_with("/v1/sessions/") => {
+            handle_session_delete(stream, &p["/v1/sessions/".len()..], state)
+        }
         ("GET", "/favicon.ico") => send_empty(stream, 204, "No Content"),
         _ => {
             let body = json!({
@@ -2376,5 +2395,203 @@ mod tests {
         let empty: CompletionRequest = serde_json::from_str(r#"{"prompt":null}"#).unwrap();
         assert_eq!(empty.prompt, "");
         assert!(empty.stop.is_empty());
+    }
+
+    #[test]
+    fn sanitizes_session_names_strictly() {
+        assert_eq!(sanitize_session_name("chat-123_abc.v1").as_deref(), Some("chat-123_abc.v1"));
+        assert_eq!(sanitize_session_name(""), None);
+        assert_eq!(sanitize_session_name("."), None);
+        assert_eq!(sanitize_session_name(".."), None);
+        assert_eq!(sanitize_session_name(".hidden"), None);
+        assert_eq!(sanitize_session_name("../etc/passwd"), None);
+        assert_eq!(sanitize_session_name("a/b"), None);
+        assert_eq!(sanitize_session_name("a\\b"), None);
+        assert_eq!(sanitize_session_name("space name"), None);
+        let long = "a".repeat(65);
+        assert_eq!(sanitize_session_name(&long), None);
+    }
+}
+
+#[derive(Deserialize)]
+struct SessionNameRequest {
+    name: String,
+}
+
+fn sanitize_session_name(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > 64 || raw.starts_with('.') {
+        return None;
+    }
+    if raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        Some(raw.to_string())
+    } else {
+        None
+    }
+}
+
+fn session_file_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}.oxs"))
+}
+
+fn send_sessions_disabled(stream: &mut TcpStream) -> io::Result<()> {
+    let body = json!({
+        "error": {
+            "message": "session checkpointing is disabled; start oxide-flash serve with --session-dir <DIR>",
+            "type": "invalid_request_error"
+        }
+    });
+    send_json(stream, 400, "Bad Request", &body.to_string())
+}
+
+fn handle_sessions_list(stream: &mut TcpStream, state: &ServerState) -> io::Result<()> {
+    let Some(ref dir) = state.session_dir else {
+        return send_sessions_disabled(stream);
+    };
+    let mut items = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("oxs") {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    items.push(json!({ "name": stem, "bytes": bytes }));
+                }
+            }
+        }
+    }
+    let cached_tokens = state
+        .engine
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .cached_token_count();
+    let body = json!({
+        "sessions": items,
+        "cached_tokens": cached_tokens,
+    });
+    send_json(stream, 200, "OK", &body.to_string())
+}
+
+fn handle_session_save(
+    stream: &mut TcpStream,
+    req: &HttpRequest,
+    state: &ServerState,
+) -> io::Result<()> {
+    let Some(ref dir) = state.session_dir else {
+        return send_sessions_disabled(stream);
+    };
+    let parsed: SessionNameRequest = match serde_json::from_slice(&req.body) {
+        Ok(v) => v,
+        Err(err) => {
+            let body = json!({ "error": { "message": format!("invalid JSON: {err}"), "type": "invalid_request_error" } });
+            return send_json(stream, 400, "Bad Request", &body.to_string());
+        }
+    };
+    let Some(name) = sanitize_session_name(&parsed.name) else {
+        let body = json!({ "error": { "message": "invalid session name (use 1..64 ASCII [A-Za-z0-9._-], no leading '.')", "type": "invalid_request_error" } });
+        return send_json(stream, 400, "Bad Request", &body.to_string());
+    };
+    let path = session_file_path(dir, &name);
+    let t0 = Instant::now();
+    let res = {
+        let mut engine = state
+            .engine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        engine.save_session(&path)
+    };
+    match res {
+        Ok((bytes, tokens)) => {
+            let body = json!({
+                "ok": true,
+                "name": name,
+                "bytes": bytes,
+                "tokens": tokens,
+                "elapsed_ms": t0.elapsed().as_secs_f64() * 1000.0,
+            });
+            send_json(stream, 200, "OK", &body.to_string())
+        }
+        Err(err) => {
+            let body = json!({ "error": { "message": format!("{err:#}"), "type": "server_error" } });
+            send_json(stream, 400, "Bad Request", &body.to_string())
+        }
+    }
+}
+
+fn handle_session_load(
+    stream: &mut TcpStream,
+    req: &HttpRequest,
+    state: &ServerState,
+) -> io::Result<()> {
+    let Some(ref dir) = state.session_dir else {
+        return send_sessions_disabled(stream);
+    };
+    let parsed: SessionNameRequest = match serde_json::from_slice(&req.body) {
+        Ok(v) => v,
+        Err(err) => {
+            let body = json!({ "error": { "message": format!("invalid JSON: {err}"), "type": "invalid_request_error" } });
+            return send_json(stream, 400, "Bad Request", &body.to_string());
+        }
+    };
+    let Some(name) = sanitize_session_name(&parsed.name) else {
+        let body = json!({ "error": { "message": "invalid session name", "type": "invalid_request_error" } });
+        return send_json(stream, 400, "Bad Request", &body.to_string());
+    };
+    let path = session_file_path(dir, &name);
+    if !path.is_file() {
+        let body = json!({ "error": { "message": format!("session '{name}' not found"), "type": "not_found" } });
+        return send_json(stream, 404, "Not Found", &body.to_string());
+    }
+    let t0 = Instant::now();
+    let res = {
+        let mut engine = state
+            .engine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        engine.load_session(&path)
+    };
+    match res {
+        Ok((bytes, tokens)) => {
+            let body = json!({
+                "ok": true,
+                "name": name,
+                "bytes": bytes,
+                "tokens": tokens,
+                "elapsed_ms": t0.elapsed().as_secs_f64() * 1000.0,
+            });
+            send_json(stream, 200, "OK", &body.to_string())
+        }
+        Err(err) => {
+            let body = json!({ "error": { "message": format!("{err:#}"), "type": "server_error" } });
+            send_json(stream, 500, "Internal Server Error", &body.to_string())
+        }
+    }
+}
+
+fn handle_session_delete(
+    stream: &mut TcpStream,
+    raw_name: &str,
+    state: &ServerState,
+) -> io::Result<()> {
+    let Some(ref dir) = state.session_dir else {
+        return send_sessions_disabled(stream);
+    };
+    let Some(name) = sanitize_session_name(raw_name) else {
+        let body = json!({ "error": { "message": "invalid session name", "type": "invalid_request_error" } });
+        return send_json(stream, 400, "Bad Request", &body.to_string());
+    };
+    let path = session_file_path(dir, &name);
+    if !path.is_file() {
+        let body = json!({ "error": { "message": format!("session '{name}' not found"), "type": "not_found" } });
+        return send_json(stream, 404, "Not Found", &body.to_string());
+    }
+    match std::fs::remove_file(&path) {
+        Ok(()) => send_json(stream, 200, "OK", &json!({ "ok": true, "name": name }).to_string()),
+        Err(err) => {
+            let body = json!({ "error": { "message": format!("failed to delete session: {err}"), "type": "server_error" } });
+            send_json(stream, 500, "Internal Server Error", &body.to_string())
+        }
     }
 }

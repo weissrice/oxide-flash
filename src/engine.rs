@@ -110,6 +110,16 @@ extern "C" {
         kv_type: i32,
     ) -> i32;
 
+    fn oxide_engine_cached_tokens(eng: *const OxideEngine) -> i32;
+
+    fn oxide_engine_save_session(eng: *mut OxideEngine, path: *const c_char) -> i64;
+
+    fn oxide_engine_load_session(
+        eng: *mut OxideEngine,
+        path: *const c_char,
+        out_tokens: *mut i32,
+    ) -> i64;
+
     #[cfg(test)]
     fn oxide_prompt_lookup_draft(
         history: *const i32,
@@ -693,6 +703,8 @@ pub struct InferenceParams {
     pub draft_max: i32,
     pub lora: Option<PathBuf>,
     pub kv_type: String,
+    pub load_session: Option<PathBuf>,
+    pub save_session: Option<PathBuf>,
 }
 
 /// Engine-construction parameters shared by `run` and `serve`.
@@ -1179,6 +1191,64 @@ impl LoadedEngine {
         }
     }
 
+    /// Number of tokens currently cached in KV / DeltaNet state.
+    pub fn cached_token_count(&self) -> usize {
+        if self.engine.is_null() {
+            return 0;
+        }
+        let n = unsafe { oxide_engine_cached_tokens(self.engine) };
+        n.max(0) as usize
+    }
+
+    /// Save the active KV + recurrent (DeltaNet/SSM) session state to `path`.
+    /// Returns `(bytes_written, token_count)`.
+    pub fn save_session(&mut self, path: &Path) -> Result<(usize, usize)> {
+        if self.engine.is_null() {
+            bail!("engine is not initialized");
+        }
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!("failed to create session directory {}", parent.display())
+                })?;
+            }
+        }
+        let path_c = CString::new(path.to_string_lossy().as_bytes())
+            .context("session path contains NUL")?;
+        let tokens = self.cached_token_count();
+        let rc = unsafe { oxide_engine_save_session(self.engine, path_c.as_ptr()) };
+        if rc == 0 {
+            bail!("no cached tokens in session to save");
+        }
+        if rc < 0 {
+            bail!("failed to save session to {} (code {rc})", path.display());
+        }
+        Ok((rc as usize, tokens))
+    }
+
+    /// Load a previously saved KV + recurrent session state from `path`.
+    /// Returns `(bytes_read, token_count)`.
+    pub fn load_session(&mut self, path: &Path) -> Result<(usize, usize)> {
+        if self.engine.is_null() {
+            bail!("engine is not initialized");
+        }
+        if !path.is_file() {
+            bail!("session file not found: {}", path.display());
+        }
+        let path_c = CString::new(path.to_string_lossy().as_bytes())
+            .context("session path contains NUL")?;
+        let mut n_tokens: i32 = 0;
+        let rc =
+            unsafe { oxide_engine_load_session(self.engine, path_c.as_ptr(), &mut n_tokens) };
+        if rc <= 0 {
+            bail!(
+                "failed to load session from {} (code {rc}; model/ctx/kv-type mismatch?)",
+                path.display()
+            );
+        }
+        Ok((rc as usize, n_tokens.max(0) as usize))
+    }
+
     pub(crate) fn raw_engine(&self) -> *mut OxideEngine {
         self.engine
     }
@@ -1335,6 +1405,17 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
     );
 
     let prompt_c = CString::new(params.prompt.as_bytes()).context("prompt contains NUL")?;
+    if let Some(ref load_path) = params.load_session {
+        let t0 = std::time::Instant::now();
+        let (bytes, tokens) = loaded.load_session(load_path)?;
+        println!(
+            "  session loaded: {} ({} tok, {:.2} MiB in {:.1} ms)",
+            load_path.display(),
+            tokens,
+            bytes as f64 / (1024.0 * 1024.0),
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+    }
     let telemetry_before = loaded.load_telemetry;
 
     print!("output: ");
@@ -1351,12 +1432,37 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
             &mut gen_stats,
         )
     };
+    let saved_info = if rc == 0 {
+        if let Some(ref save_path) = params.save_session {
+            let t0 = std::time::Instant::now();
+            let (bytes, tokens) = loaded.save_session(save_path)?;
+            Some((
+                save_path.clone(),
+                bytes,
+                tokens,
+                t0.elapsed().as_secs_f64() * 1000.0,
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let telemetry_after = KernelTelemetry::read();
     loaded.destroy_engine();
 
     println!();
     if rc != 0 {
         bail!("generation failed with bridge error code {rc}");
+    }
+    if let Some((save_path, bytes, tokens, ms)) = saved_info {
+        println!(
+            "  session saved: {} ({} tok, {:.2} MiB in {:.1} ms)",
+            save_path.display(),
+            tokens,
+            bytes as f64 / (1024.0 * 1024.0),
+            ms
+        );
     }
 
     let pp_tps = if gen_stats.pp_ms > 0.0 {
@@ -1381,10 +1487,17 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
     const MIB: f64 = 1024.0 * 1024.0;
 
     println!("summary:");
-    println!(
-        "  prefill: {} tok in {:.1} ms ({:.1} tok/s)",
-        gen_stats.n_prompt, gen_stats.pp_ms, pp_tps
-    );
+    if gen_stats.n_cached > 0 {
+        println!(
+            "  prefill: {} tok (+ {} cached) in {:.1} ms ({:.1} tok/s)",
+            gen_stats.n_prompt, gen_stats.n_cached, gen_stats.pp_ms, pp_tps
+        );
+    } else {
+        println!(
+            "  prefill: {} tok in {:.1} ms ({:.1} tok/s)",
+            gen_stats.n_prompt, gen_stats.pp_ms, pp_tps
+        );
+    }
     println!(
         "  decode:  {} tok in {:.1} ms ({:.1} tok/s)",
         gen_stats.n_gen, gen_stats.tg_ms, tg_tps

@@ -124,6 +124,12 @@ enum Commands {
         /// KV cache quantization type (f16, q8_0, q4_0, q4_1, q5_0, q5_1, iq4_nl)
         #[arg(long, default_value = "f16")]
         kv_type: String,
+        /// Load a previously saved KV + DeltaNet session file (.oxs) before generating
+        #[arg(long, value_name = "PATH")]
+        load_session: Option<PathBuf>,
+        /// Save KV + DeltaNet session state to a file (.oxs) after generating
+        #[arg(long, value_name = "PATH")]
+        save_session: Option<PathBuf>,
     },
     /// Serve an OpenAI-compatible HTTP API and embedded web chat UI
     Serve {
@@ -189,6 +195,9 @@ enum Commands {
         /// Max tokens drafted per speculative step when --draft-model is set (1..12)
         #[arg(long, default_value_t = 5)]
         draft_max: i32,
+        /// Directory for NVMe KV + DeltaNet session checkpoints (/v1/sessions/* endpoints)
+        #[arg(long, value_name = "DIR")]
+        session_dir: Option<PathBuf>,
     },
     /// Pack routed experts into a page-aligned .oxf file
     Pack {
@@ -448,6 +457,8 @@ fn main() -> Result<()> {
             draft_max,
             lora,
             kv_type,
+            load_session,
+            save_session,
         } => {
             let oxf = resolve_or_auto_pack_oxf(&model, oxf, auto_pack)?;
             let params = engine::InferenceParams {
@@ -474,6 +485,8 @@ fn main() -> Result<()> {
                 draft_max,
                 lora,
                 kv_type,
+                load_session,
+                save_session,
             };
             engine::run_inference(&model, &params)
         }
@@ -499,6 +512,7 @@ fn main() -> Result<()> {
             prompt_lookup,
             draft_model,
             draft_max,
+            session_dir,
         } => {
             let oxf = resolve_or_auto_pack_oxf(&model, oxf, !no_auto_pack)?;
             let prewarm_profile = resolve_prewarm_profile(&model, oxf.as_deref(), prewarm_profile);
@@ -530,7 +544,7 @@ fn main() -> Result<()> {
                 lora,
                 kv_type,
             };
-            server::serve(&model, &run_params, &host, port)
+            server::serve(&model, &run_params, &host, port, session_dir)
         }
         Commands::Pack {
             model,
