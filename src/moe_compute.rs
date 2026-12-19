@@ -1347,6 +1347,7 @@ fn prefetch_layer(
                 file_offset: slot.offset,
                 read_len: padded,
                 buf_ptr: buf.as_mut_ptr(),
+                fixed_buf_index: None,
             });
             staged.push(StagedRead {
                 key: *key,
@@ -2428,6 +2429,7 @@ impl OxfLiveMoeBackend {
                     file_offset: *file_offset,
                     read_len: *read_len,
                     buf_ptr: buf.as_mut_ptr(),
+                    fixed_buf_index: None,
                 })
                 .collect();
             let submitted = self.reader.submit_direct_reads(&targets)?;
@@ -2586,6 +2588,7 @@ impl OxfLiveMoeBackend {
                     file_offset: slot.offset,
                     read_len,
                     buf_ptr: buf.as_mut_ptr(),
+                    fixed_buf_index: None,
                 });
                 staged.push((key, buf, payload_len));
             }
@@ -2786,6 +2789,7 @@ impl OxfLiveMoeBackend {
                         file_offset: *file_offset,
                         read_len: *read_len,
                         buf_ptr: buf.as_mut_ptr(),
+                        fixed_buf_index: None,
                     })
                     .collect();
                 let submitted = self.reader.submit_direct_reads(&targets)?;
@@ -3076,6 +3080,9 @@ impl OxfLiveMoeBackend {
             let mut active_weights: Vec<f32> = Vec::with_capacity(n_used);
             let mut staged: Vec<(ExpertKey, AlignedBuf, usize, u64, usize)> = Vec::new();
             let mut uncached_fallback: Vec<(ExpertKey, AlignedBuf, usize)> = Vec::new();
+            let mut vram_staged: Vec<(ExpertKey, usize, *mut u8, usize, u64, usize, u16)> =
+                Vec::new();
+            let mut used_vram_stages = [false; 2];
 
             // Keep at least 1 expert (the strongest) even if drop_miss_weight is aggressive.
             let mut best_idx = 0usize;
@@ -3122,7 +3129,9 @@ impl OxfLiveMoeBackend {
                 active_keys.push(key);
                 active_weights.push(w);
                 // Avoid duplicate reads if same expert appears twice
-                if staged.iter().any(|(k, _, _, _, _)| *k == key) {
+                if staged.iter().any(|(k, _, _, _, _)| *k == key)
+                    || vram_staged.iter().any(|(k, _, _, _, _, _, _)| *k == key)
+                {
                     continue;
                 }
                 let slot = self
@@ -3134,7 +3143,8 @@ impl OxfLiveMoeBackend {
                 let read_len = slot.padded_len as usize;
 
                 // Zero-copy NVMe -> io_uring ReadFixed -> CUDA pinned staging -> VRAM!
-                if self.fixed_io_active {
+                // Stage at most 2 VRAM reads (VramExpertPool has 2 pinned staging buffers).
+                if self.fixed_io_active && vram_staged.len() < 2 {
                     let freq = self
                         .freq_index(key)
                         .map(|idx| self.expert_freq[idx])
@@ -3146,34 +3156,18 @@ impl OxfLiveMoeBackend {
                         };
                         if promote && read_len <= vram.slot_bytes() {
                             if let Ok((stage_idx, stage_ptr, stage_cap)) = vram.acquire_stage() {
-                                if read_len <= stage_cap {
-                                    let io_t0 = Instant::now();
-                                    if self
-                                        .reader
-                                        .read_fixed_into(
-                                            stage_idx as u16,
-                                            stage_ptr,
-                                            slot.offset,
-                                            read_len,
-                                        )
-                                        .is_ok()
-                                    {
-                                        self.io_time += io_t0.elapsed();
-                                        self.bytes_read += read_len as u64;
-                                        self.sqes += 1;
-                                        if vram
-                                            .commit_stage_upload(
-                                                key,
-                                                stage_idx,
-                                                payload_len,
-                                                &active_keys,
-                                                freq,
-                                            )
-                                            .is_ok()
-                                        {
-                                            continue;
-                                        }
-                                    }
+                                if read_len <= stage_cap && !used_vram_stages[stage_idx] {
+                                    used_vram_stages[stage_idx] = true;
+                                    vram_staged.push((
+                                        key,
+                                        stage_idx,
+                                        stage_ptr,
+                                        payload_len,
+                                        slot.offset,
+                                        read_len,
+                                        freq,
+                                    ));
+                                    continue;
                                 }
                             }
                         }
@@ -3194,26 +3188,71 @@ impl OxfLiveMoeBackend {
                 }
             }
 
-            if !staged.is_empty() {
+            if !vram_staged.is_empty() || !staged.is_empty() {
                 let io_t0 = Instant::now();
+                let mut targets: Vec<DirectReadTarget> =
+                    Vec::with_capacity(vram_staged.len() + staged.len());
+                for (_, stage_idx, stage_ptr, _, file_offset, read_len, _) in &vram_staged {
+                    targets.push(DirectReadTarget {
+                        file_offset: *file_offset,
+                        read_len: *read_len,
+                        buf_ptr: *stage_ptr,
+                        fixed_buf_index: Some(*stage_idx as u16),
+                    });
+                }
+                for (_, buf, _, file_offset, read_len) in staged.iter_mut() {
+                    targets.push(DirectReadTarget {
+                        file_offset: *file_offset,
+                        read_len: *read_len,
+                        buf_ptr: buf.as_mut_ptr(),
+                        fixed_buf_index: None,
+                    });
+                }
+
                 let mut offset = 0usize;
-                while offset < staged.len() {
-                    let end = (offset + RING_DEPTH as usize).min(staged.len());
-                    let targets: Vec<DirectReadTarget> = staged[offset..end]
-                        .iter_mut()
-                        .map(|(_, buf, _, file_offset, read_len)| DirectReadTarget {
-                            file_offset: *file_offset,
-                            read_len: *read_len,
-                            buf_ptr: buf.as_mut_ptr(),
-                        })
-                        .collect();
-                    let submitted = self.reader.submit_direct_reads(&targets)?;
+                while offset < targets.len() {
+                    let end = (offset + RING_DEPTH as usize).min(targets.len());
+                    let submitted = self.reader.submit_direct_reads(&targets[offset..end])?;
                     let bytes = self.reader.wait_direct_reads(submitted)?;
                     self.bytes_read += bytes;
                     self.sqes += submitted as u64;
                     offset = end;
                 }
                 self.io_time += io_t0.elapsed();
+
+                for (key, stage_idx, stage_ptr, payload_len, _file_offset, read_len, freq) in
+                    &vram_staged
+                {
+                    let committed = if let Some(ref mut vram) = self.vram {
+                        vram.commit_stage_upload(
+                            *key,
+                            *stage_idx,
+                            *payload_len,
+                            &active_keys,
+                            *freq,
+                        )
+                        .is_ok()
+                    } else {
+                        false
+                    };
+                    if !committed {
+                        // Fallback: keep the read bytes in host cache if VRAM commit failed.
+                        let mut buf = self.cache.checkout_slot(*read_len)?;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(*stage_ptr, buf.as_mut_ptr(), *read_len);
+                        }
+                        if *payload_len <= self.cache_bytes {
+                            self.cache.insert_aligned_protecting(
+                                *key,
+                                buf,
+                                *payload_len,
+                                &active_keys,
+                            );
+                        } else {
+                            uncached_fallback.push((*key, buf, *payload_len));
+                        }
+                    }
+                }
 
                 for (key, buf, payload_len, _, _) in staged {
                     if payload_len <= self.cache_bytes {

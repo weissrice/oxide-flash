@@ -112,6 +112,12 @@ enum Commands {
         /// Zero-VRAM prompt-lookup (n-gram) speculative drafting depth (0 = off, 1..8)
         #[arg(long, default_value_t = 0)]
         prompt_lookup: i32,
+        /// Optional tiny draft GGUF model for lossless speculative decoding (e.g. Qwen3-0.6B)
+        #[arg(long, value_name = "PATH")]
+        draft_model: Option<PathBuf>,
+        /// Max tokens drafted per speculative step when --draft-model is set (1..12)
+        #[arg(long, default_value_t = 5)]
+        draft_max: i32,
         /// Path to a GGUF LoRA adapter to apply with scale 1.0
         #[arg(long, value_name = "PATH")]
         lora: Option<PathBuf>,
@@ -177,6 +183,12 @@ enum Commands {
         /// Zero-VRAM prompt-lookup (n-gram) speculative drafting depth (0 = off, 1..8)
         #[arg(long, default_value_t = 0)]
         prompt_lookup: i32,
+        /// Optional tiny draft GGUF model for lossless speculative decoding (e.g. Qwen3-0.6B)
+        #[arg(long, value_name = "PATH")]
+        draft_model: Option<PathBuf>,
+        /// Max tokens drafted per speculative step when --draft-model is set (1..12)
+        #[arg(long, default_value_t = 5)]
+        draft_max: i32,
     },
     /// Pack routed experts into a page-aligned .oxf file
     Pack {
@@ -432,6 +444,8 @@ fn main() -> Result<()> {
             prewarm_profile,
             mtp_drafts,
             prompt_lookup,
+            draft_model,
+            draft_max,
             lora,
             kv_type,
         } => {
@@ -456,6 +470,8 @@ fn main() -> Result<()> {
                 prewarm_profile,
                 mtp_drafts,
                 prompt_lookup,
+                draft_model,
+                draft_max,
                 lora,
                 kv_type,
             };
@@ -481,6 +497,8 @@ fn main() -> Result<()> {
             kv_type,
             mtp_drafts,
             prompt_lookup,
+            draft_model,
+            draft_max,
         } => {
             let oxf = resolve_or_auto_pack_oxf(&model, oxf, !no_auto_pack)?;
             let prewarm_profile = resolve_prewarm_profile(&model, oxf.as_deref(), prewarm_profile);
@@ -507,6 +525,8 @@ fn main() -> Result<()> {
                 prewarm_profile,
                 mtp_drafts,
                 prompt_lookup,
+                draft_model,
+                draft_max,
                 lora,
                 kv_type,
             };

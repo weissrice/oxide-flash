@@ -100,6 +100,16 @@ extern "C" {
 
     fn oxide_engine_set_prompt_lookup(eng: *mut OxideEngine, max_drafts: i32);
 
+    fn oxide_engine_load_draft_model(
+        eng: *mut OxideEngine,
+        draft_path: *const c_char,
+        draft_max: i32,
+        n_ctx: i32,
+        n_threads: i32,
+        n_gpu_layers: i32,
+        kv_type: i32,
+    ) -> i32;
+
     #[cfg(test)]
     fn oxide_prompt_lookup_draft(
         history: *const i32,
@@ -679,6 +689,8 @@ pub struct InferenceParams {
     pub prewarm_profile: Option<PathBuf>,
     pub mtp_drafts: i32,
     pub prompt_lookup: i32,
+    pub draft_model: Option<PathBuf>,
+    pub draft_max: i32,
     pub lora: Option<PathBuf>,
     pub kv_type: String,
 }
@@ -703,6 +715,8 @@ pub struct RunParams {
     pub prewarm_profile: Option<PathBuf>,
     pub mtp_drafts: i32,
     pub prompt_lookup: i32,
+    pub draft_model: Option<PathBuf>,
+    pub draft_max: i32,
     pub lora: Option<PathBuf>,
     pub kv_type: String,
 }
@@ -727,6 +741,8 @@ impl RunParams {
             prewarm_profile: params.prewarm_profile.clone(),
             mtp_drafts: params.mtp_drafts,
             prompt_lookup: params.prompt_lookup,
+            draft_model: params.draft_model.clone(),
+            draft_max: params.draft_max,
             lora: params.lora.clone(),
             kv_type: params.kv_type.clone(),
         }
@@ -1024,7 +1040,64 @@ impl LoadedEngine {
             }
         }
 
-        // Allocate Tier-1 VRAM expert cache AFTER the base model + KV cache + LoRA
+        // Load optional draft model BEFORE auto VRAM expert cache sizing so
+        // `cuda_free_vram_bytes()` sees exact remaining free VRAM.
+        if let Some(ref draft_path) = params.draft_model {
+            let draft_c = CString::new(draft_path.to_string_lossy().as_bytes())
+                .context("draft_model path contains NUL")?;
+            let draft_max = params.draft_max.clamp(1, 12);
+            let n_gpu_layers = 99;
+            let kv_code = match params.kv_type.to_ascii_lowercase().as_str() {
+                "q4_0" => 1,
+                "q8_0" => 2,
+                "q4_1" => 3,
+                "q5_0" => 4,
+                "q5_1" => 5,
+                "iq4_nl" => 6,
+                _ => 0,
+            };
+            let rc = unsafe {
+                oxide_engine_load_draft_model(
+                    engine,
+                    draft_c.as_ptr(),
+                    draft_max,
+                    params.n_ctx,
+                    params.threads,
+                    n_gpu_layers,
+                    kv_code,
+                )
+            };
+            if rc != 0 {
+                unsafe { oxide_engine_destroy(engine); }
+                match rc {
+                    -2 => bail!(
+                        "draft model vocab size does not match target model ({}): draft and target must share the same tokenizer family",
+                        draft_path.display()
+                    ),
+                    -3 => bail!(
+                        "failed to create draft model context for {}",
+                        draft_path.display()
+                    ),
+                    _ => bail!(
+                        "failed to load draft model from {} (rc={})",
+                        draft_path.display(),
+                        rc
+                    ),
+                }
+            }
+            println!(
+                "  draft model: {} (draft_max={}, gpu_layers={}, kv={})",
+                draft_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| draft_path.display().to_string()),
+                draft_max,
+                n_gpu_layers,
+                params.kv_type
+            );
+        }
+
+        // Allocate Tier-1 VRAM expert cache AFTER the base model + KV cache + LoRA + draft model
         // are resident in GPU VRAM so `auto` sees exact remaining free VRAM.
         if let Some(ref mut backend) = controller.oxf_backend {
             let target_mb = match params.vram_cache_mb {
@@ -1033,7 +1106,13 @@ impl LoadedEngine {
                 VramCacheBudget::Auto => {
                     let free_bytes = crate::cuda_moe::cuda_free_vram_bytes();
                     let free_mb = free_bytes / (1024 * 1024);
-                    let headroom_mb = if params.mtp_drafts > 0 { 512 } else { 320 };
+                    let headroom_mb = if params.mtp_drafts > 0 {
+                        512
+                    } else if params.draft_model.is_some() {
+                        384
+                    } else {
+                        320
+                    };
                     let auto_mb = free_mb.saturating_sub(headroom_mb);
                     auto_mb
                 }
