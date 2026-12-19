@@ -6,6 +6,11 @@
 
 oxide-flash keeps attention, shared weights, KV cache, and hot experts in RAM/VRAM while streaming only the cold routed experts from a packed `.oxf` file — `io_uring` + `O_DIRECT` on Linux, `F_NOCACHE` + `pread` on macOS. No OS page cache thrash, no dense-model VRAM requirements.
 
+## What's New in v0.8.0
+
+- **Zero-Replay Draft-Model Speculative Rollback** — `oxide_draft_generate` now tracks the exact prefix length decoded into `draft_ctx`, letting `oxide_draft_restore_and_sync` skip checkpoint restore and full token replay whenever the target accepts `k_draft` or `k_draft - 1` tokens (discarding the checkpoint and appending at most 1 token instead of replaying `1 + n_acc` tokens on every round).
+- **Leaner Draft Checkpoint Memory (`GPU_FALLBACK`)** — `draft_ctx` now initializes recurrent-state checkpoints with `LLAMA_SPEC_CKPT_GPU_FALLBACK` (single shadow copy, ~19 MiB) instead of allocating unused multi-step `PER_STEP` buffers, freeing extra VRAM on 6 GB GPUs.
+
 ## What's New in v0.7.0
 
 - **True Lossless Draft-Model Speculative Decoding (`--draft-model <PATH> --draft-max <N>`)** — pair any target MoE with a tiny GPU-resident draft GGUF (e.g. `Qwen3.5-0.8B-Q4_K_M`, ~530 MB) to draft 4–6 tokens and verify them in a single batched MoE forward pass, amortizing NVMe misses across multiple tokens with **100% lossless** greedy and sampled rejection verification (including full Gated DeltaNet recurrent-state checkpoint rollback on both target and draft models).

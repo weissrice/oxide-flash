@@ -525,8 +525,13 @@ static int32_t oxide_draft_generate(
         const llama_vocab * target_vocab,
         int32_t n_vocab,
         std::vector<int32_t> & out_drafts,
-        llama_batch & dbatch) {
+        llama_batch & dbatch,
+        int32_t * out_decoded_len) {
     out_drafts.clear();
+    int32_t decoded_len = 0;
+    if (out_decoded_len) {
+        *out_decoded_len = 0;
+    }
     if (!eng || !eng->draft_ctx || max_d <= 0) {
         return 0;
     }
@@ -543,18 +548,12 @@ static int32_t oxide_draft_generate(
         dbatch.logits[0] = 1;
 
         if (llama_decode(eng->draft_ctx, dbatch) != 0) {
-            if (j >= 1) {
-                // Roll back the token we just decoded to preserve the exit invariant.
-                llama_kv_cache_seq_rm(eng->draft_ctx, 0, pos, -1);
-            }
             break;
         }
+        decoded_len = j + 1;
 
         const float * dlogits = llama_get_logits_ith(eng->draft_ctx, -1);
         if (!dlogits) {
-            if (j >= 1) {
-                llama_kv_cache_seq_rm(eng->draft_ctx, 0, pos, -1);
-            }
             break;
         }
 
@@ -563,22 +562,21 @@ static int32_t oxide_draft_generate(
 
         if (j >= 1 && margin < 0.25f) {
             // Stop before adding this low-confidence tail draft.
-            // Trim the token decoded at `pos` (d[j-1]) to keep invariant [0..n_past+k_draft-1].
-            llama_kv_cache_seq_rm(eng->draft_ctx, 0, pos, -1);
+            // Keep decoded_len accurate so oxide_draft_restore_and_sync can
+            // reuse the already-decoded state when n_acc == k_draft.
             break;
         }
 
         if (d < 0 || d >= n_vocab || llama_vocab_is_eog(target_vocab, d)) {
-            if (j >= 1) {
-                // Trim the token decoded at `pos` to keep invariant [0..n_past+k_draft-1].
-                llama_kv_cache_seq_rm(eng->draft_ctx, 0, pos, -1);
-            }
             break;
         }
 
         out_drafts.push_back(static_cast<int32_t>(d));
     }
 
+    if (out_decoded_len) {
+        *out_decoded_len = decoded_len;
+    }
     return static_cast<int32_t>(out_drafts.size());
 }
 
@@ -591,15 +589,41 @@ static bool oxide_draft_restore_and_sync(
         llama_token cur,
         const std::vector<int32_t> & drafts,
         int32_t n_acc,
+        int32_t draft_decoded_len,
         llama_batch & dbatch) {
+    // We need draft_ctx to hold [cur, drafts[0..n_acc-1]] at [n_past..n_past+n_acc],
+    // i.e. want_len = 1 + n_acc tokens beyond n_past.
+    // Because oxide_draft_generate decoded a prefix of [cur, drafts[0..k_draft-1]]
+    // of length `draft_decoded_len`, we can skip checkpoint restore + replay
+    // whenever draft_decoded_len <= want_len (zero-replay fast path!).
+    const int32_t want_len = 1 + n_acc;
+    if (draft_decoded_len > 0 && draft_decoded_len <= want_len) {
+        if (dckpt_ok && dckpt_mode != LLAMA_SPEC_CKPT_NONE) {
+            llama_spec_ckpt_discard(eng->draft_ctx, dckpt_data);
+        }
+        const int32_t n_append = want_len - draft_decoded_len;
+        if (n_append == 0) {
+            return true;
+        }
+        dbatch.n_tokens = n_append;
+        for (int32_t i = 0; i < n_append; ++i) {
+            const int32_t idx = draft_decoded_len + i; // 1..n_acc
+            dbatch.token[i] = static_cast<llama_token>(drafts[static_cast<size_t>(idx - 1)]);
+            dbatch.pos[i] = n_past + idx;
+            dbatch.n_seq_id[i] = 1;
+            dbatch.seq_id[i][0] = 0;
+            dbatch.logits[i] = 0;
+        }
+        return llama_decode(eng->draft_ctx, dbatch) == 0;
+    }
+
     if (dckpt_ok && dckpt_mode != LLAMA_SPEC_CKPT_NONE) {
         llama_spec_ckpt_restore_ex(
             eng->draft_ctx, dckpt_data, 0, static_cast<llama_pos>(n_past), 0);
     } else {
         llama_kv_cache_seq_rm(eng->draft_ctx, 0, n_past, -1);
     }
-    const int32_t n_replay = 1 + n_acc;
-    dbatch.n_tokens = n_replay;
+    dbatch.n_tokens = want_len;
     dbatch.token[0] = cur;
     dbatch.pos[0] = n_past;
     dbatch.n_seq_id[0] = 1;
@@ -848,7 +872,11 @@ extern "C" int32_t oxide_engine_generate(OxideEngine * eng,
 
                 llama_ckpt_data dckpt_data{ LLAMA_CHECKPOINT_SPEC, 0, 0 };
                 int dckpt_mode = llama_spec_ckpt_init(
-                    eng->draft_ctx, dckpt_data, LLAMA_SPEC_CKPT_AUTO, eng->draft_max + 1);
+                    eng->draft_ctx, dckpt_data, LLAMA_SPEC_CKPT_GPU_FALLBACK, eng->draft_max + 1);
+                if (dckpt_mode == LLAMA_SPEC_CKPT_NONE) {
+                    dckpt_mode = llama_spec_ckpt_init(
+                        eng->draft_ctx, dckpt_data, LLAMA_SPEC_CKPT_AUTO, eng->draft_max + 1);
+                }
 
                 llama_batch dbatch = llama_batch_init(eng->draft_max + 2, 0, 1);
                 std::vector<int32_t> drafts;
@@ -905,14 +933,15 @@ extern "C" int32_t oxide_engine_generate(OxideEngine * eng,
                     auto mtp_t0 = std::chrono::steady_clock::now();
                     const bool dckpt_ok = (dckpt_mode != LLAMA_SPEC_CKPT_NONE) &&
                                           llama_spec_ckpt_save(eng->draft_ctx, dckpt_data, 0);
+                    int32_t draft_decoded_len = 0;
                     const int32_t k_draft = oxide_draft_generate(
-                        eng, cur, n_past, max_d, vocab, n_vocab, drafts, dbatch);
+                        eng, cur, n_past, max_d, vocab, n_vocab, drafts, dbatch, &draft_decoded_len);
                     auto mtp_t1 = std::chrono::steady_clock::now();
                     mtp_ms += std::chrono::duration<double, std::milli>(mtp_t1 - mtp_t0).count();
 
                     if (k_draft <= 0) {
                         if (!oxide_draft_restore_and_sync(
-                                eng, dckpt_mode, dckpt_data, dckpt_ok, n_past, cur, drafts, 0, dbatch)) {
+                                eng, dckpt_mode, dckpt_data, dckpt_ok, n_past, cur, drafts, 0, draft_decoded_len, dbatch)) {
                             llama_batch_free(dbatch);
                             llama_batch_free(batch);
                             return -6;
@@ -1001,7 +1030,7 @@ extern "C" int32_t oxide_engine_generate(OxideEngine * eng,
                         llama_spec_ckpt_discard(eng->ctx, ckpt_data);
                     }
                     if (!oxide_draft_restore_and_sync(
-                            eng, dckpt_mode, dckpt_data, dckpt_ok, n_past, cur, drafts, n_acc, dbatch)) {
+                            eng, dckpt_mode, dckpt_data, dckpt_ok, n_past, cur, drafts, n_acc, draft_decoded_len, dbatch)) {
                         llama_batch_free(dbatch);
                         llama_batch_free(batch);
                         return -6;
@@ -1850,7 +1879,11 @@ extern "C" int32_t oxide_engine_generate_sampled(OxideEngine * eng,
 
                 llama_ckpt_data dckpt_data{ LLAMA_CHECKPOINT_SPEC, 0, 0 };
                 int dckpt_mode = llama_spec_ckpt_init(
-                    eng->draft_ctx, dckpt_data, LLAMA_SPEC_CKPT_AUTO, eng->draft_max + 1);
+                    eng->draft_ctx, dckpt_data, LLAMA_SPEC_CKPT_GPU_FALLBACK, eng->draft_max + 1);
+                if (dckpt_mode == LLAMA_SPEC_CKPT_NONE) {
+                    dckpt_mode = llama_spec_ckpt_init(
+                        eng->draft_ctx, dckpt_data, LLAMA_SPEC_CKPT_AUTO, eng->draft_max + 1);
+                }
 
                 llama_batch dbatch = llama_batch_init(eng->draft_max + 2, 0, 1);
                 std::vector<int32_t> drafts;
@@ -1907,14 +1940,15 @@ extern "C" int32_t oxide_engine_generate_sampled(OxideEngine * eng,
                     auto mtp_t0 = std::chrono::steady_clock::now();
                     const bool dckpt_ok = (dckpt_mode != LLAMA_SPEC_CKPT_NONE) &&
                                           llama_spec_ckpt_save(eng->draft_ctx, dckpt_data, 0);
+                    int32_t draft_decoded_len = 0;
                     const int32_t k_draft = oxide_draft_generate(
-                        eng, cur, n_past, max_d, vocab, n_vocab, drafts, dbatch);
+                        eng, cur, n_past, max_d, vocab, n_vocab, drafts, dbatch, &draft_decoded_len);
                     auto mtp_t1 = std::chrono::steady_clock::now();
                     sampled_mtp_ms += std::chrono::duration<double, std::milli>(mtp_t1 - mtp_t0).count();
 
                     if (k_draft <= 0) {
                         if (!oxide_draft_restore_and_sync(
-                                eng, dckpt_mode, dckpt_data, dckpt_ok, n_past, cur, drafts, 0, dbatch)) {
+                                eng, dckpt_mode, dckpt_data, dckpt_ok, n_past, cur, drafts, 0, draft_decoded_len, dbatch)) {
                             llama_batch_free(dbatch);
                             llama_batch_free(batch);
                             return -6;
@@ -2015,7 +2049,7 @@ extern "C" int32_t oxide_engine_generate_sampled(OxideEngine * eng,
                         llama_spec_ckpt_discard(eng->ctx, ckpt_data);
                     }
                     if (!oxide_draft_restore_and_sync(
-                            eng, dckpt_mode, dckpt_data, dckpt_ok, n_past, cur, drafts, n_acc, dbatch)) {
+                            eng, dckpt_mode, dckpt_data, dckpt_ok, n_past, cur, drafts, n_acc, draft_decoded_len, dbatch)) {
                         llama_batch_free(dbatch);
                         llama_batch_free(batch);
                         return -6;
