@@ -27,6 +27,8 @@ jobs:
           key: ${{ runner.os }}-ik-llama-${{ hashFiles('patches/ik_llama.patch', 'scripts/setup-ik-llama.sh') }}
 
       - name: Build ik_llama.cpp (CPU-only)
+        env:
+          OXIDE_PORTABLE: "1"
         run: ./scripts/setup-ik-llama.sh
 
       - name: Test (CPU-only, no CUDA)

@@ -76,12 +76,21 @@ CMAKE_ARGS=(
     -DCMAKE_BUILD_TYPE=Release
 )
 
+if [[ "${OXIDE_PORTABLE:-0}" == "1" && "$(uname -m)" == "x86_64" ]]; then
+    log "Portable x86_64 mode: disabling GGML_NATIVE (enabling AVX2+FMA+F16C)"
+    CMAKE_ARGS+=(-DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON)
+fi
+
 if [[ "$(uname -s)" == "Darwin" ]]; then
     log "macOS detected: using Apple Silicon Metal (GGML_METAL=ON, GGML_CUDA=OFF)"
     CMAKE_ARGS+=(-DGGML_METAL=ON -DGGML_CUDA=OFF)
 elif [[ -n "${NVCC}" ]]; then
     log "CUDA compiler: ${NVCC}"
     CMAKE_ARGS+=(-DGGML_CUDA=ON -DCMAKE_CUDA_COMPILER="${NVCC}")
+    if [[ -n "${CMAKE_CUDA_ARCHITECTURES:-}" ]]; then
+        log "CUDA architectures: ${CMAKE_CUDA_ARCHITECTURES}"
+        CMAKE_ARGS+=(-DCMAKE_CUDA_ARCHITECTURES="${CMAKE_CUDA_ARCHITECTURES}")
+    fi
 else
     log "WARNING: nvcc not found; building ik_llama.cpp without CUDA (GGML_CUDA=OFF)"
     CMAKE_ARGS+=(-DGGML_CUDA=OFF)

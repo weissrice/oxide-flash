@@ -44,6 +44,8 @@ jobs:
           key: ${{ runner.os }}-ik-llama-release-${{ hashFiles('patches/ik_llama.patch', 'scripts/setup-ik-llama.sh') }}
 
       - name: Build ik_llama.cpp
+        env:
+          OXIDE_PORTABLE: "1"
         run: ./scripts/setup-ik-llama.sh
 
       - name: Build oxide-flash
@@ -105,6 +107,7 @@ jobs:
       - name: Build ik_llama.cpp (CUDA)
         env:
           CUDA_HOME: /usr/local/cuda
+          OXIDE_PORTABLE: "1"
           # CUDA 12.6 has no sm_120; restrict the CUDA arches so the build is clean.
           CMAKE_CUDA_ARCHITECTURES: '75;80;86;89;90'
         run: ./scripts/setup-ik-llama.sh
