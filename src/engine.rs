@@ -1106,10 +1106,11 @@ impl LoadedEngine {
                 VramCacheBudget::Auto => {
                     let free_bytes = crate::cuda_moe::cuda_free_vram_bytes();
                     let free_mb = free_bytes / (1024 * 1024);
-                    let headroom_mb = if params.mtp_drafts > 0 {
+                    let headroom_mb = if params.draft_model.is_some() {
+                        let d = params.draft_max.clamp(1, 12) as usize;
+                        320 + 80 * (d + 1)
+                    } else if params.mtp_drafts > 0 {
                         512
-                    } else if params.draft_model.is_some() {
-                        384
                     } else {
                         320
                     };
