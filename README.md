@@ -6,6 +6,20 @@
 
 oxide-flash keeps attention, shared weights, KV cache, and hot experts in RAM/VRAM while streaming only the cold routed experts from a packed `.oxf` file — `io_uring` + `O_DIRECT` on Linux, `F_NOCACHE` + `pread` on macOS. No OS page cache thrash, no dense-model VRAM requirements.
 
+## What's New in v0.8.1 — correctness fix (please upgrade)
+
+- **Fixed lossy speculative decoding.** On a rejected draft, `--draft-model` (greedy and sampled) and sampled `--prompt-lookup` restored the target's recurrent/KV state one step too far, which left the *rejected* token in the model's state. Output quietly got worse (and in v0.7.0 it could turn into garbage). Rollback now restores exactly `[cur, accepted drafts]` and replays when the checkpoint needs it.
+- **Retracted the v0.7.0 draft-model speedups.** The +19% / +25% numbers below were measured on corrupted output. Re-measured with the fix (RTX 4050, 200 tok):
+
+  | Model | Prompt | No draft | `--draft-model` |
+  | --- | --- | --- | --- |
+  | Tenet-16B | code | **31.1 tok/s** | 23.5 tok/s |
+  | Tenet-16B | prose | **32.7 tok/s** | 16.2 tok/s |
+  | Qwen4-35B | code | 15.1 tok/s | **16.4 tok/s** |
+  | Qwen4-35B | prose | **18.3 tok/s** | 8.7 tok/s |
+
+  Honest acceptance is 12–40%, so `--draft-model` is usually a net loss right now. Leave it off unless you've measured a win on your workload.
+
 ## What's New in v0.8.0
 
 - **Zero-Replay Draft-Model Speculative Rollback** — `oxide_draft_generate` now tracks the exact prefix length decoded into `draft_ctx`, letting `oxide_draft_restore_and_sync` skip checkpoint restore and full token replay whenever the target accepts `k_draft` or `k_draft - 1` tokens (discarding the checkpoint and appending at most 1 token instead of replaying `1 + n_acc` tokens on every round).
@@ -13,8 +27,8 @@ oxide-flash keeps attention, shared weights, KV cache, and hot experts in RAM/VR
 
 ## What's New in v0.7.0
 
-- **True Lossless Draft-Model Speculative Decoding (`--draft-model <PATH> --draft-max <N>`)** — pair any target MoE with a tiny GPU-resident draft GGUF (e.g. `Qwen3.5-0.8B-Q4_K_M`, ~530 MB) to draft 4–6 tokens and verify them in a single batched MoE forward pass, amortizing NVMe misses across multiple tokens with **100% lossless** greedy and sampled rejection verification (including full Gated DeltaNet recurrent-state checkpoint rollback on both target and draft models).
-  - Verified on RTX 4050 6 GB VRAM / 8 GB RAM (200-tok coding prompt): **Tenet-16B `31.7 → 37.7 tok/s`** (+19%, 74.8% acceptance, **-58% NVMe reads**); **Qwen4-35B `17.3 → 21.7 tok/s`** (+25%, 67.9% acceptance, **-47% NVMe reads**).
+- **True Lossless Draft-Model Speculative Decoding (`--draft-model <PATH> --draft-max <N>`)** — pair any target MoE with a tiny GPU-resident draft GGUF (e.g. `Qwen3.5-0.8B-Q4_K_M`, ~530 MB) to draft 4–6 tokens and verify them in a single batched MoE forward pass, amortizing NVMe misses across multiple tokens with greedy and sampled rejection verification (**lossless only as of v0.8.1**) (including full Gated DeltaNet recurrent-state checkpoint rollback on both target and draft models).
+  - ~~Verified +19% / +25% speedups~~ — **retracted in v0.8.1**: these were measured on corrupted output caused by a rollback bug. See v0.8.1 above.
 - **Parallel `io_uring` `ReadFixed` + `Read` Batching** — VRAM-promoted misses and host-RAM misses in the same MoE layer now submit in a single parallel `io_uring` burst instead of blocking sequentially (~17% lower `.oxf` I/O stall time).
 - **Dynamic Draft VRAM Auto-Budgeting** — `--vram-cache-mb auto` loads the draft model first and dynamically scales checkpoint headroom with `--draft-max` so 6 GB GPUs never OOM.
 

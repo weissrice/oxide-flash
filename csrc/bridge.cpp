@@ -1019,10 +1019,35 @@ extern "C" int32_t oxide_engine_generate(OxideEngine * eng,
 
                     if (n_acc < k_draft) {
                         if (ckpt_ok) {
-                            llama_spec_ckpt_restore_ex(
-                                eng->ctx, ckpt_data, 0,
-                                static_cast<llama_pos>(n_past + n_acc + 1),
-                                n_acc + 1);
+                            // Keep batch indices [0..n_acc] = [cur, d0..d_{n_acc-1}]
+                            // at positions [n_past..n_past+n_acc].
+                            const auto res = llama_spec_ckpt_restore_ex(
+                                eng->ctx, ckpt_data, 0, n_past, n_acc);
+                            if (res == LLAMA_SPEC_CKPT_RESTORE_FAILED) {
+                                llama_batch_free(dbatch);
+                                llama_batch_free(batch);
+                                return -6;
+                            }
+                            if (res == LLAMA_SPEC_CKPT_RESTORE_BASE_REPLAY_REQUIRED) {
+                                batch.n_tokens = 1 + n_acc;
+                                batch.token[0] = cur;
+                                batch.pos[0] = n_past;
+                                batch.n_seq_id[0] = 1;
+                                batch.seq_id[0][0] = 0;
+                                batch.logits[0] = 0;
+                                for (int32_t j = 0; j < n_acc; ++j) {
+                                    batch.token[j + 1] = static_cast<llama_token>(drafts[static_cast<size_t>(j)]);
+                                    batch.pos[j + 1] = n_past + 1 + j;
+                                    batch.n_seq_id[j + 1] = 1;
+                                    batch.seq_id[j + 1][0] = 0;
+                                    batch.logits[j + 1] = 0;
+                                }
+                                if (llama_decode(eng->ctx, batch) != 0) {
+                                    llama_batch_free(dbatch);
+                                    llama_batch_free(batch);
+                                    return -6;
+                                }
+                            }
                         } else {
                             llama_kv_cache_seq_rm(eng->ctx, 0, n_past + 1 + n_acc, -1);
                         }
@@ -2038,10 +2063,35 @@ extern "C" int32_t oxide_engine_generate_sampled(OxideEngine * eng,
 
                     if (n_acc < k_draft) {
                         if (ckpt_ok) {
-                            llama_spec_ckpt_restore_ex(
-                                eng->ctx, ckpt_data, 0,
-                                static_cast<llama_pos>(n_past + n_acc + 1),
-                                n_acc + 1);
+                            // Keep batch indices [0..n_acc] = [cur, d0..d_{n_acc-1}]
+                            // at positions [n_past..n_past+n_acc].
+                            const auto res = llama_spec_ckpt_restore_ex(
+                                eng->ctx, ckpt_data, 0, n_past, n_acc);
+                            if (res == LLAMA_SPEC_CKPT_RESTORE_FAILED) {
+                                llama_batch_free(dbatch);
+                                llama_batch_free(batch);
+                                return -6;
+                            }
+                            if (res == LLAMA_SPEC_CKPT_RESTORE_BASE_REPLAY_REQUIRED) {
+                                batch.n_tokens = 1 + n_acc;
+                                batch.token[0] = cur;
+                                batch.pos[0] = n_past;
+                                batch.n_seq_id[0] = 1;
+                                batch.seq_id[0][0] = 0;
+                                batch.logits[0] = 0;
+                                for (int32_t j = 0; j < n_acc; ++j) {
+                                    batch.token[j + 1] = static_cast<llama_token>(drafts[static_cast<size_t>(j)]);
+                                    batch.pos[j + 1] = n_past + 1 + j;
+                                    batch.n_seq_id[j + 1] = 1;
+                                    batch.seq_id[j + 1][0] = 0;
+                                    batch.logits[j + 1] = 0;
+                                }
+                                if (llama_decode(eng->ctx, batch) != 0) {
+                                    llama_batch_free(dbatch);
+                                    llama_batch_free(batch);
+                                    return -6;
+                                }
+                            }
                         } else {
                             llama_kv_cache_seq_rm(eng->ctx, 0, n_past + 1 + n_acc, -1);
                         }
@@ -2202,10 +2252,33 @@ extern "C" int32_t oxide_engine_generate_sampled(OxideEngine * eng,
 
                     if (n_acc < k_draft) {
                         if (ckpt_ok) {
-                            llama_spec_ckpt_restore_ex(
-                                eng->ctx, ckpt_data, 0,
-                                static_cast<llama_pos>(n_past + n_acc + 1),
-                                n_acc + 1);
+                            // Keep batch indices [0..n_acc] = [cur, d0..d_{n_acc-1}]
+                            // at positions [n_past..n_past+n_acc].
+                            const auto res = llama_spec_ckpt_restore_ex(
+                                eng->ctx, ckpt_data, 0, n_past, n_acc);
+                            if (res == LLAMA_SPEC_CKPT_RESTORE_FAILED) {
+                                llama_batch_free(batch);
+                                return -6;
+                            }
+                            if (res == LLAMA_SPEC_CKPT_RESTORE_BASE_REPLAY_REQUIRED) {
+                                batch.n_tokens = 1 + n_acc;
+                                batch.token[0] = cur;
+                                batch.pos[0] = n_past;
+                                batch.n_seq_id[0] = 1;
+                                batch.seq_id[0][0] = 0;
+                                batch.logits[0] = 0;
+                                for (int32_t j = 0; j < n_acc; ++j) {
+                                    batch.token[j + 1] = static_cast<llama_token>(drafts[static_cast<size_t>(j)]);
+                                    batch.pos[j + 1] = n_past + 1 + j;
+                                    batch.n_seq_id[j + 1] = 1;
+                                    batch.seq_id[j + 1][0] = 0;
+                                    batch.logits[j + 1] = 0;
+                                }
+                                if (llama_decode(eng->ctx, batch) != 0) {
+                                    llama_batch_free(batch);
+                                    return -6;
+                                }
+                            }
                         } else {
                             llama_kv_cache_seq_rm(eng->ctx, 0, n_past + n_acc + 1, -1);
                         }
