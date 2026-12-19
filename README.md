@@ -6,6 +6,13 @@
 
 oxide-flash keeps attention, shared weights, KV cache, and hot experts in RAM/VRAM while streaming only the cold routed experts from a packed `.oxf` file — `io_uring` + `O_DIRECT` on Linux, `F_NOCACHE` + `pread` on macOS. No OS page cache thrash, no dense-model VRAM requirements.
 
+## What's New in v0.7.0
+
+- **True Lossless Draft-Model Speculative Decoding (`--draft-model <PATH> --draft-max <N>`)** — pair any target MoE with a tiny GPU-resident draft GGUF (e.g. `Qwen3.5-0.8B-Q4_K_M`, ~530 MB) to draft 4–6 tokens and verify them in a single batched MoE forward pass, amortizing NVMe misses across multiple tokens with **100% lossless** greedy and sampled rejection verification (including full Gated DeltaNet recurrent-state checkpoint rollback on both target and draft models).
+  - Verified on RTX 4050 6 GB VRAM / 8 GB RAM (200-tok coding prompt): **Tenet-16B `31.7 → 37.7 tok/s`** (+19%, 74.8% acceptance, **-58% NVMe reads**); **Qwen4-35B `17.3 → 21.7 tok/s`** (+25%, 67.9% acceptance, **-47% NVMe reads**).
+- **Parallel `io_uring` `ReadFixed` + `Read` Batching** — VRAM-promoted misses and host-RAM misses in the same MoE layer now submit in a single parallel `io_uring` burst instead of blocking sequentially (~17% lower `.oxf` I/O stall time).
+- **Dynamic Draft VRAM Auto-Budgeting** — `--vram-cache-mb auto` loads the draft model first and dynamically scales checkpoint headroom with `--draft-max` so 6 GB GPUs never OOM.
+
 ## What's New in v0.6.0
 
 - **Lossless speculative decoding everywhere** — `--prompt-lookup N` now works at `temperature > 0` via rejection sampling that preserves the target distribution exactly, and `--seed` makes sampled output deterministic and reproducible.
