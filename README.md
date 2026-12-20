@@ -6,6 +6,14 @@
 
 oxide-flash keeps attention, shared weights, KV cache, and hot experts in RAM/VRAM while streaming only the cold routed experts from a packed `.oxf` file — `io_uring` + `O_DIRECT` on Linux, `F_NOCACHE` + `pread` on macOS. No OS page cache thrash, no dense-model VRAM requirements.
 
+## What's New in v0.8.2
+
+- **NVMe KV + Gated DeltaNet Session Checkpointing** — persist and restore full attention KV + recurrent DeltaNet state directly on NVMe so resuming or switching long chats skips re-prefilling:
+  - CLI (`run`): `--save-session <PATH>` and `--load-session <PATH>` with pure-append prefix reuse.
+  - HTTP (`serve --session-dir <DIR>`): `GET /v1/sessions`, `POST /v1/sessions/save`, `POST /v1/sessions/load`, and `DELETE /v1/sessions/<name>` (strict sanitized session names).
+  - Verified on `Tenet-16B` (`q4_0` KV, 1,803-token buried-fact prompt): saved `72.7 MiB` in `56.6 ms`, restored in `60.3 ms`, cutting prefill from `12.39 s` → `1.16 s` incl. load (**10.7× faster resume**) with exact recall.
+- **Adaptive `--draft-model` Auto-Disable** — when `--draft-model` is enabled and rolling 8-round draft acceptance drops below `30%`, drafting automatically disables for the rest of the turn while keeping `draft_last_tokens` synchronized for multi-turn `serve` sessions. Cut worst-case prose slowdowns in half (`Tenet-16B`: `16.2 → 27.4 tok/s`, `Qwen4-35B`: `8.7 → 13.5 tok/s`).
+
 ## What's New in v0.8.1 — correctness fix (please upgrade)
 
 - **Fixed lossy speculative decoding.** On a rejected draft, `--draft-model` (greedy and sampled) and sampled `--prompt-lookup` restored the target's recurrent/KV state one step too far, which left the *rejected* token in the model's state. Output quietly got worse (and in v0.7.0 it could turn into garbage). Rollback now restores exactly `[cur, accepted drafts]` and replays when the checkpoint needs it.
@@ -170,8 +178,8 @@ All flags are long-form; run `oxide-flash <subcommand> --help` for the authorita
 | --- | --- | --- |
 | `inspect` | `<model.gguf>` | Inspect GGUF metadata, tensor layout, and routed expert slices |
 | `bench` | `<model.gguf> [--layers 21] [--cache-mb 256] [--steps 20] [--beta 0.15]` | Benchmark NVMe streaming of routed MoE experts |
-| `run` | `<model.gguf> [--prompt <TEXT>] [--max-tokens 64] [--cpu-layers 21] [--cache-mb 256] [--beta 0.0] [--beta-rel 0.0] [--threads 6] [--n-ctx 1024] [--ssd-stream] [--madvise-evict] [--prefetch] [--profile] [--save-profile <PATH>] [--oxf <PATH>] [--auto-pack] [--drop-miss-weight 0.0] [--vram-cache-mb 0] [--prewarm-profile <PATH>] [--mtp-drafts 0] [--lora <PATH>] [--kv-type f16]` | Real inference through the ik_llama.cpp bridge |
-| `serve` | `<model.gguf> [--host 127.0.0.1] [--port 8080] [--oxf <PATH>] [--no-auto-pack] [--lora <PATH>] [--prewarm-profile <PATH>] [--vram-cache-mb 0] [--cache-mb 256] [--beta 0.0] [--beta-rel 0.0] [--drop-miss-weight 0.0] [--threads 6] [--n-ctx 4096] [--cpu-layers 21] [--kv-type f16] [--mtp-drafts 0]` | OpenAI-compatible HTTP/SSE server + embedded web UI |
+| `run` | `<model.gguf> [--prompt <TEXT>] [--max-tokens 64] [--cpu-layers 21] [--cache-mb 256] [--beta 0.0] [--beta-rel 0.0] [--threads 6] [--n-ctx 1024] [--ssd-stream] [--madvise-evict] [--prefetch] [--profile] [--save-profile <PATH>] [--oxf <PATH>] [--auto-pack] [--drop-miss-weight 0.0] [--vram-cache-mb 0] [--prewarm-profile <PATH>] [--mtp-drafts 0] [--lora <PATH>] [--kv-type f16] [--load-session <PATH>] [--save-session <PATH>]` | Real inference through the ik_llama.cpp bridge |
+| `serve` | `<model.gguf> [--host 127.0.0.1] [--port 8080] [--oxf <PATH>] [--no-auto-pack] [--lora <PATH>] [--prewarm-profile <PATH>] [--vram-cache-mb 0] [--cache-mb 256] [--beta 0.0] [--beta-rel 0.0] [--drop-miss-weight 0.0] [--threads 6] [--n-ctx 4096] [--cpu-layers 21] [--kv-type f16] [--mtp-drafts 0] [--session-dir <DIR>]` | OpenAI-compatible HTTP/SSE server + embedded web UI |
 | `pack` | `<model.gguf> --out <PATH> [--profile-file <PATH>] [--layers 21]` | Pack trailing routed experts into a page-aligned `.oxf` |
 | `bench-oxf` | `<model.gguf> <model.oxf> [--profile-file <PATH>] [--cache-mb 256] [--steps 40] [--beta 0.015]` | Head-to-head GGUF vs `.oxf` `io_uring` `O_DIRECT` benchmark |
 | `bench-moe` | `<model.gguf> <model.oxf> [--profile-file <PATH>] [--cache-mb 256] [--steps 20] [--threads 6] [--beta 0.015] [--no-pipeline]` | Bit-exact pure-Rust SwiGLU MoE forward benchmark over `.oxf` |
