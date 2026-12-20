@@ -4357,9 +4357,18 @@ mod m15_tests {
                 up_ttype: TTYPE_Q8_0,
                 down_ttype: TTYPE_Q8_0,
             };
+            let precision = SlotPrecision::from_uniform(&geom)?;
+            let mut x_q8 = Vec::new();
+            quantize_row_q8_k(&x, &mut x_q8);
+            let (mut gate_out, mut up_out, mut act, mut act_q8, mut down_out) =
+                (vec![0.0f32; INTER], vec![0.0f32; INTER], vec![0.0f32; INTER], Vec::new(), vec![0.0f32; H]);
             let mut expected = vec![0.0f32; H];
-            forward_expert(&blobs[0], &geom, &x, 0.6, &mut expected)?;
-            forward_expert(&blobs[1], &geom, &x, 0.4, &mut expected)?;
+            for &(idx, w) in &[(0usize, 0.6f32), (1usize, 0.4f32)] {
+                forward_expert_with_buffers_q8_precision(
+                    &blobs[idx], &geom, &precision, &x_q8, w,
+                    &mut gate_out, &mut up_out, &mut act, &mut act_q8, &mut down_out, &mut expected,
+                )?;
+            }
 
             let mut out = vec![0.0f32; H];
             backend.forward_layer(
