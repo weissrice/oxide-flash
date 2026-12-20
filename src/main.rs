@@ -284,6 +284,18 @@ enum Commands {
         /// Number of trailing layers to pack
         #[arg(long, default_value_t = 21)]
         layers: usize,
+        /// Requantize cold experts to this type (iq3_s, q3_k, q2_k, iq2_s)
+        #[arg(long, value_name = "TYPE")]
+        cold_quant: Option<oxf::ColdQuant>,
+        /// Cumulative router mass fraction kept native per profiled layer
+        #[arg(long, default_value_t = 0.80)]
+        hot_mass_frac: f64,
+        /// Keep this many leading model layers entirely native
+        #[arg(long, default_value_t = 4)]
+        native_first_layers: u32,
+        /// Also requantize ffn_down projections of cold experts
+        #[arg(long, default_value_t = false)]
+        quantize_down: bool,
     },
     /// Head-to-head GGUF vs packed .oxf io_uring O_DIRECT benchmark
     BenchOxf {
@@ -678,7 +690,20 @@ fn main() -> Result<()> {
             out,
             profile_file,
             layers,
-        } => pack(&model, &out, profile_file.as_deref(), layers),
+            cold_quant,
+            hot_mass_frac,
+            native_first_layers,
+            quantize_down,
+        } => pack(
+            &model,
+            &out,
+            profile_file.as_deref(),
+            layers,
+            cold_quant,
+            hot_mass_frac,
+            native_first_layers,
+            quantize_down,
+        ),
         Commands::BenchOxf {
             model,
             oxf,
@@ -730,6 +755,10 @@ fn pack(
     out_path: &PathBuf,
     profile_path: Option<&std::path::Path>,
     layers: usize,
+    cold_quant: Option<oxf::ColdQuant>,
+    hot_mass_frac: f64,
+    native_first_layers: u32,
+    quantize_down: bool,
 ) -> Result<()> {
     let model = gguf::load(model_path)
         .with_context(|| format!("failed to load {}", model_path.display()))?;
@@ -740,7 +769,14 @@ fn pack(
         ),
         None => None,
     };
-    let stats = oxf::pack_oxf(&model, model_path, out_path, layers, saved.as_ref())?;
+    let policy = oxf::PackPolicy {
+        cold_quant,
+        hot_mass_frac,
+        native_first_layers,
+        quantize_down,
+    };
+    let stats =
+        oxf::pack_oxf_with_policy(&model, model_path, out_path, layers, saved.as_ref(), &policy)?;
     println!("oxide-flash pack");
     println!("  model: {}", model_path.display());
     println!("  out:   {}", out_path.display());
@@ -760,6 +796,9 @@ fn pack(
     );
     if let Some(path) = profile_path {
         println!("  profile: {}", path.display());
+    }
+    if let Some(report) = &stats.report {
+        println!("{}", report.format_summary());
     }
     Ok(())
 }

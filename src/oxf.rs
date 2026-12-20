@@ -26,7 +26,12 @@
 
 use crate::gguf::{align_up, FileSlice, GgufModel};
 use crate::profile::SavedProfile;
+use crate::quant::{
+    qk_for_ttype, requantize_matrix_streaming, row_bytes_for, TTYPE_IQ2_S, TTYPE_IQ3_S,
+    TTYPE_Q2_K, TTYPE_Q3_K,
+};
 use anyhow::{anyhow, bail, Context, Result};
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -55,6 +60,141 @@ pub const OXF_FLAG_ALL_NATIVE: u32 = 1 << 0;
 pub const OXF_SLOT_FLAG_COLD: u8 = 1 << 0;
 /// Reusable streaming buffer for `pack_oxf` (bounded memory).
 const COPY_BUF_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColdQuant {
+    Iq3S,
+    Q3K,
+    Q2K,
+    Iq2S,
+}
+
+impl ColdQuant {
+    pub fn ttype(&self) -> u32 {
+        match self {
+            ColdQuant::Iq3S => TTYPE_IQ3_S,
+            ColdQuant::Q3K => TTYPE_Q3_K,
+            ColdQuant::Q2K => TTYPE_Q2_K,
+            ColdQuant::Iq2S => TTYPE_IQ2_S,
+        }
+    }
+}
+
+impl std::fmt::Display for ColdQuant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            ColdQuant::Iq3S => "iq3_s",
+            ColdQuant::Q3K => "q3_k",
+            ColdQuant::Q2K => "q2_k",
+            ColdQuant::Iq2S => "iq2_s",
+        })
+    }
+}
+
+impl std::str::FromStr for ColdQuant {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "iq3_s" => Ok(ColdQuant::Iq3S),
+            "q3_k" => Ok(ColdQuant::Q3K),
+            "q2_k" => Ok(ColdQuant::Q2K),
+            "iq2_s" => Ok(ColdQuant::Iq2S),
+            other => Err(format!(
+                "invalid cold quant '{other}' (expected iq3_s, q3_k, q2_k, or iq2_s)"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PackPolicy {
+    pub cold_quant: Option<ColdQuant>,
+    pub hot_mass_frac: f64,
+    pub native_first_layers: u32,
+    pub quantize_down: bool,
+}
+
+impl Default for PackPolicy {
+    fn default() -> Self {
+        Self {
+            cold_quant: None,
+            hot_mass_frac: 0.80,
+            native_first_layers: 4,
+            quantize_down: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MixedPrecisionReport {
+    pub cold_quant: ColdQuant,
+    pub hot_mass_frac: f64,
+    pub native_first_layers: u32,
+    pub quantize_down: bool,
+    pub hot_experts: u64,
+    pub cold_experts: u64,
+    pub unprofiled_experts: u64,
+    pub router_mass_preserved_pct: f64,
+    pub native_payload_bytes: u64,
+    pub mixed_payload_bytes: u64,
+    pub native_padded_bytes: u64,
+    pub mixed_padded_bytes: u64,
+}
+
+impl MixedPrecisionReport {
+    pub fn format_summary(&self) -> String {
+        let payload_saved = self
+            .native_payload_bytes
+            .saturating_sub(self.mixed_payload_bytes);
+        let payload_saved_pct = if self.native_payload_bytes > 0 {
+            payload_saved as f64 * 100.0 / self.native_payload_bytes as f64
+        } else {
+            0.0
+        };
+        let padded_saved = self
+            .native_padded_bytes
+            .saturating_sub(self.mixed_padded_bytes);
+        let padded_saved_pct = if self.native_padded_bytes > 0 {
+            padded_saved as f64 * 100.0 / self.native_padded_bytes as f64
+        } else {
+            0.0
+        };
+        format!(
+            "mixed-precision report:\n  \
+             cold_quant: {}\n  \
+             hot_mass_frac: {:.3}\n  \
+             native_first_layers: {}\n  \
+             quantize_down: {}\n  \
+             hot_experts: {}\n  \
+             cold_experts: {}\n  \
+             unprofiled_experts: {}\n  \
+             router_mass_preserved_pct: {:.2}\n  \
+             native_payload_bytes: {}\n  \
+             mixed_payload_bytes: {}\n  \
+             payload_saved_bytes: {} ({:.2}%)\n  \
+             native_padded_bytes: {}\n  \
+             mixed_padded_bytes: {}\n  \
+             padded_saved_bytes: {} ({:.2}%)",
+            self.cold_quant,
+            self.hot_mass_frac,
+            self.native_first_layers,
+            self.quantize_down,
+            self.hot_experts,
+            self.cold_experts,
+            self.unprofiled_experts,
+            self.router_mass_preserved_pct,
+            self.native_payload_bytes,
+            self.mixed_payload_bytes,
+            payload_saved,
+            payload_saved_pct,
+            self.native_padded_bytes,
+            self.mixed_padded_bytes,
+            padded_saved,
+            padded_saved_pct,
+        )
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OxfHeader {
@@ -163,6 +303,7 @@ pub struct OxfPackStats {
     pub bytes_written: u64,
     pub elapsed: Duration,
     pub mb_per_sec: f64,
+    pub report: Option<MixedPrecisionReport>,
 }
 
 #[derive(Debug, Clone)]
@@ -573,6 +714,79 @@ fn native_layer_ttypes(model: &GgufModel, layer: u32) -> Result<(u8, u8, u8)> {
     ))
 }
 
+fn source_row_bytes_for(ttype: u32, n_per_row: usize) -> Result<usize> {
+    match ttype {
+        0 => n_per_row
+            .checked_mul(4)
+            .ok_or_else(|| anyhow!("F32 source row size overflow")),
+        1 => n_per_row
+            .checked_mul(2)
+            .ok_or_else(|| anyhow!("F16 source row size overflow")),
+        _ => row_bytes_for(ttype, n_per_row),
+    }
+}
+
+fn layer_expert_dims(model: &GgufModel, layer: u32) -> Result<(usize, usize)> {
+    let gate_name = format!("blk.{layer}.ffn_gate_exps.weight");
+    let gate = model
+        .tensors
+        .iter()
+        .find(|tensor| tensor.name == gate_name)
+        .ok_or_else(|| anyhow!("missing GGUF tensor {gate_name}"))?;
+    if gate.dims.len() < 2 {
+        bail!("GGUF tensor {gate_name} has fewer than 2 dimensions");
+    }
+    let hidden_dim = usize::try_from(gate.dims[0])
+        .with_context(|| format!("{gate_name} hidden dimension {} does not fit usize", gate.dims[0]))?;
+    let inter_dim = usize::try_from(gate.dims[1])
+        .with_context(|| format!("{gate_name} inter dimension {} does not fit usize", gate.dims[1]))?;
+
+    let down_name = format!("blk.{layer}.ffn_down_exps.weight");
+    let down = model
+        .tensors
+        .iter()
+        .find(|tensor| tensor.name == down_name)
+        .ok_or_else(|| anyhow!("missing GGUF tensor {down_name}"))?;
+    if down.dims.len() < 2 || down.dims[0] != gate.dims[1] || down.dims[1] != gate.dims[0] {
+        bail!(
+            "GGUF tensor {down_name} dims {:?} do not match {gate_name} dims {:?}",
+            down.dims,
+            gate.dims
+        );
+    }
+    Ok((hidden_dim, inter_dim))
+}
+
+fn cold_target(
+    cold_ttype: u32,
+    cold_qk: usize,
+    nrows: usize,
+    n_per_row: usize,
+    src_row_bytes: usize,
+) -> Result<Option<(u8, u32)>> {
+    if n_per_row % cold_qk != 0 {
+        return Ok(None);
+    }
+    let dst_row_bytes = row_bytes_for(cold_ttype, n_per_row)?;
+    if dst_row_bytes >= src_row_bytes {
+        return Ok(None);
+    }
+    let dst_len = nrows
+        .checked_mul(dst_row_bytes)
+        .ok_or_else(|| anyhow!("cold tensor byte length overflow"))?;
+    let dst_len = u32::try_from(dst_len)
+        .with_context(|| format!("cold tensor of {dst_len} bytes is too large"))?;
+    Ok(Some((cold_ttype as u8, dst_len)))
+}
+
+fn read_exact_at(src: &mut File, offset: u64, buf: &mut [u8]) -> Result<()> {
+    src.seek(SeekFrom::Start(offset))
+        .with_context(|| format!("failed to seek source at {offset}"))?;
+    src.read_exact(buf)
+        .with_context(|| format!("failed to read {} bytes at {offset}", buf.len()))?;
+    Ok(())
+}
+
 /// Pack the routed experts of the trailing `layers` transformer blocks into a
 /// new `.oxf` file.
 ///
@@ -587,6 +801,29 @@ pub fn pack_oxf(
     layers: usize,
     profile: Option<&SavedProfile>,
 ) -> Result<OxfPackStats> {
+    pack_oxf_with_policy(
+        model,
+        gguf_path,
+        out_path,
+        layers,
+        profile,
+        &PackPolicy::default(),
+    )
+}
+
+/// Pack routed experts into an `.oxf` v2 file using profile-guided
+/// mixed-precision policy.
+pub fn pack_oxf_with_policy(
+    model: &GgufModel,
+    gguf_path: &Path,
+    out_path: &Path,
+    layers: usize,
+    profile: Option<&SavedProfile>,
+    policy: &PackPolicy,
+) -> Result<OxfPackStats> {
+    if policy.cold_quant.is_some() && profile.is_none() {
+        bail!("--cold-quant requires --profile-file (Profile v2 with router mass)");
+    }
     let expert_count = model.info.expert_count;
     if expert_count == 0 {
         bail!("model has no MoE experts (expert_count is 0)");
@@ -639,13 +876,80 @@ pub fn pack_oxf(
         layer: u32,
         order: Vec<u32>,
         slots: Vec<OxfSlot>,
+        native_ttypes: [u8; 3],
+        dims: Option<(usize, usize)>,
     }
+
+    let cold_quant = policy.cold_quant;
+    let cold_ttype = cold_quant.map(|quant| quant.ttype());
+    let cold_qk = match cold_ttype {
+        Some(ttype) => Some(
+            qk_for_ttype(ttype)
+                .ok_or_else(|| anyhow!("cold quantization type {ttype} has no block size"))?,
+        ),
+        None => None,
+    };
 
     let mut plans: Vec<LayerPlan> = Vec::with_capacity(num_layers as usize);
     let mut cursor = data_offset;
+    let mut any_compressed = false;
+    let mut hot_experts = 0u64;
+    let mut cold_experts = 0u64;
+    let mut unprofiled_experts = 0u64;
+    let mut native_payload_bytes = 0u64;
+    let mut mixed_payload_bytes = 0u64;
+    let mut native_padded_bytes = 0u64;
+    let mut mixed_padded_bytes = 0u64;
+    let mut total_router_mass = 0.0f64;
+    let mut preserved_router_mass = 0.0f64;
+
     for &layer in &active_layers {
         let order = permutation_for_layer(layer, expert_count, profile)?;
         let (gate_ttype, up_ttype, down_ttype) = native_layer_ttypes(model, layer)?;
+        let native_ttypes = [gate_ttype, up_ttype, down_ttype];
+        let dims = if cold_quant.is_some() {
+            Some(layer_expert_dims(model, layer)?)
+        } else {
+            None
+        };
+        let dims_rows = match dims {
+            Some((hidden_dim, inter_dim)) => Some((
+                hidden_dim,
+                inter_dim,
+                source_row_bytes_for(gate_ttype as u32, hidden_dim)?,
+                source_row_bytes_for(up_ttype as u32, hidden_dim)?,
+                source_row_bytes_for(down_ttype as u32, inter_dim)?,
+            )),
+            None => None,
+        };
+
+        let mut native_layer = cold_quant.is_none() || layer < policy.native_first_layers;
+        let mut hot_set: HashSet<u32> = HashSet::new();
+        if cold_quant.is_some() && !native_layer {
+            let prof = profile.expect("profile checked when cold_quant is set");
+            let has_stats = prof.expert_stats.keys().any(|(l, _)| *l == layer);
+            let has_perm = prof.perms.contains_key(&layer);
+            if !has_stats && !has_perm {
+                unprofiled_experts += expert_count as u64;
+                native_layer = true;
+            } else {
+                hot_set = prof
+                    .hot_experts_by_mass(layer, policy.hot_mass_frac)
+                    .into_iter()
+                    .collect();
+            }
+        }
+
+        if cold_quant.is_some() {
+            if let Some(prof) = profile {
+                for ((l, _), (_count, mass)) in &prof.expert_stats {
+                    if *l == layer {
+                        total_router_mass += mass.max(0.0);
+                    }
+                }
+            }
+        }
+
         // Table rows are indexed by expert id; `slot_index` records where the
         // expert physically lives inside the layer's data region.
         let placeholder = OxfSlot {
@@ -666,27 +970,102 @@ pub fn pack_oxf(
                 .experts
                 .expert_slices(layer, expert)
                 .ok_or_else(|| anyhow!("missing expert slices for layer {layer}, expert {expert}"))?;
-            let total = slices.total_len();
-            let padded = align_up(total, OXF_PAGE_SIZE as u64)?;
-            let padded_len = u32::try_from(padded)
-                .with_context(|| format!("expert block of {padded} bytes is too large"))?;
+            let original_total = slices.total_len();
             let gate_len = u32::try_from(slices.gate.len)
                 .with_context(|| format!("gate tensor of {layer}/{expert} is too large"))?;
             let up_len = u32::try_from(slices.up.len)
                 .with_context(|| format!("up tensor of {layer}/{expert} is too large"))?;
             let down_len = u32::try_from(slices.down.len)
                 .with_context(|| format!("down tensor of {layer}/{expert} is too large"))?;
+
+            let mut dst_gate_ttype = gate_ttype;
+            let mut dst_up_ttype = up_ttype;
+            let mut dst_down_ttype = down_ttype;
+            let mut dst_gate_len = gate_len;
+            let mut dst_up_len = up_len;
+            let mut dst_down_len = down_len;
+
+            let is_native = native_layer || hot_set.contains(&expert);
+            if !is_native {
+                let target_ttype = cold_ttype.expect("cold ttype set for cold experts");
+                let target_qk = cold_qk.expect("cold qk set for cold experts");
+                let (hidden_dim, inter_dim, gate_src_row_bytes, up_src_row_bytes, down_src_row_bytes) =
+                    dims_rows.expect("cold dims set for cold experts");
+                if let Some((ttype, len)) = cold_target(
+                    target_ttype,
+                    target_qk,
+                    inter_dim,
+                    hidden_dim,
+                    gate_src_row_bytes,
+                )? {
+                    dst_gate_ttype = ttype;
+                    dst_gate_len = len;
+                }
+                if let Some((ttype, len)) = cold_target(
+                    target_ttype,
+                    target_qk,
+                    inter_dim,
+                    hidden_dim,
+                    up_src_row_bytes,
+                )? {
+                    dst_up_ttype = ttype;
+                    dst_up_len = len;
+                }
+                if policy.quantize_down {
+                    if let Some((ttype, len)) = cold_target(
+                        target_ttype,
+                        target_qk,
+                        hidden_dim,
+                        inter_dim,
+                        down_src_row_bytes,
+                    )? {
+                        dst_down_ttype = ttype;
+                        dst_down_len = len;
+                    }
+                }
+            }
+
+            let changed = dst_gate_ttype != gate_ttype
+                || dst_up_ttype != up_ttype
+                || dst_down_ttype != down_ttype;
+            if cold_quant.is_some() {
+                if changed {
+                    cold_experts += 1;
+                    any_compressed = true;
+                } else {
+                    hot_experts += 1;
+                }
+                if !changed {
+                    if let Some(prof) = profile {
+                        if let Some((_count, mass)) = prof.expert_stats.get(&(layer, expert)) {
+                            preserved_router_mass += mass.max(0.0);
+                        }
+                    }
+                }
+            }
+            let flags = if changed { OXF_SLOT_FLAG_COLD } else { 0 };
+            let mixed_total =
+                dst_gate_len as u64 + dst_up_len as u64 + dst_down_len as u64;
+            let padded = align_up(mixed_total, OXF_PAGE_SIZE as u64)?;
+            let padded_len = u32::try_from(padded)
+                .with_context(|| format!("expert block of {padded} bytes is too large"))?;
+            let native_padded = align_up(original_total, OXF_PAGE_SIZE as u64)?;
+            native_payload_bytes += original_total;
+            mixed_payload_bytes += mixed_total;
+            native_padded_bytes += native_padded;
+            mixed_padded_bytes += padded;
+
             slots[expert as usize] = OxfSlot {
                 offset: cursor,
-                gate_len,
-                up_len,
-                down_len,
+                gate_len: dst_gate_len,
+                up_len: dst_up_len,
+                down_len: dst_down_len,
                 padded_len,
                 slot_index: slot_index as u32,
-                gate_ttype,
-                up_ttype,
-                down_ttype,
-                flags: 0,
+                gate_ttype: dst_gate_ttype,
+                up_ttype: dst_up_ttype,
+                down_ttype: dst_down_ttype,
+                flags,
             };
             cursor = cursor
                 .checked_add(padded)
@@ -696,6 +1075,8 @@ pub fn pack_oxf(
             layer,
             order,
             slots,
+            native_ttypes,
+            dims,
         });
     }
     let total_bytes = cursor;
@@ -714,7 +1095,11 @@ pub fn pack_oxf(
         expert_used_count: model.info.expert_used_count,
         table_offset,
         table_entries,
-        flags: OXF_FLAG_ALL_NATIVE,
+        flags: if any_compressed {
+            0
+        } else {
+            OXF_FLAG_ALL_NATIVE
+        },
     };
     writer
         .write_all(&encode_header(&header))
@@ -735,24 +1120,80 @@ pub fn pack_oxf(
     // right file without reopening per tensor.
     let mut shard_files: Vec<Option<File>> = Vec::new();
     let mut buf = vec![0u8; COPY_BUF_BYTES];
+    let mut raw_tensor_buf: Vec<u8> = Vec::new();
+    let mut quant_buf: Vec<u8> = Vec::new();
     let mut experts = 0u64;
     for plan in &plans {
         for &expert in &plan.order {
             let slices = model
                 .experts
                 .expert_slices(plan.layer, expert)
-                .ok_or_else(|| anyhow!("missing expert slices for layer {}, expert {expert}", plan.layer))?;
-            for slice in slices.as_array() {
-                let src = shard_file(
-                    &mut shard_files,
-                    model,
-                    gguf_path,
-                    slice.shard_index,
-                )?;
-                copy_range(src, &mut writer, slice.offset, slice.len, &mut buf)?;
+                .ok_or_else(|| {
+                    anyhow!(
+                        "missing expert slices for layer {}, expert {expert}",
+                        plan.layer
+                    )
+                })?;
+            let slot = &plan.slots[expert as usize];
+            let dst_lengths = [slot.gate_len, slot.up_len, slot.down_len];
+            let dst_ttypes = [slot.gate_ttype, slot.up_ttype, slot.down_ttype];
+            let src_slices = slices.as_array();
+            for idx in 0..3 {
+                let slice = src_slices[idx];
+                let src_ttype = plan.native_ttypes[idx] as u32;
+                let dst_ttype = dst_ttypes[idx] as u32;
+                let expected_dst_len = dst_lengths[idx] as u64;
+                if dst_ttype == src_ttype {
+                    let src = shard_file(
+                        &mut shard_files,
+                        model,
+                        gguf_path,
+                        slice.shard_index,
+                    )?;
+                    copy_range(src, &mut writer, slice.offset, slice.len, &mut buf)?;
+                } else {
+                    let (hidden_dim, inter_dim) = plan
+                        .dims
+                        .ok_or_else(|| anyhow!("missing layer dimensions for requantization"))?;
+                    let (nrows, n_per_row) = if idx == 2 {
+                        (hidden_dim, inter_dim)
+                    } else {
+                        (inter_dim, hidden_dim)
+                    };
+                    let src = shard_file(
+                        &mut shard_files,
+                        model,
+                        gguf_path,
+                        slice.shard_index,
+                    )?;
+                    let raw_len = usize::try_from(slice.len)
+                        .context("expert tensor length does not fit usize")?;
+                    raw_tensor_buf.resize(raw_len, 0);
+                    read_exact_at(src, slice.offset, &mut raw_tensor_buf)?;
+                    quant_buf.clear();
+                    let written = requantize_matrix_streaming(
+                        src_ttype,
+                        dst_ttype,
+                        &raw_tensor_buf,
+                        nrows,
+                        n_per_row,
+                        &mut quant_buf,
+                    )?;
+                    if quant_buf.len() as u64 != expected_dst_len
+                        || written as u64 != expected_dst_len
+                    {
+                        bail!(
+                            "requantized tensor length {} (reported {written}) does not match expected {expected_dst_len}",
+                            quant_buf.len()
+                        );
+                    }
+                    writer
+                        .write_all(&quant_buf)
+                        .context("failed to write requantized expert tensor")?;
+                }
             }
-            let padded = plan.slots[expert as usize].padded_len as u64;
-            write_padding(&mut writer, padded - slices.total_len())?;
+            let padded = slot.padded_len as u64;
+            write_padding(&mut writer, padded - slot.payload_len())?;
             experts += 1;
         }
     }
@@ -767,6 +1208,31 @@ pub fn pack_oxf(
         0.0
     };
 
+    let report = match policy.cold_quant {
+        Some(cold_quant) => {
+            let router_mass_preserved_pct = if total_router_mass > 0.0 {
+                (preserved_router_mass / total_router_mass * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+            Some(MixedPrecisionReport {
+                cold_quant,
+                hot_mass_frac: policy.hot_mass_frac,
+                native_first_layers: policy.native_first_layers,
+                quantize_down: policy.quantize_down,
+                hot_experts,
+                cold_experts,
+                unprofiled_experts,
+                router_mass_preserved_pct,
+                native_payload_bytes,
+                mixed_payload_bytes,
+                native_padded_bytes,
+                mixed_padded_bytes,
+            })
+        }
+        None => None,
+    };
+
     Ok(OxfPackStats {
         first_layer,
         num_layers,
@@ -774,6 +1240,7 @@ pub fn pack_oxf(
         bytes_written: total_bytes,
         elapsed,
         mb_per_sec,
+        report,
     })
 }
 
@@ -1280,5 +1747,192 @@ mod tests {
                 len: slot.padded_len as u64, shard_index: 0 });
         }
         slices
+    }
+
+    fn write_q8_mixed_test_gguf(path: &Path) {
+        use crate::quant::{BLOCK_Q8_0_BYTES, TTYPE_Q8_0};
+
+        const EXPERTS: u32 = 4;
+        const LAYERS: u32 = 2;
+        const HIDDEN: u64 = 256;
+        const INTER: u64 = 256;
+        const ALIGNMENT: u64 = 32;
+
+        let row_bytes = row_bytes_for(TTYPE_Q8_0, HIDDEN as usize).expect("Q8_0 row bytes");
+        let tensor_bytes_per_expert = INTER as usize * row_bytes;
+        let tensor_bytes = tensor_bytes_per_expert * EXPERTS as usize;
+        let mut out = Vec::new();
+        let put_u32 = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
+        let put_u64 = |out: &mut Vec<u8>, v: u64| out.extend_from_slice(&v.to_le_bytes());
+        let put_str = |out: &mut Vec<u8>, s: &str| {
+            out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        };
+
+        out.extend_from_slice(b"GGUF");
+        put_u32(&mut out, 3);
+        put_u64(&mut out, (LAYERS * 3) as u64);
+        put_u64(&mut out, 6);
+
+        put_str(&mut out, "general.architecture");
+        put_u32(&mut out, 8);
+        put_str(&mut out, "testmoe");
+
+        for (key, value) in [
+            ("testmoe.block_count", LAYERS),
+            ("testmoe.expert_count", EXPERTS),
+            ("testmoe.expert_used_count", 2),
+            ("testmoe.embedding_length", HIDDEN as u32),
+        ] {
+            put_str(&mut out, key);
+            put_u32(&mut out, 4);
+            put_u32(&mut out, value);
+        }
+
+        put_str(&mut out, "general.alignment");
+        put_u32(&mut out, 4);
+        put_u32(&mut out, ALIGNMENT as u32);
+
+        let layer_bytes = tensor_bytes * 3;
+        for layer in 0..LAYERS {
+            for (kind, name) in [
+                (0u32, "ffn_gate_exps.weight"),
+                (1, "ffn_up_exps.weight"),
+                (2, "ffn_down_exps.weight"),
+            ] {
+                let (dim0, dim1) = if kind == 2 {
+                    (INTER, HIDDEN)
+                } else {
+                    (HIDDEN, INTER)
+                };
+                put_str(&mut out, &format!("blk.{layer}.{name}"));
+                put_u32(&mut out, 2);
+                put_u64(&mut out, dim0);
+                put_u64(&mut out, dim1);
+                put_u32(&mut out, TTYPE_Q8_0);
+                let rel =
+                    layer as u64 * layer_bytes as u64 + kind as u64 * tensor_bytes as u64;
+                put_u64(&mut out, rel);
+            }
+        }
+
+        while out.len() as u64 % ALIGNMENT != 0 {
+            out.push(0);
+        }
+
+        let blocks_per_expert = tensor_bytes_per_expert / BLOCK_Q8_0_BYTES;
+        for layer in 0..LAYERS {
+            for kind in 0..3u32 {
+                for expert in 0..EXPERTS {
+                    for b in 0..blocks_per_expert {
+                        let d_bits: u16 =
+                            0x2800 + (((layer + kind + expert) % 4) as u16) * 0x0400;
+                        out.extend_from_slice(&d_bits.to_le_bytes());
+                        for j in 0..32usize {
+                            let q = (((b + j * 3 + expert as usize * 5 + layer as usize * 7
+                                + kind as usize * 11)
+                                % 29) as i32
+                                - 14) as i8;
+                            out.push(q as u8);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut file = File::create(path).expect("create Q8_0 test gguf");
+        file.write_all(&out).expect("write Q8_0 test gguf");
+        file.flush().expect("flush Q8_0 test gguf");
+    }
+
+    fn mixed_test_profile() -> SavedProfile {
+        let mut perms = std::collections::HashMap::new();
+        perms.insert(0, vec![0, 1, 2, 3]);
+        perms.insert(1, vec![0, 1, 2, 3]);
+        let mut expert_stats = std::collections::HashMap::new();
+        for layer in 0..2u32 {
+            expert_stats.insert((layer, 0), (10, 0.3));
+            expert_stats.insert((layer, 1), (10, 0.3));
+            expert_stats.insert((layer, 2), (5, 0.2));
+            expert_stats.insert((layer, 3), (5, 0.2));
+        }
+        SavedProfile {
+            first_layer: 0,
+            total_layers: 2,
+            expert_count: 4,
+            perms,
+            traces: Vec::new(),
+            version: 2,
+            expert_stats,
+        }
+    }
+
+    #[test]
+    fn pack_oxf_mixed_precision_compresses_cold_experts_and_keeps_down_native() -> Result<()> {
+        use crate::quant::{TTYPE_Q8_0};
+
+        let gguf_path = temp_path("pack-mixed.gguf");
+        let oxf_path = temp_path("pack-mixed.oxf");
+        write_q8_mixed_test_gguf(&gguf_path);
+
+        let result = (|| -> Result<()> {
+            let model = crate::gguf::load(&gguf_path)?;
+            let profile = mixed_test_profile();
+            let policy = PackPolicy {
+                cold_quant: Some(ColdQuant::Q2K),
+                hot_mass_frac: 0.5,
+                native_first_layers: 0,
+                quantize_down: false,
+            };
+            let stats = pack_oxf_with_policy(
+                &model,
+                &gguf_path,
+                &oxf_path,
+                2,
+                Some(&profile),
+                &policy,
+            )?;
+
+            let oxf = OxfFile::open_header(&oxf_path)?;
+            assert_eq!(oxf.header.version, 2);
+            assert!(!oxf.header.is_all_native());
+
+            let q8_row = row_bytes_for(TTYPE_Q8_0, 256)?;
+            let q2_row = row_bytes_for(TTYPE_Q2_K, 256)?;
+            let q8_tensor = (256 * q8_row) as u32;
+            let q2_tensor = (256 * q2_row) as u32;
+            for layer in 0..2u32 {
+                for expert in 0..4u32 {
+                    let slot = oxf.slot(layer, expert).expect("expert slot");
+                    if expert < 2 {
+                        assert_eq!(slot.gate_ttype as u32, TTYPE_Q8_0);
+                        assert_eq!(slot.up_ttype as u32, TTYPE_Q8_0);
+                        assert_eq!(slot.down_ttype as u32, TTYPE_Q8_0);
+                        assert_eq!(slot.gate_len, q8_tensor);
+                        assert_eq!(slot.up_len, q8_tensor);
+                        assert_eq!(slot.down_len, q8_tensor);
+                        assert_eq!(slot.flags, 0);
+                    } else {
+                        assert_eq!(slot.gate_ttype as u32, TTYPE_Q2_K);
+                        assert_eq!(slot.up_ttype as u32, TTYPE_Q2_K);
+                        assert_eq!(slot.down_ttype as u32, TTYPE_Q8_0);
+                        assert_eq!(slot.gate_len, q2_tensor);
+                        assert_eq!(slot.up_len, q2_tensor);
+                        assert_eq!(slot.down_len, q8_tensor);
+                        assert_eq!(slot.flags, OXF_SLOT_FLAG_COLD);
+                    }
+                }
+            }
+
+            let report = stats.report.as_ref().expect("mixed precision report");
+            assert!(report.mixed_payload_bytes < report.native_payload_bytes);
+            assert_eq!(report.cold_experts, 4);
+            assert_eq!(report.hot_experts, 4);
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_file(&gguf_path);
+        let _ = std::fs::remove_file(&oxf_path);
+        result
     }
 }

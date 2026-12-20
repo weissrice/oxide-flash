@@ -3643,6 +3643,14 @@ extern "C" {
         dst: *mut f32,
         k: i64,
     ) -> bool;
+    fn oxide_ggml_quantize_rows(
+        dst_ttype: i32,
+        src_f32: *const f32,
+        dst: *mut std::ffi::c_void,
+        dst_cap: i64,
+        nrows: i64,
+        n_per_row: i64,
+    ) -> i64;
 }
 
 /// Call ggml's own `to_float` trait for the given type. Used for parity tests
@@ -3650,6 +3658,22 @@ extern "C" {
 pub fn ggml_dequantize_row(ttype: u32, src: &[u8], dst: &mut [f32]) -> bool {
     if dst.is_empty() {
         return false;
+    }
+    if ttype == 1 {
+        let Some(needed) = dst.len().checked_mul(2) else {
+            return false;
+        };
+        if src.len() < needed {
+            return false;
+        }
+        return unsafe {
+            oxide_ggml_dequantize_row(
+                ttype as i32,
+                src.as_ptr() as *const std::ffi::c_void,
+                dst.as_mut_ptr(),
+                dst.len() as i64,
+            )
+        };
     }
     let Some(qk) = qk_for_ttype(ttype) else {
         return false;
@@ -3676,6 +3700,139 @@ pub fn ggml_dequantize_row(ttype: u32, src: &[u8], dst: &mut [f32]) -> bool {
             dst.len() as i64,
         )
     }
+}
+
+/// Quantize `nrows * n_per_row` F32 weights into `dst_ttype` via ik_llama's
+/// `ggml_quantize_chunk` bridge.
+pub fn ggml_quantize_rows(
+    dst_ttype: u32,
+    src_f32: &[f32],
+    nrows: usize,
+    n_per_row: usize,
+    dst: &mut [u8],
+) -> Result<usize> {
+    let expected_src = match nrows.checked_mul(n_per_row) {
+        Some(n) => n,
+        None => bail!("quantize source element count overflow"),
+    };
+    if src_f32.len() != expected_src {
+        bail!(
+            "quantize source length {} does not match nrows * n_per_row = {expected_src}",
+            src_f32.len()
+        );
+    }
+    let Some(nrows_i64) = i64::try_from(nrows).ok() else {
+        bail!("quantize nrows {nrows} does not fit in i64");
+    };
+    let Some(n_per_row_i64) = i64::try_from(n_per_row).ok() else {
+        bail!("quantize n_per_row {n_per_row} does not fit in i64");
+    };
+    let Some(dst_cap_i64) = i64::try_from(dst.len()).ok() else {
+        bail!("quantize destination capacity {} does not fit in i64", dst.len());
+    };
+    let written = unsafe {
+        oxide_ggml_quantize_rows(
+            dst_ttype as i32,
+            src_f32.as_ptr(),
+            dst.as_mut_ptr() as *mut std::ffi::c_void,
+            dst_cap_i64,
+            nrows_i64,
+            n_per_row_i64,
+        )
+    };
+    if written < 0 {
+        bail!("ggml_quantize_rows failed for tensor type {dst_ttype} with code {written}");
+    }
+    Ok(written as usize)
+}
+
+/// Requantize a row-major matrix from `src_ttype` to `dst_ttype` in bounded
+/// chunks, appending the result to `dst`. Returns total bytes written.
+pub fn requantize_matrix_streaming(
+    src_ttype: u32,
+    dst_ttype: u32,
+    src: &[u8],
+    nrows: usize,
+    n_per_row: usize,
+    dst: &mut Vec<u8>,
+) -> Result<usize> {
+    let src_row_bytes = match src_ttype {
+        0 => n_per_row
+            .checked_mul(4)
+            .ok_or_else(|| anyhow::anyhow!("F32 source row size overflow"))?,
+        1 => n_per_row
+            .checked_mul(2)
+            .ok_or_else(|| anyhow::anyhow!("F16 source row size overflow"))?,
+        _ => row_bytes_for(src_ttype, n_per_row)?,
+    };
+    let dst_row_bytes = row_bytes_for(dst_ttype, n_per_row)?;
+    let expected_src = nrows
+        .checked_mul(src_row_bytes)
+        .ok_or_else(|| anyhow::anyhow!("requantize source byte count overflow"))?;
+    if src.len() != expected_src {
+        bail!(
+            "requantize source length {} does not match nrows * src_row_bytes = {expected_src}",
+            src.len()
+        );
+    }
+
+    const CHUNK_ROWS: usize = 64;
+    let max_chunk_rows = nrows.min(CHUNK_ROWS);
+    let max_f32_len = max_chunk_rows
+        .checked_mul(n_per_row)
+        .ok_or_else(|| anyhow::anyhow!("requantize F32 chunk size overflow"))?;
+    let max_dst_len = max_chunk_rows
+        .checked_mul(dst_row_bytes)
+        .ok_or_else(|| anyhow::anyhow!("requantize output chunk size overflow"))?;
+    let mut f32_chunk: Vec<f32> = Vec::with_capacity(max_f32_len);
+    let mut dst_chunk: Vec<u8> = Vec::with_capacity(max_dst_len);
+
+    let mut processed = 0usize;
+    let mut total_written = 0usize;
+    while processed < nrows {
+        let chunk_rows = (nrows - processed).min(CHUNK_ROWS);
+        let chunk_f32_len = chunk_rows
+            .checked_mul(n_per_row)
+            .ok_or_else(|| anyhow::anyhow!("requantize F32 chunk size overflow"))?;
+        f32_chunk.resize(chunk_f32_len, 0.0);
+
+        for row in 0..chunk_rows {
+            let row_index = processed + row;
+            let src_start = row_index * src_row_bytes;
+            let src_row = &src[src_start..src_start + src_row_bytes];
+            let dst_f32_row =
+                &mut f32_chunk[row * n_per_row..(row + 1) * n_per_row];
+            if src_ttype == 0 {
+                for (j, bytes) in src_row.chunks_exact(4).enumerate() {
+                    dst_f32_row[j] =
+                        f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                }
+            } else if !ggml_dequantize_row(src_ttype, src_row, dst_f32_row) {
+                bail!("failed to dequantize row {row_index} for tensor type {src_ttype}");
+            }
+        }
+
+        let chunk_dst_len = chunk_rows
+            .checked_mul(dst_row_bytes)
+            .ok_or_else(|| anyhow::anyhow!("requantize output chunk size overflow"))?;
+        dst_chunk.resize(chunk_dst_len, 0);
+        let written = ggml_quantize_rows(
+            dst_ttype,
+            &f32_chunk,
+            chunk_rows,
+            n_per_row,
+            &mut dst_chunk,
+        )?;
+        if written != chunk_dst_len {
+            bail!(
+                "requantize wrote {written} bytes, expected {chunk_dst_len}"
+            );
+        }
+        dst.extend_from_slice(&dst_chunk);
+        total_written += written;
+        processed += chunk_rows;
+    }
+    Ok(total_written)
 }
 
 #[cfg(test)]
@@ -4761,6 +4918,81 @@ mod tests {
                     out_q8[r]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn requantize_matrix_streaming_roundtrip_all_cold_targets() {
+        let nrows = 4usize;
+        let n_per_row = QK_K;
+        let mut rng = Rng::new(0x6d32_7265_7175_616e);
+
+        let mut original = Vec::with_capacity(nrows * n_per_row);
+        for row in 0..nrows {
+            for col in 0..n_per_row {
+                let wave = ((row * 37 + col * 13) % 29) as f32 / 29.0 - 0.5;
+                original.push(rng.next_f32() * 1.5 + wave);
+            }
+        }
+
+        let q8_row_bytes = row_bytes_for(TTYPE_Q8_0, n_per_row).unwrap();
+        let mut q8 = vec![0u8; nrows * q8_row_bytes];
+        let written =
+            ggml_quantize_rows(TTYPE_Q8_0, &original, nrows, n_per_row, &mut q8)
+                .expect("quantize Q8_0 matrix");
+        assert_eq!(written, q8.len());
+
+        for ttype in [TTYPE_IQ3_S, TTYPE_Q3_K, TTYPE_Q2_K, TTYPE_IQ2_S] {
+            let mut requantized = Vec::new();
+            let total = requantize_matrix_streaming(
+                TTYPE_Q8_0,
+                ttype,
+                &q8,
+                nrows,
+                n_per_row,
+                &mut requantized,
+            )
+            .expect("requantize matrix");
+            let dst_row_bytes = row_bytes_for(ttype, n_per_row).unwrap();
+            let expected_len = nrows * dst_row_bytes;
+            assert_eq!(
+                total, expected_len,
+                "ttype {ttype} reported byte count"
+            );
+            assert_eq!(
+                requantized.len(),
+                expected_len,
+                "ttype {ttype} output byte count"
+            );
+
+            let mut dequantized = vec![0.0f32; nrows * n_per_row];
+            for row in 0..nrows {
+                let src_row = &requantized[row * dst_row_bytes..(row + 1) * dst_row_bytes];
+                let dst_row = &mut dequantized[row * n_per_row..(row + 1) * n_per_row];
+                match ttype {
+                    TTYPE_IQ3_S => dequantize_row_iq3_s(src_row, dst_row),
+                    TTYPE_Q3_K => dequantize_row_q3_k(src_row, dst_row),
+                    TTYPE_Q2_K => dequantize_row_q2_k(src_row, dst_row),
+                    TTYPE_IQ2_S => dequantize_row_iq2_s(src_row, dst_row),
+                    _ => unreachable!(),
+                }
+            }
+
+            let mut dot = 0.0f64;
+            let mut norm_orig = 0.0f64;
+            let mut norm_deq = 0.0f64;
+            for (&a, &b) in original.iter().zip(dequantized.iter()) {
+                let a = a as f64;
+                let b = b as f64;
+                dot += a * b;
+                norm_orig += a * a;
+                norm_deq += b * b;
+            }
+            let cosine = dot / (norm_orig.sqrt() * norm_deq.sqrt());
+            assert!(
+                cosine > 0.85,
+                "ttype {ttype} cosine similarity {cosine} below 0.85"
+            );
         }
     }
 }

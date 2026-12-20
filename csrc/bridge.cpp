@@ -10,6 +10,7 @@ void llama_set_mtp_target_context(struct llama_context * ctx, struct llama_conte
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <random>
 #include <string>
@@ -69,6 +70,53 @@ extern "C" bool oxide_ggml_dequantize_row(int32_t ttype, const void * src, float
     }
     traits.to_float(src, dst, k);
     return true;
+}
+
+// Quantize `nrows * n_per_row` F32 weights into `dst_ttype` using ik_llama's
+// `ggml_quantize_chunk` (which calls `ggml_quantize_init` internally).
+// Returns bytes written (>0) on success, or negative error code:
+//  -1: invalid args or exception
+//  -2: dst_ttype requires an importance matrix (not supported here)
+//  -3: invalid block size or n_per_row not divisible by block size
+//  -4: dst_cap too small for nrows * ggml_row_size(type, n_per_row)
+//  -5: ggml_quantize_chunk returned unexpected byte count
+extern "C" int64_t oxide_ggml_quantize_rows(
+        int32_t dst_ttype,
+        const float * src_f32,
+        void * dst,
+        int64_t dst_cap,
+        int64_t nrows,
+        int64_t n_per_row) {
+    try {
+        if (!src_f32 || !dst || nrows <= 0 || n_per_row <= 0 ||
+            dst_ttype < 0 || dst_ttype >= static_cast<int32_t>(GGML_TYPE_COUNT)) {
+            return -1;
+        }
+        oxide_ensure_ggml_initialized();
+        const enum ggml_type type = static_cast<enum ggml_type>(dst_ttype);
+        if (ggml_quantize_requires_imatrix(type)) {
+            return -2;
+        }
+        const int64_t blck = ggml_blck_size(type);
+        if (blck <= 0 || (n_per_row % blck) != 0) {
+            return -3;
+        }
+        const size_t row_bytes = ggml_row_size(type, n_per_row);
+        if (row_bytes == 0 ||
+            static_cast<size_t>(nrows) > std::numeric_limits<size_t>::max() / row_bytes) {
+            return -4;
+        }
+        const size_t expected = static_cast<size_t>(nrows) * row_bytes;
+        if (expected > static_cast<size_t>(std::numeric_limits<int64_t>::max()) ||
+            dst_cap < static_cast<int64_t>(expected)) {
+            return -4;
+        }
+        const size_t written = ggml_quantize_chunk(
+            type, src_f32, dst, 0, nrows, n_per_row, nullptr, nullptr);
+        return written == expected ? static_cast<int64_t>(written) : -5;
+    } catch (...) {
+        return -1;
+    }
 }
 
 struct OxideEngine {
