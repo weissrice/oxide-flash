@@ -93,6 +93,25 @@ fn oxf_slot_precision(oxf: &OxfFile, key: ExpertKey, geom: &MoeGeometry) -> Resu
     SlotPrecision::from_oxf_slot(slot, geom)
 }
 
+/// O(1) lookup into the validated per-(layer, expert) precision table built at
+/// open time. Falls back to parsing the `.oxf` slot only when the table has no
+/// entry (e.g. zero-padded slots that were not pre-validated).
+#[inline]
+fn cached_slot_precision(
+    oxf: &OxfFile,
+    cache: &[Option<SlotPrecision>],
+    key: ExpertKey,
+    geom: &MoeGeometry,
+) -> Result<SlotPrecision> {
+    if let Some(rel_layer) = key.layer.checked_sub(oxf.header.first_layer) {
+        let idx = rel_layer as usize * oxf.header.expert_count as usize + key.expert as usize;
+        if let Some(precision) = cache.get(idx).copied().flatten() {
+            return Ok(precision);
+        }
+    }
+    oxf_slot_precision(oxf, key, geom)
+}
+
 fn checked_rows_bytes(ttype: u32, n_rows: usize, n_cols: usize) -> Result<usize> {
     let row_bytes = row_bytes_for(ttype, n_cols)?;
     n_rows
@@ -2290,6 +2309,9 @@ pub struct OxfLiveMoeBackend {
     max_inter: usize,
     geoms: HashMap<u32, MoeGeometry>,
     layer_uniform_native: HashMap<u32, bool>,
+    /// Validated slot precision per `(layer - first_layer) * expert_count + expert`,
+    /// populated during `open()` so hot routing never re-parses `.oxf` slots.
+    slot_precisions: Vec<Option<SlotPrecision>>,
     pool: MoeThreadPool,
     /// Persistent TinyLFU frequency table (`num_layers * expert_count`, ~20 KB)
     /// that survives RAM cache eviction so genuinely hot experts earn VRAM admission.
@@ -2356,6 +2378,7 @@ impl OxfLiveMoeBackend {
         let mut max_inter = 0usize;
         let mut max_expert_bytes = 0usize;
         let mut max_expert_bytes_all = 0usize;
+        let mut slot_precisions = vec![None; num_layers.saturating_mul(expert_count)];
         // Exclude trailing MTP/NextN layers from VRAM slot sizing: a larger-quant
         // MTP expert (e.g. Q8_0 blk.40) must not inflate the slot size for every
         // main layer (observable in `nvidia-smi` as doubled VRAM consumption).
@@ -2363,6 +2386,7 @@ impl OxfLiveMoeBackend {
         let main_end = end - nextn;
         for layer in first..end {
             let g = geometry_for_layer(model, layer)?;
+            let rel_layer = (layer - first) as usize;
             let (gl, ul, dl) = expected_expert_lengths(&g)?;
             let expert_bytes = gl + ul + dl;
             max_expert_bytes_all = max_expert_bytes_all.max(expert_bytes);
@@ -2374,6 +2398,10 @@ impl OxfLiveMoeBackend {
                     if slot.padded_len > 0 {
                         let prec = SlotPrecision::from_oxf_slot(slot, &g)?;
                         let bytes = prec.payload_len();
+                        let idx = rel_layer * expert_count + e as usize;
+                        if let Some(entry) = slot_precisions.get_mut(idx) {
+                            *entry = Some(prec);
+                        }
                         max_expert_bytes_all = max_expert_bytes_all.max(bytes);
                         if layer < main_end {
                             max_expert_bytes = max_expert_bytes.max(bytes);
@@ -2425,6 +2453,7 @@ impl OxfLiveMoeBackend {
             max_inter,
             geoms,
             layer_uniform_native,
+            slot_precisions,
             pool,
             expert_freq: vec![0u16; num_layers.saturating_mul(expert_count)],
             freq_routes: 0,
@@ -2483,7 +2512,7 @@ impl OxfLiveMoeBackend {
     }
 
     fn slot_precision(&self, key: ExpertKey, geom: &MoeGeometry) -> Result<SlotPrecision> {
-        oxf_slot_precision(&self.oxf, key, geom)
+        cached_slot_precision(&self.oxf, &self.slot_precisions, key, geom)
     }
 
     #[inline]
@@ -3091,7 +3120,7 @@ impl OxfLiveMoeBackend {
                         continue;
                     }
                     let freq = freq_of(key);
-                    let precision = oxf_slot_precision(&self.oxf, key, &geom)?;
+                    let precision = cached_slot_precision(&self.oxf, &self.slot_precisions, key, &geom)?;
                     if let Some(slot) = vram.get_slot(&key) {
                         vram.set_hits(&key, freq);
                         unique_keys.push(key);
@@ -3548,7 +3577,7 @@ impl OxfLiveMoeBackend {
                         }
                         let w = active_weights[idx];
                         let freq = freq_of(key);
-                        let precision = oxf_slot_precision(&self.oxf, key, &geom)?;
+                        let precision = cached_slot_precision(&self.oxf, &self.slot_precisions, key, &geom)?;
                         if let Some(slot) = vram.get_slot(&key) {
                             vram.set_hits(&key, freq);
                             res_gpu_slots.push(slot);
@@ -3633,7 +3662,7 @@ impl OxfLiveMoeBackend {
                             continue;
                         }
                         let w = active_weights[idx];
-                        let precision = oxf_slot_precision(&self.oxf, key, &geom)?;
+                        let precision = cached_slot_precision(&self.oxf, &self.slot_precisions, key, &geom)?;
                         if let Some(slice) = self.cache.peek_slice(&key) {
                             res_cpu_entries.push(ExpertInput {
                                 addr: slice.as_ptr() as usize,
@@ -3682,7 +3711,7 @@ impl OxfLiveMoeBackend {
                     &vram_staged
                 {
                     let committed = if let Some(ref mut vram) = self.vram {
-                        let precision = oxf_slot_precision(&self.oxf, *key, &geom)?;
+                        let precision = cached_slot_precision(&self.oxf, &self.slot_precisions, *key, &geom)?;
                         vram.commit_stage_upload_with_precision(
                             *key,
                             *stage_idx,
@@ -3770,7 +3799,7 @@ impl OxfLiveMoeBackend {
                         }
                         let w = active_weights[idx];
                         let freq = freq_of(key);
-                        let precision = oxf_slot_precision(&self.oxf, key, &geom)?;
+                        let precision = cached_slot_precision(&self.oxf, &self.slot_precisions, key, &geom)?;
                         if let Some(slot) = vram.get_slot(&key) {
                             vram.set_hits(&key, freq);
                             miss_gpu_slots.push(slot);
@@ -3852,7 +3881,7 @@ impl OxfLiveMoeBackend {
                             continue;
                         }
                         let w = active_weights[idx];
-                        let precision = oxf_slot_precision(&self.oxf, key, &geom)?;
+                        let precision = cached_slot_precision(&self.oxf, &self.slot_precisions, key, &geom)?;
                         if let Some(slice) = self.cache.peek_slice(&key) {
                             miss_cpu_entries.push(ExpertInput {
                                 addr: slice.as_ptr() as usize,
@@ -3917,7 +3946,7 @@ impl OxfLiveMoeBackend {
                         &vram_staged
                     {
                         let committed = if let Some(ref mut vram) = self.vram {
-                            let precision = oxf_slot_precision(&self.oxf, *key, &geom)?;
+                            let precision = cached_slot_precision(&self.oxf, &self.slot_precisions, *key, &geom)?;
                             vram.commit_stage_upload_with_precision(
                                 *key,
                                 *stage_idx,
@@ -4009,7 +4038,7 @@ impl OxfLiveMoeBackend {
                     for (idx, &key) in active_keys.iter().enumerate() {
                         let w = active_weights[idx];
                         let freq = freq_of(key);
-                        let precision = oxf_slot_precision(&self.oxf, key, &geom)?;
+                        let precision = cached_slot_precision(&self.oxf, &self.slot_precisions, key, &geom)?;
                         if let Some(slot) = vram.get_slot(&key) {
                             vram.set_hits(&key, freq);
                             gpu_slots.push(slot);
@@ -4091,7 +4120,7 @@ impl OxfLiveMoeBackend {
                     let mut entries: Vec<ExpertInput> = Vec::with_capacity(active_keys.len());
                     for (idx, &key) in active_keys.iter().enumerate() {
                         let w = active_weights[idx];
-                        let precision = oxf_slot_precision(&self.oxf, key, &geom)?;
+                        let precision = cached_slot_precision(&self.oxf, &self.slot_precisions, key, &geom)?;
                         if let Some(slice) = self.cache.peek_slice(&key) {
                             entries.push(ExpertInput {
                                 addr: slice.as_ptr() as usize,

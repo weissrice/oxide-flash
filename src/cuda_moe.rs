@@ -201,6 +201,11 @@ pub struct VramExpertPool {
     pub vram_evictions: u64,
     pub vram_bytes_uploaded: u64,
     slot_precisions: Vec<Option<SlotPrecision>>,
+    scratch_gate_ttypes: Vec<u32>,
+    scratch_up_ttypes: Vec<u32>,
+    scratch_down_ttypes: Vec<u32>,
+    scratch_gate_lens: Vec<usize>,
+    scratch_up_lens: Vec<usize>,
 }
 
 #[cfg(oxide_cuda)]
@@ -249,6 +254,11 @@ impl VramExpertPool {
             tick: 0,
             entries: HashMap::with_capacity(num_slots),
             slot_precisions: vec![None; num_slots],
+            scratch_gate_ttypes: Vec::with_capacity(num_slots.max(8)),
+            scratch_up_ttypes: Vec::with_capacity(num_slots.max(8)),
+            scratch_down_ttypes: Vec::with_capacity(num_slots.max(8)),
+            scratch_gate_lens: Vec::with_capacity(num_slots.max(8)),
+            scratch_up_lens: Vec::with_capacity(num_slots.max(8)),
             free_slots,
             vram_hits: 0,
             vram_misses: 0,
@@ -399,6 +409,42 @@ impl VramExpertPool {
     #[allow(dead_code)]
     pub fn slot_precision(&self, slot: u32) -> Option<SlotPrecision> {
         self.slot_precisions.get(slot as usize).copied().flatten()
+    }
+
+    /// Reject mixed-precision launches whose requested precision disagrees with
+    /// the precision recorded when the slot was uploaded.
+    fn validate_slot_precisions(
+        &self,
+        slot_indices: &[u32],
+        precisions: &[SlotPrecision],
+    ) -> Result<()> {
+        if slot_indices.len() != precisions.len() {
+            bail!("mixed-precision launch length mismatch");
+        }
+        for (i, &slot) in slot_indices.iter().enumerate() {
+            if let Some(recorded) = self.slot_precisions.get(slot as usize).copied().flatten() {
+                if recorded != precisions[i] {
+                    bail!(
+                        "mixed-precision launch precision mismatch for slot {slot}: uploaded expert has {recorded:?}, launch requested {:?}",
+                        precisions[i]
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn fill_mixed_scratch(&mut self, precisions: &[SlotPrecision]) {
+        self.scratch_gate_ttypes.clear();
+        self.scratch_up_ttypes.clear();
+        self.scratch_down_ttypes.clear();
+        self.scratch_gate_lens.clear();
+        self.scratch_up_lens.clear();
+        self.scratch_gate_ttypes.extend(precisions.iter().map(|p| p.gate_ttype));
+        self.scratch_up_ttypes.extend(precisions.iter().map(|p| p.up_ttype));
+        self.scratch_down_ttypes.extend(precisions.iter().map(|p| p.down_ttype));
+        self.scratch_gate_lens.extend(precisions.iter().map(|p| p.gate_len));
+        self.scratch_up_lens.extend(precisions.iter().map(|p| p.up_len));
     }
 
     /// Return the two CUDA-pinned staging buffers (ptr, capacity bytes) used for
@@ -643,11 +689,8 @@ impl VramExpertPool {
         if slot_indices.len() != weights.len() || slot_indices.len() != precisions.len() {
             bail!("mixed-precision launch length mismatch");
         }
-        let gate_ttypes: Vec<u32> = precisions.iter().map(|p| p.gate_ttype).collect();
-        let up_ttypes: Vec<u32> = precisions.iter().map(|p| p.up_ttype).collect();
-        let down_ttypes: Vec<u32> = precisions.iter().map(|p| p.down_ttype).collect();
-        let gate_lens: Vec<usize> = precisions.iter().map(|p| p.gate_len).collect();
-        let up_lens: Vec<usize> = precisions.iter().map(|p| p.up_len).collect();
+        self.validate_slot_precisions(slot_indices, precisions)?;
+        self.fill_mixed_scratch(precisions);
         let ok = unsafe {
             oxide_cuda_moe_launch_mixed_async(
                 self.ctx,
@@ -657,11 +700,11 @@ impl VramExpertPool {
                 x.as_ptr(),
                 geom.hidden_dim as i32,
                 geom.inter_dim as i32,
-                gate_ttypes.as_ptr(),
-                up_ttypes.as_ptr(),
-                down_ttypes.as_ptr(),
-                gate_lens.as_ptr(),
-                up_lens.as_ptr(),
+                self.scratch_gate_ttypes.as_ptr(),
+                self.scratch_up_ttypes.as_ptr(),
+                self.scratch_down_ttypes.as_ptr(),
+                self.scratch_gate_lens.as_ptr(),
+                self.scratch_up_lens.as_ptr(),
             )
         };
         if !ok {
@@ -692,11 +735,8 @@ impl VramExpertPool {
         {
             bail!("mixed-precision batched launch length mismatch");
         }
-        let gate_ttypes: Vec<u32> = precisions.iter().map(|p| p.gate_ttype).collect();
-        let up_ttypes: Vec<u32> = precisions.iter().map(|p| p.up_ttype).collect();
-        let down_ttypes: Vec<u32> = precisions.iter().map(|p| p.down_ttype).collect();
-        let gate_lens: Vec<usize> = precisions.iter().map(|p| p.gate_len).collect();
-        let up_lens: Vec<usize> = precisions.iter().map(|p| p.up_len).collect();
+        self.validate_slot_precisions(unique_slots, precisions)?;
+        self.fill_mixed_scratch(precisions);
         let ok = unsafe {
             oxide_cuda_moe_launch_batched_mixed_async(
                 self.ctx,
@@ -711,11 +751,11 @@ impl VramExpertPool {
                 n_tokens as i32,
                 geom.hidden_dim as i32,
                 geom.inter_dim as i32,
-                gate_ttypes.as_ptr(),
-                up_ttypes.as_ptr(),
-                down_ttypes.as_ptr(),
-                gate_lens.as_ptr(),
-                up_lens.as_ptr(),
+                self.scratch_gate_ttypes.as_ptr(),
+                self.scratch_up_ttypes.as_ptr(),
+                self.scratch_down_ttypes.as_ptr(),
+                self.scratch_gate_lens.as_ptr(),
+                self.scratch_up_lens.as_ptr(),
             )
         };
         if !ok {
@@ -739,11 +779,11 @@ impl VramExpertPool {
             out.fill(0.0);
             return Ok(());
         }
-        let gate_ttypes: Vec<u32> = precisions.iter().map(|p| p.gate_ttype).collect();
-        let up_ttypes: Vec<u32> = precisions.iter().map(|p| p.up_ttype).collect();
-        let down_ttypes: Vec<u32> = precisions.iter().map(|p| p.down_ttype).collect();
-        let gate_lens: Vec<usize> = precisions.iter().map(|p| p.gate_len).collect();
-        let up_lens: Vec<usize> = precisions.iter().map(|p| p.up_len).collect();
+        if slot_indices.len() != weights.len() || slot_indices.len() != precisions.len() {
+            bail!("mixed-precision launch length mismatch");
+        }
+        self.validate_slot_precisions(slot_indices, precisions)?;
+        self.fill_mixed_scratch(precisions);
         let ok = unsafe {
             oxide_cuda_moe_forward_mixed(
                 self.ctx,
@@ -754,11 +794,11 @@ impl VramExpertPool {
                 out.as_mut_ptr(),
                 geom.hidden_dim as i32,
                 geom.inter_dim as i32,
-                gate_ttypes.as_ptr(),
-                up_ttypes.as_ptr(),
-                down_ttypes.as_ptr(),
-                gate_lens.as_ptr(),
-                up_lens.as_ptr(),
+                self.scratch_gate_ttypes.as_ptr(),
+                self.scratch_up_ttypes.as_ptr(),
+                self.scratch_down_ttypes.as_ptr(),
+                self.scratch_gate_lens.as_ptr(),
+                self.scratch_up_lens.as_ptr(),
             )
         };
         if !ok {
@@ -1668,15 +1708,79 @@ mod tests {
             layer: 22,
             expert: 0,
         };
-        let slot = pool.upload_expert_with_precision(key, &blobs[0], precisions[0], &[], 0)?;
         let mut bad = precisions[0];
         bad.gate_ttype = 99;
+        let slot = pool.upload_expert_with_precision(key, &blobs[0], bad, &[], 0)?;
         let x = vec![0.5f32; hidden];
         let mut out = vec![0.0f32; hidden];
         let res = pool.forward_layer_mixed(&[slot], &[1.0f32], &[bad], &x, &mut out, &geom);
         assert!(
             res.is_err(),
             "unsupported gate ttype 99 must be rejected by mixed CUDA launch"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cuda_moe_mixed_rejects_mismatched_slot_precision() -> Result<()> {
+        let hidden = 512usize;
+        let inter = 256usize;
+        let geom = MoeGeometry {
+            hidden_dim: hidden,
+            inter_dim: inter,
+            gate_ttype: TTYPE_IQ4_XS,
+            up_ttype: TTYPE_IQ4_XS,
+            down_ttype: TTYPE_IQ4_XS,
+        };
+        let (precisions, blobs) = mixed_test_experts(hidden, inter)?;
+        let max_len = precisions
+            .iter()
+            .map(SlotPrecision::payload_len)
+            .max()
+            .unwrap();
+        let mut pool = VramExpertPool::new(16, max_len, hidden, inter)?;
+        let key = ExpertKey {
+            layer: 23,
+            expert: 0,
+        };
+        let slot = pool.upload_expert_with_precision(key, &blobs[0], precisions[0], &[], 0)?;
+        let mut mismatched = precisions[0];
+        mismatched.down_ttype = TTYPE_Q4_K;
+        let x = vec![0.5f32; hidden];
+        let mut out = vec![0.0f32; hidden];
+
+        let err = pool
+            .launch_mixed_async(&[slot], &[1.0f32], &[mismatched], &x, &geom)
+            .expect_err("mismatched precision must be rejected by launch_mixed_async");
+        assert!(
+            err.to_string().contains("precision mismatch"),
+            "unexpected error: {err}"
+        );
+
+        let err = pool
+            .launch_batched_mixed_async(
+                &[slot],
+                &[0b1u32],
+                &[0u16],
+                &[0u8],
+                &[1.0f32],
+                &[mismatched],
+                &x,
+                1,
+                &geom,
+            )
+            .expect_err("mismatched precision must be rejected by launch_batched_mixed_async");
+        assert!(
+            err.to_string().contains("precision mismatch"),
+            "unexpected error: {err}"
+        );
+
+        let err = pool
+            .forward_layer_mixed(&[slot], &[1.0f32], &[mismatched], &x, &mut out, &geom)
+            .expect_err("mismatched precision must be rejected by forward_layer_mixed");
+        assert!(
+            err.to_string().contains("precision mismatch"),
+            "unexpected error: {err}"
         );
         Ok(())
     }
