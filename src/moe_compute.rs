@@ -2397,7 +2397,11 @@ impl OxfLiveMoeBackend {
         }
 
         let mut ranked: Vec<(ExpertKey, u32)> = freq.into_iter().collect();
-        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.layer.cmp(&b.0.layer)));
+        ranked.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.0.layer.cmp(&b.0.layer))
+                .then_with(|| a.0.expert.cmp(&b.0.expert))
+        });
 
         let vram_target = self.vram.as_ref().map_or(0, |v| v.num_slots());
         let mut vram_loaded = 0usize;

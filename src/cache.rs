@@ -98,7 +98,7 @@ impl ExpertCache {
             let victim = self
                 .entries
                 .iter()
-                .min_by_key(|(_, e)| e.last_used)
+                .min_by_key(|(k, e)| (e.last_used, k.layer, k.expert))
                 .map(|(k, _)| *k);
             match victim {
                 Some(victim_key) => {
@@ -349,7 +349,7 @@ impl AlignedExpertCache {
                 .entries
                 .iter()
                 .filter(|(candidate, _)| !protected.contains(candidate))
-                .min_by_key(|(_, entry)| (entry.hits.min(3), entry.last_used))
+                .min_by_key(|(k, entry)| (entry.hits.min(3), entry.last_used, k.layer, k.expert))
                 .map(|(candidate, _)| *candidate);
             match victim {
                 Some(victim_key) => {

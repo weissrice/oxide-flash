@@ -286,7 +286,7 @@ impl VramExpertPool {
                 .entries
                 .iter()
                 .filter(|(k, _)| !protected.contains(k))
-                .min_by_key(|(_, e)| (e.hits, e.last_used))
+                .min_by_key(|(k, e)| (e.hits, e.last_used, k.layer, k.expert))
                 .map(|(k, _)| *k)
                 .ok_or_else(|| anyhow!("no evictable VRAM slot available"))?;
             let evicted = self.entries.remove(&victim).expect("victim existed");
@@ -373,7 +373,7 @@ impl VramExpertPool {
                 .entries
                 .iter()
                 .filter(|(k, _)| !protected.contains(k))
-                .min_by_key(|(_, e)| (e.hits, e.last_used))
+                .min_by_key(|(k, e)| (e.hits, e.last_used, k.layer, k.expert))
                 .map(|(k, _)| *k)
                 .ok_or_else(|| anyhow!("no evictable VRAM slot available"))?;
             let evicted = self.entries.remove(&victim).expect("victim existed");
