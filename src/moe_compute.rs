@@ -3101,6 +3101,7 @@ impl OxfLiveMoeBackend {
 
             let mut active_keys: Vec<ExpertKey> = Vec::with_capacity(n_used);
             let mut active_weights: Vec<f32> = Vec::with_capacity(n_used);
+            let mut active_is_miss: Vec<bool> = Vec::with_capacity(n_used);
             let mut staged: Vec<(ExpertKey, AlignedBuf, usize, u64, usize)> = Vec::new();
             let mut uncached_fallback: Vec<(ExpertKey, AlignedBuf, usize)> = Vec::new();
             let mut vram_staged: Vec<(ExpertKey, usize, *mut u8, usize, u64, usize, u16)> =
@@ -3131,6 +3132,7 @@ impl OxfLiveMoeBackend {
                     if vram.contains(&key) {
                         active_keys.push(key);
                         active_weights.push(w);
+                        active_is_miss.push(false);
                         continue;
                     }
                 }
@@ -3138,6 +3140,7 @@ impl OxfLiveMoeBackend {
                 if self.cache.get_slice(&key).is_some() {
                     active_keys.push(key);
                     active_weights.push(w);
+                    active_is_miss.push(false);
                     continue;
                 }
                 // Cache-Aware Elastic Top-K: drop weak tail experts that are SSD misses.
@@ -3151,6 +3154,7 @@ impl OxfLiveMoeBackend {
                 }
                 active_keys.push(key);
                 active_weights.push(w);
+                active_is_miss.push(true);
                 // Avoid duplicate reads if same expert appears twice
                 if staged.iter().any(|(k, _, _, _, _)| *k == key)
                     || vram_staged.iter().any(|(k, _, _, _, _, _, _)| *k == key)
@@ -3211,8 +3215,21 @@ impl OxfLiveMoeBackend {
                 }
             }
 
-            if !vram_staged.is_empty() || !staged.is_empty() {
-                let io_t0 = Instant::now();
+            let has_misses = !vram_staged.is_empty() || !staged.is_empty();
+            let has_resident = active_is_miss.iter().any(|&m| !m);
+            let can_overlap = has_misses
+                && has_resident
+                && (vram_staged.len() + staged.len()) <= RING_DEPTH as usize;
+
+            if can_overlap {
+                // ---------------------------------------------------------
+                // Same-Layer I/O + Compute Overlap:
+                // Submit NVMe reads, compute resident experts while DMA is
+                // in flight, reap the misses, then compute missed experts.
+                // ---------------------------------------------------------
+
+                // (a) Submit NVMe reads asynchronously without waiting yet.
+                let io_submit_t0 = Instant::now();
                 let mut targets: Vec<DirectReadTarget> =
                     Vec::with_capacity(vram_staged.len() + staged.len());
                 for (_, stage_idx, stage_ptr, _, file_offset, read_len, _) in &vram_staged {
@@ -3231,19 +3248,145 @@ impl OxfLiveMoeBackend {
                         fixed_buf_index: None,
                     });
                 }
+                let submitted = self.reader.submit_direct_reads(&targets)?;
 
-                let mut offset = 0usize;
-                while offset < targets.len() {
-                    let end = (offset + RING_DEPTH as usize).min(targets.len());
-                    let submitted = self.reader.submit_direct_reads(&targets[offset..end])?;
-                    let bytes = self.reader.wait_direct_reads(submitted)?;
-                    self.bytes_read += bytes;
-                    self.sqes += submitted as u64;
-                    offset = end;
+                // (b) Phase 1 Compute: resident experts only.
+                let comp1_t0 = Instant::now();
+                let mut out_has_data = false;
+                let mut launched_res_gpu = false;
+                if let Some(ref mut vram) = self.vram {
+                    let (gate_len, up_len, _) = expected_expert_lengths(&geom)?;
+                    let first_layer = self.oxf.header.first_layer;
+                    let expert_count = self.oxf.header.expert_count as usize;
+                    let expert_freq = &self.expert_freq;
+                    let freq_of = |key: ExpertKey| -> u16 {
+                        key.layer
+                            .checked_sub(first_layer)
+                            .and_then(|rl| {
+                                expert_freq.get(rl as usize * expert_count + key.expert as usize)
+                            })
+                            .copied()
+                            .unwrap_or(1)
+                    };
+                    let mut res_gpu_slots: Vec<u32> =
+                        Vec::with_capacity(active_keys.len());
+                    let mut res_gpu_weights: Vec<f32> =
+                        Vec::with_capacity(active_keys.len());
+                    let mut res_cpu_entries: Vec<ExpertInput> =
+                        Vec::with_capacity(active_keys.len());
+
+                    for (idx, &key) in active_keys.iter().enumerate() {
+                        if active_is_miss[idx] {
+                            continue;
+                        }
+                        let w = active_weights[idx];
+                        let freq = freq_of(key);
+                        if let Some(slot) = vram.get_slot(&key) {
+                            vram.set_hits(&key, freq);
+                            res_gpu_slots.push(slot);
+                            res_gpu_weights.push(w);
+                        } else {
+                            let promote = match vram.min_unprotected_hits(&active_keys) {
+                                None => true,
+                                Some(min_vram_hits) => freq > min_vram_hits.saturating_add(1),
+                            };
+                            if let Some(slice) = self.cache.peek_slice(&key) {
+                                // `oxide_cuda_moe_upload_slot` reuses CUDA's
+                                // `h_stage` buffers, so only promote RAM hits
+                                // when no vram_staged transfer is in flight.
+                                if vram_staged.is_empty()
+                                    && promote
+                                    && slice.len() <= vram.slot_bytes()
+                                {
+                                    let slot =
+                                        vram.upload_expert(key, slice, &active_keys, freq)?;
+                                    self.cache.remove_and_recycle(&key);
+                                    res_gpu_slots.push(slot);
+                                    res_gpu_weights.push(w);
+                                } else {
+                                    res_cpu_entries.push(ExpertInput {
+                                        addr: slice.as_ptr() as usize,
+                                        len: slice.len(),
+                                        weight: w,
+                                    });
+                                }
+                            } else if let Some((_, buf, payload_len)) =
+                                uncached_fallback.iter().find(|(k, _, _)| *k == key)
+                            {
+                                res_cpu_entries.push(ExpertInput {
+                                    addr: buf.as_slice().as_ptr() as usize,
+                                    len: *payload_len,
+                                    weight: w,
+                                });
+                            }
+                        }
+                    }
+
+                    if !res_gpu_slots.is_empty() {
+                        vram.launch_async(
+                            &res_gpu_slots,
+                            &res_gpu_weights,
+                            x_tok,
+                            &geom,
+                            gate_len,
+                            up_len,
+                        )?;
+                        launched_res_gpu = true;
+                    }
+                    if !res_cpu_entries.is_empty() {
+                        self.pool
+                            .run(&res_cpu_entries, &geom, x_tok, out_tok)?;
+                        out_has_data = true;
+                    }
+                } else {
+                    let mut res_cpu_entries: Vec<ExpertInput> =
+                        Vec::with_capacity(active_keys.len());
+                    for (idx, &key) in active_keys.iter().enumerate() {
+                        if active_is_miss[idx] {
+                            continue;
+                        }
+                        let w = active_weights[idx];
+                        if let Some(slice) = self.cache.peek_slice(&key) {
+                            res_cpu_entries.push(ExpertInput {
+                                addr: slice.as_ptr() as usize,
+                                len: slice.len(),
+                                weight: w,
+                            });
+                        } else if let Some((_, buf, payload_len)) =
+                            uncached_fallback.iter().find(|(k, _, _)| *k == key)
+                        {
+                            res_cpu_entries.push(ExpertInput {
+                                addr: buf.as_slice().as_ptr() as usize,
+                                len: *payload_len,
+                                weight: w,
+                            });
+                        }
+                    }
+                    if !res_cpu_entries.is_empty() {
+                        self.pool
+                            .run(&res_cpu_entries, &geom, x_tok, out_tok)?;
+                        out_has_data = true;
+                    }
                 }
-                let io_elapsed = io_t0.elapsed();
-                self.io_time += io_elapsed;
-                self.io_service_time += io_elapsed;
+                self.compute_time += comp1_t0.elapsed();
+
+                // (c) Reap NVMe misses (overlaps with Phase 1 GPU if still running).
+                let wait_t0 = Instant::now();
+                let bytes = self.reader.wait_direct_reads(submitted)?;
+                let wait_elapsed = wait_t0.elapsed();
+                let service_elapsed = io_submit_t0.elapsed();
+                self.io_time += wait_elapsed;
+                self.io_service_time += service_elapsed;
+                self.io_overlap_time += service_elapsed.saturating_sub(wait_elapsed);
+                self.bytes_read += bytes;
+                self.sqes += submitted as u64;
+
+                // (d) Finish Phase 1 GPU, commit misses, and launch prefetch.
+                let comp2_t0 = Instant::now();
+                if launched_res_gpu {
+                    self.vram.as_mut().unwrap().finish(out_tok, out_has_data)?;
+                    out_has_data = true;
+                }
 
                 for (key, stage_idx, stage_ptr, payload_len, _file_offset, read_len, freq) in
                     &vram_staged
@@ -3287,123 +3430,338 @@ impl OxfLiveMoeBackend {
                         uncached_fallback.push((key, buf, payload_len));
                     }
                 }
-            }
 
-            // Record only actually-active (non-dropped) experts sorted by weight
-            // desc so prefetch never fetches weak tail experts that elastic top-K
-            // intentionally dropped!
-            if n_tokens == 1 {
-                let mut ranked: Vec<(u32, f32)> = active_keys
-                    .iter()
-                    .zip(active_weights.iter())
-                    .map(|(k, &w)| (k.expert, w))
-                    .collect();
-                ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-                self.last_layer_experts
-                    .insert(layer, ranked.into_iter().map(|(id, _)| id).collect());
-                self.launch_next_layer_prefetch(layer + 1, Some(x_tok))?;
-            }
+                // Record only actually-active (non-dropped) experts sorted by weight
+                // desc so prefetch never fetches weak tail experts that elastic top-K
+                // intentionally dropped!
+                if n_tokens == 1 {
+                    let mut ranked: Vec<(u32, f32)> = active_keys
+                        .iter()
+                        .zip(active_weights.iter())
+                        .map(|(k, &w)| (k.expert, w))
+                        .collect();
+                    ranked.sort_by(|a, b| {
+                        b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    self.last_layer_experts
+                        .insert(layer, ranked.into_iter().map(|(id, _)| id).collect());
+                    self.launch_next_layer_prefetch(layer + 1, Some(x_tok))?;
+                }
 
-            let comp_t0 = Instant::now();
-            if let Some(ref mut vram) = self.vram {
-                // Split-Brain Heterogeneous GPU+CPU Execution:
-                // 1. VRAM-resident experts (and hot experts promoted when VRAM has free slots
-                //    or ram_hits >= 2) run asynchronously on the RTX 4050 CUDA kernel.
-                // 2. Cold/1-hit RAM experts run SIMULTANEOUSLY on the 8-thread AVX2 CPU pool,
-                //    completely eliminating pageable PCIe thrashing & VRAM eviction of hot experts!
-                let (gate_len, up_len, _) = expected_expert_lengths(&geom)?;
-                let mut gpu_slots: Vec<u32> = Vec::with_capacity(active_keys.len());
-                let mut gpu_weights: Vec<f32> = Vec::with_capacity(active_keys.len());
-                let mut cpu_entries: Vec<ExpertInput> = Vec::with_capacity(active_keys.len());
+                // (e) Phase 2 Compute: missed experts, accumulating into `out_tok`.
+                if let Some(ref mut vram) = self.vram {
+                    let (gate_len, up_len, _) = expected_expert_lengths(&geom)?;
+                    let first_layer = self.oxf.header.first_layer;
+                    let expert_count = self.oxf.header.expert_count as usize;
+                    let expert_freq = &self.expert_freq;
+                    let freq_of = |key: ExpertKey| -> u16 {
+                        key.layer
+                            .checked_sub(first_layer)
+                            .and_then(|rl| {
+                                expert_freq.get(rl as usize * expert_count + key.expert as usize)
+                            })
+                            .copied()
+                            .unwrap_or(1)
+                    };
+                    let mut miss_gpu_slots: Vec<u32> =
+                        Vec::with_capacity(active_keys.len());
+                    let mut miss_gpu_weights: Vec<f32> =
+                        Vec::with_capacity(active_keys.len());
+                    let mut miss_cpu_entries: Vec<ExpertInput> =
+                        Vec::with_capacity(active_keys.len());
 
-                let first_layer = self.oxf.header.first_layer;
-                let expert_count = self.oxf.header.expert_count as usize;
-                let expert_freq = &self.expert_freq;
-                let freq_of = |key: ExpertKey| -> u16 {
-                    key.layer
-                        .checked_sub(first_layer)
-                        .and_then(|rl| {
-                            expert_freq.get(rl as usize * expert_count + key.expert as usize)
-                        })
-                        .copied()
-                        .unwrap_or(1)
-                };
-                for (idx, &key) in active_keys.iter().enumerate() {
-                    let w = active_weights[idx];
-                    let freq = freq_of(key);
-                    if let Some(slot) = vram.get_slot(&key) {
-                        vram.set_hits(&key, freq);
-                        gpu_slots.push(slot);
-                        gpu_weights.push(w);
-                    } else {
-                        let promote = match vram.min_unprotected_hits(&active_keys) {
-                            None => true, // Free VRAM slot available -> warm-fill immediately
-                            Some(min_vram_hits) => freq > min_vram_hits.saturating_add(1),
-                        };
-                        if let Some(slice) = self.cache.peek_slice(&key) {
-                            if promote && slice.len() <= vram.slot_bytes() {
-                                let slot = vram.upload_expert(key, slice, &active_keys, freq)?;
-                                // Exclusive 2-tier cache: now that `key` lives in Tier-1 VRAM,
-                                // free its duplicate copy from Tier-2 RAM so RAM holds ~400
-                                // additional UNIQUE warm experts (960 MiB effective cache!).
-                                self.cache.remove_and_recycle(&key);
-                                gpu_slots.push(slot);
-                                gpu_weights.push(w);
-                            } else {
-                                cpu_entries.push(ExpertInput {
-                                    addr: slice.as_ptr() as usize,
-                                    len: slice.len(),
+                    for (idx, &key) in active_keys.iter().enumerate() {
+                        if !active_is_miss[idx] {
+                            continue;
+                        }
+                        let w = active_weights[idx];
+                        let freq = freq_of(key);
+                        if let Some(slot) = vram.get_slot(&key) {
+                            vram.set_hits(&key, freq);
+                            miss_gpu_slots.push(slot);
+                            miss_gpu_weights.push(w);
+                        } else {
+                            let promote = match vram.min_unprotected_hits(&active_keys) {
+                                None => true,
+                                Some(min_vram_hits) => freq > min_vram_hits.saturating_add(1),
+                            };
+                            if let Some(slice) = self.cache.peek_slice(&key) {
+                                if promote && slice.len() <= vram.slot_bytes() {
+                                    let slot =
+                                        vram.upload_expert(key, slice, &active_keys, freq)?;
+                                    self.cache.remove_and_recycle(&key);
+                                    miss_gpu_slots.push(slot);
+                                    miss_gpu_weights.push(w);
+                                } else {
+                                    miss_cpu_entries.push(ExpertInput {
+                                        addr: slice.as_ptr() as usize,
+                                        len: slice.len(),
+                                        weight: w,
+                                    });
+                                }
+                            } else if let Some((_, buf, payload_len)) =
+                                uncached_fallback.iter().find(|(k, _, _)| *k == key)
+                            {
+                                miss_cpu_entries.push(ExpertInput {
+                                    addr: buf.as_slice().as_ptr() as usize,
+                                    len: *payload_len,
                                     weight: w,
                                 });
                             }
+                        }
+                    }
+
+                    let launched_miss_gpu = !miss_gpu_slots.is_empty();
+                    if launched_miss_gpu {
+                        vram.launch_async(
+                            &miss_gpu_slots,
+                            &miss_gpu_weights,
+                            x_tok,
+                            &geom,
+                            gate_len,
+                            up_len,
+                        )?;
+                    }
+                    if !miss_cpu_entries.is_empty() {
+                        self.pool
+                            .run(&miss_cpu_entries, &geom, x_tok, out_tok)?;
+                        out_has_data = true;
+                    }
+                    if launched_miss_gpu {
+                        vram.finish(out_tok, out_has_data)?;
+                    }
+                } else {
+                    let mut miss_cpu_entries: Vec<ExpertInput> =
+                        Vec::with_capacity(active_keys.len());
+                    for (idx, &key) in active_keys.iter().enumerate() {
+                        if !active_is_miss[idx] {
+                            continue;
+                        }
+                        let w = active_weights[idx];
+                        if let Some(slice) = self.cache.peek_slice(&key) {
+                            miss_cpu_entries.push(ExpertInput {
+                                addr: slice.as_ptr() as usize,
+                                len: slice.len(),
+                                weight: w,
+                            });
                         } else if let Some((_, buf, payload_len)) =
                             uncached_fallback.iter().find(|(k, _, _)| *k == key)
                         {
-                            cpu_entries.push(ExpertInput {
+                            miss_cpu_entries.push(ExpertInput {
                                 addr: buf.as_slice().as_ptr() as usize,
                                 len: *payload_len,
                                 weight: w,
                             });
                         }
                     }
-                }
-
-                // Launch RTX 4050 asynchronously FIRST...
-                let launched_gpu = !gpu_slots.is_empty();
-                if launched_gpu {
-                    vram.launch_async(&gpu_slots, &gpu_weights, x_tok, &geom, gate_len, up_len)?;
-                }
-                // ...while GPU computes VRAM experts, run CPU experts in parallel!
-                if !cpu_entries.is_empty() {
-                    self.pool.run(&cpu_entries, &geom, x_tok, out_tok)?;
-                }
-                // Join GPU stream and accumulate GPU output into out_tok!
-                if launched_gpu {
-                    vram.finish(out_tok, !cpu_entries.is_empty())?;
-                }
-            } else {
-                let mut entries: Vec<ExpertInput> = Vec::with_capacity(active_keys.len());
-                for (idx, &key) in active_keys.iter().enumerate() {
-                    let w = active_weights[idx];
-                    if let Some(slice) = self.cache.peek_slice(&key) {
-                        entries.push(ExpertInput {
-                            addr: slice.as_ptr() as usize,
-                            len: slice.len(),
-                            weight: w,
-                        });
-                    } else if let Some((_, buf, payload_len)) =
-                        uncached_fallback.iter().find(|(k, _, _)| *k == key)
-                    {
-                        entries.push(ExpertInput {
-                            addr: buf.as_slice().as_ptr() as usize,
-                            len: *payload_len,
-                            weight: w,
-                        });
+                    if !miss_cpu_entries.is_empty() {
+                        self.pool
+                            .run(&miss_cpu_entries, &geom, x_tok, out_tok)?;
                     }
                 }
-                self.pool.run(&entries, &geom, x_tok, out_tok)?;
+                self.compute_time += comp2_t0.elapsed();
+            } else {
+                // Existing synchronous I/O + compute path.
+                if !vram_staged.is_empty() || !staged.is_empty() {
+                    let io_t0 = Instant::now();
+                    let mut targets: Vec<DirectReadTarget> =
+                        Vec::with_capacity(vram_staged.len() + staged.len());
+                    for (_, stage_idx, stage_ptr, _, file_offset, read_len, _) in &vram_staged {
+                        targets.push(DirectReadTarget {
+                            file_offset: *file_offset,
+                            read_len: *read_len,
+                            buf_ptr: *stage_ptr,
+                            fixed_buf_index: Some(*stage_idx as u16),
+                        });
+                    }
+                    for (_, buf, _, file_offset, read_len) in staged.iter_mut() {
+                        targets.push(DirectReadTarget {
+                            file_offset: *file_offset,
+                            read_len: *read_len,
+                            buf_ptr: buf.as_mut_ptr(),
+                            fixed_buf_index: None,
+                        });
+                    }
+
+                    let mut offset = 0usize;
+                    while offset < targets.len() {
+                        let end = (offset + RING_DEPTH as usize).min(targets.len());
+                        let submitted = self.reader.submit_direct_reads(&targets[offset..end])?;
+                        let bytes = self.reader.wait_direct_reads(submitted)?;
+                        self.bytes_read += bytes;
+                        self.sqes += submitted as u64;
+                        offset = end;
+                    }
+                    let io_elapsed = io_t0.elapsed();
+                    self.io_time += io_elapsed;
+                    self.io_service_time += io_elapsed;
+
+                    for (key, stage_idx, stage_ptr, payload_len, _file_offset, read_len, freq) in
+                        &vram_staged
+                    {
+                        let committed = if let Some(ref mut vram) = self.vram {
+                            vram.commit_stage_upload(
+                                *key,
+                                *stage_idx,
+                                *payload_len,
+                                &active_keys,
+                                *freq,
+                            )
+                            .is_ok()
+                        } else {
+                            false
+                        };
+                        if !committed {
+                            // Fallback: keep the read bytes in host cache if VRAM commit failed.
+                            let mut buf = self.cache.checkout_slot(*read_len)?;
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    *stage_ptr,
+                                    buf.as_mut_ptr(),
+                                    *read_len,
+                                );
+                            }
+                            if *payload_len <= self.cache_bytes {
+                                self.cache.insert_aligned_protecting(
+                                    *key,
+                                    buf,
+                                    *payload_len,
+                                    &active_keys,
+                                );
+                            } else {
+                                uncached_fallback.push((*key, buf, *payload_len));
+                            }
+                        }
+                    }
+
+                    for (key, buf, payload_len, _, _) in staged {
+                        if payload_len <= self.cache_bytes {
+                            self.cache
+                                .insert_aligned_protecting(key, buf, payload_len, &active_keys);
+                        } else {
+                            uncached_fallback.push((key, buf, payload_len));
+                        }
+                    }
+                }
+
+                // Record only actually-active (non-dropped) experts sorted by weight
+                // desc so prefetch never fetches weak tail experts that elastic top-K
+                // intentionally dropped!
+                if n_tokens == 1 {
+                    let mut ranked: Vec<(u32, f32)> = active_keys
+                        .iter()
+                        .zip(active_weights.iter())
+                        .map(|(k, &w)| (k.expert, w))
+                        .collect();
+                    ranked.sort_by(|a, b| {
+                        b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    self.last_layer_experts
+                        .insert(layer, ranked.into_iter().map(|(id, _)| id).collect());
+                    self.launch_next_layer_prefetch(layer + 1, Some(x_tok))?;
+                }
+
+                let comp_t0 = Instant::now();
+                if let Some(ref mut vram) = self.vram {
+                    // Split-Brain Heterogeneous GPU+CPU Execution:
+                    // 1. VRAM-resident experts (and hot experts promoted when VRAM has free slots
+                    //    or ram_hits >= 2) run asynchronously on the RTX 4050 CUDA kernel.
+                    // 2. Cold/1-hit RAM experts run SIMULTANEOUSLY on the 8-thread AVX2 CPU pool,
+                    //    completely eliminating pageable PCIe thrashing & VRAM eviction of hot experts!
+                    let (gate_len, up_len, _) = expected_expert_lengths(&geom)?;
+                    let mut gpu_slots: Vec<u32> = Vec::with_capacity(active_keys.len());
+                    let mut gpu_weights: Vec<f32> = Vec::with_capacity(active_keys.len());
+                    let mut cpu_entries: Vec<ExpertInput> = Vec::with_capacity(active_keys.len());
+
+                    let first_layer = self.oxf.header.first_layer;
+                    let expert_count = self.oxf.header.expert_count as usize;
+                    let expert_freq = &self.expert_freq;
+                    let freq_of = |key: ExpertKey| -> u16 {
+                        key.layer
+                            .checked_sub(first_layer)
+                            .and_then(|rl| {
+                                expert_freq.get(rl as usize * expert_count + key.expert as usize)
+                            })
+                            .copied()
+                            .unwrap_or(1)
+                    };
+                    for (idx, &key) in active_keys.iter().enumerate() {
+                        let w = active_weights[idx];
+                        let freq = freq_of(key);
+                        if let Some(slot) = vram.get_slot(&key) {
+                            vram.set_hits(&key, freq);
+                            gpu_slots.push(slot);
+                            gpu_weights.push(w);
+                        } else {
+                            let promote = match vram.min_unprotected_hits(&active_keys) {
+                                None => true, // Free VRAM slot available -> warm-fill immediately
+                                Some(min_vram_hits) => freq > min_vram_hits.saturating_add(1),
+                            };
+                            if let Some(slice) = self.cache.peek_slice(&key) {
+                                if promote && slice.len() <= vram.slot_bytes() {
+                                    let slot = vram.upload_expert(key, slice, &active_keys, freq)?;
+                                    // Exclusive 2-tier cache: now that `key` lives in Tier-1 VRAM,
+                                    // free its duplicate copy from Tier-2 RAM so RAM holds ~400
+                                    // additional UNIQUE warm experts (960 MiB effective cache!).
+                                    self.cache.remove_and_recycle(&key);
+                                    gpu_slots.push(slot);
+                                    gpu_weights.push(w);
+                                } else {
+                                    cpu_entries.push(ExpertInput {
+                                        addr: slice.as_ptr() as usize,
+                                        len: slice.len(),
+                                        weight: w,
+                                    });
+                                }
+                            } else if let Some((_, buf, payload_len)) =
+                                uncached_fallback.iter().find(|(k, _, _)| *k == key)
+                            {
+                                cpu_entries.push(ExpertInput {
+                                    addr: buf.as_slice().as_ptr() as usize,
+                                    len: *payload_len,
+                                    weight: w,
+                                });
+                            }
+                        }
+                    }
+
+                    // Launch RTX 4050 asynchronously FIRST...
+                    let launched_gpu = !gpu_slots.is_empty();
+                    if launched_gpu {
+                        vram.launch_async(&gpu_slots, &gpu_weights, x_tok, &geom, gate_len, up_len)?;
+                    }
+                    // ...while GPU computes VRAM experts, run CPU experts in parallel!
+                    if !cpu_entries.is_empty() {
+                        self.pool.run(&cpu_entries, &geom, x_tok, out_tok)?;
+                    }
+                    // Join GPU stream and accumulate GPU output into out_tok!
+                    if launched_gpu {
+                        vram.finish(out_tok, !cpu_entries.is_empty())?;
+                    }
+                } else {
+                    let mut entries: Vec<ExpertInput> = Vec::with_capacity(active_keys.len());
+                    for (idx, &key) in active_keys.iter().enumerate() {
+                        let w = active_weights[idx];
+                        if let Some(slice) = self.cache.peek_slice(&key) {
+                            entries.push(ExpertInput {
+                                addr: slice.as_ptr() as usize,
+                                len: slice.len(),
+                                weight: w,
+                            });
+                        } else if let Some((_, buf, payload_len)) =
+                            uncached_fallback.iter().find(|(k, _, _)| *k == key)
+                        {
+                            entries.push(ExpertInput {
+                                addr: buf.as_slice().as_ptr() as usize,
+                                len: *payload_len,
+                                weight: w,
+                            });
+                        }
+                    }
+                    self.pool.run(&entries, &geom, x_tok, out_tok)?;
+                }
+                self.compute_time += comp_t0.elapsed();
             }
-            self.compute_time += comp_t0.elapsed();
 
             for (_, buf, _) in uncached_fallback {
                 self.cache.recycle(buf);
@@ -3476,5 +3834,189 @@ mod m15_tests {
         let x = vec![1.0f32; hidden_dim];
         let top2 = predict_next_layer_experts(&router_w, n_expert, hidden_dim, &x, 2);
         assert_eq!(top2, vec![2, 0]);
+    }
+
+    #[test]
+    fn forward_layer_overlaps_resident_ram_with_nvme_misses() -> Result<()> {
+        use crate::gguf::{ExpertLayout, ModelInfo};
+        use crate::quant::TTYPE_Q8_0;
+
+        const LAYER: u32 = 0;
+        const N_EXPERT: usize = 4;
+        const N_USED: usize = 2;
+        const H: usize = 256;
+        const INTER: usize = 256;
+        const ROW_BYTES: usize = 34; // Q8_0: 2-byte scale + 32 int8 weights
+        const BLOCKS_PER_ROW: usize = H / 32;
+        const PART_BLOCKS: usize = H * BLOCKS_PER_ROW; // 2048 blocks per tensor
+        const PART_LEN: usize = PART_BLOCKS * ROW_BYTES; // 69632
+        const PAYLOAD_LEN: usize = 3 * PART_LEN; // 208896
+        const PADDED_LEN: u32 = PAYLOAD_LEN as u32; // already page aligned
+        const DATA_OFFSET: u64 = 8192;
+
+        fn put_u32(buf: &mut [u8], off: usize, v: u32) {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        fn put_u64(buf: &mut [u8], off: usize, v: u64) {
+            buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        fn q8_blob(seed: usize) -> Vec<u8> {
+            let mut blob = vec![0u8; PAYLOAD_LEN];
+            for b in 0..3 * PART_BLOCKS {
+                let off = b * ROW_BYTES;
+                // f16 scale = 1.0
+                blob[off..off + 2].copy_from_slice(&0x3c00u16.to_le_bytes());
+                for j in 0..32 {
+                    let q = (((seed * 17 + b * 7 + j * 3) % 11) as i32 - 5) as i8;
+                    blob[off + 2 + j] = q as u8;
+                }
+            }
+            blob
+        }
+
+        let blobs: Vec<Vec<u8>> = (0..N_EXPERT).map(q8_blob).collect();
+
+        // Write a minimal synthetic .oxf file: one layer, four Q8_0 experts.
+        let oxf_path = std::env::temp_dir().join(format!(
+            "oxide-flash-m15-overlap-{}.oxf",
+            std::process::id()
+        ));
+        let mut file_bytes = vec![0u8; 4096];
+        file_bytes[0..4].copy_from_slice(b"OXF1");
+        put_u32(&mut file_bytes, 4, 1); // version
+        put_u32(&mut file_bytes, 8, 4096); // page size
+        put_u32(&mut file_bytes, 12, LAYER); // first_layer
+        put_u32(&mut file_bytes, 16, 1); // num_layers
+        put_u32(&mut file_bytes, 20, N_EXPERT as u32); // expert_count
+        put_u32(&mut file_bytes, 24, N_USED as u32); // expert_used_count
+        put_u64(&mut file_bytes, 28, 4096); // table_offset
+        put_u64(&mut file_bytes, 36, N_EXPERT as u64); // table_entries
+        file_bytes.resize(4096 + N_EXPERT * 28, 0);
+        for e in 0..N_EXPERT {
+            let off = 4096 + e * 28;
+            let slot_off = DATA_OFFSET + (e as u64) * PADDED_LEN as u64;
+            put_u64(&mut file_bytes, off, slot_off);
+            put_u32(&mut file_bytes, off + 8, PART_LEN as u32); // gate_len
+            put_u32(&mut file_bytes, off + 12, PART_LEN as u32); // up_len
+            put_u32(&mut file_bytes, off + 16, PART_LEN as u32); // down_len
+            put_u32(&mut file_bytes, off + 20, PADDED_LEN); // padded_len
+            put_u32(&mut file_bytes, off + 24, e as u32); // slot_index
+        }
+        file_bytes.resize(DATA_OFFSET as usize, 0);
+        for blob in &blobs {
+            let mut padded = blob.clone();
+            padded.resize(PADDED_LEN as usize, 0);
+            file_bytes.extend_from_slice(&padded);
+        }
+        std::fs::write(&oxf_path, &file_bytes)?;
+
+        let result = (|| -> Result<()> {
+            let tensor_meta = |name: &str, dims: Vec<u64>| TensorInfo {
+                name: name.to_string(),
+                dims,
+                ttype: TTYPE_Q8_0,
+                rel_offset: 0,
+                abs_offset: 0,
+                byte_size: (N_EXPERT * PART_LEN) as u64,
+                shard_index: 0,
+            };
+            let tensors = vec![
+                tensor_meta(
+                    &format!("blk.{LAYER}.ffn_gate_exps.weight"),
+                    vec![H as u64, INTER as u64],
+                ),
+                tensor_meta(
+                    &format!("blk.{LAYER}.ffn_up_exps.weight"),
+                    vec![H as u64, INTER as u64],
+                ),
+                tensor_meta(
+                    &format!("blk.{LAYER}.ffn_down_exps.weight"),
+                    vec![H as u64, INTER as u64],
+                ),
+            ];
+            let model = GgufModel {
+                info: ModelInfo {
+                    arch: "testmoe".to_string(),
+                    block_count: 1,
+                    embedding_length: H as u32,
+                    expert_count: N_EXPERT as u32,
+                    expert_used_count: N_USED as u32,
+                    ..Default::default()
+                },
+                tensors,
+                experts: ExpertLayout::default(),
+                metadata: HashMap::new(),
+                shard_paths: Vec::new(),
+            };
+
+            // No VRAM cache: exercises the RAM resident + NVMe miss overlap path.
+            let mut backend =
+                OxfLiveMoeBackend::open(&model, &oxf_path, 64, 2, 0.0, 0)?;
+
+            // Pre-populate expert 0 in Tier-2 host RAM; expert 1 is an NVMe miss.
+            let mut buf = backend.cache.checkout_slot(blobs[0].len())?;
+            buf.as_mut_slice()[..blobs[0].len()].copy_from_slice(&blobs[0]);
+            assert!(backend
+                .cache
+                .insert_aligned(ExpertKey { layer: LAYER, expert: 0 }, buf, blobs[0].len())
+                .is_none());
+
+            let x: Vec<f32> = (0..H)
+                .map(|i| ((i % 7) as f32 - 3.0) * 0.125)
+                .collect();
+            let mut probs = vec![0.0f32; N_EXPERT];
+            probs[0] = 0.6;
+            probs[1] = 0.4;
+            let topk_ids = vec![0i32, 1];
+
+            let geom = MoeGeometry {
+                hidden_dim: H,
+                inter_dim: INTER,
+                gate_ttype: TTYPE_Q8_0,
+                up_ttype: TTYPE_Q8_0,
+                down_ttype: TTYPE_Q8_0,
+            };
+            let mut expected = vec![0.0f32; H];
+            forward_expert(&blobs[0], &geom, &x, 0.6, &mut expected)?;
+            forward_expert(&blobs[1], &geom, &x, 0.4, &mut expected)?;
+
+            let mut out = vec![0.0f32; H];
+            backend.forward_layer(
+                LAYER,
+                &x,
+                &topk_ids,
+                &probs,
+                &mut out,
+                N_USED,
+                N_EXPERT,
+                1,
+                0.0,
+            )?;
+
+            let max_diff = expected
+                .iter()
+                .zip(out.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff <= 1e-4,
+                "forward_layer output differs from forward_expert sum: max_diff={max_diff}"
+            );
+            assert!(
+                backend.bytes_read > 0,
+                "expected NVMe miss to read bytes, got {}",
+                backend.bytes_read
+            );
+            assert!(
+                backend.io_service_time >= backend.io_time,
+                "io_service_time {:?} < io_time {:?}",
+                backend.io_service_time,
+                backend.io_time
+            );
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_file(&oxf_path);
+        result
     }
 }
