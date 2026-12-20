@@ -1,4 +1,4 @@
-//! Pure-Rust `.oxf` (Oxide-Flash) packed MoE expert format, version 1.
+//! Pure-Rust `.oxf` (Oxide-Flash) packed MoE expert format, versions 1 and 2.
 //!
 //! The format is designed for 4096-byte `O_DIRECT` NVMe bursts. Experts are
 //! fused: the gate, up, and down tensors of one expert become a single
@@ -7,13 +7,19 @@
 //! selects together sit physically adjacent on disk and can be read back with
 //! one sequential io_uring operation instead of `3 * k` scattered reads.
 //!
+//! Version 2 extends every slot with the explicit GGML tensor type of each
+//! fused tensor plus a per-slot flag byte, and adds a header flag word. Version
+//! 1 files (28-byte slots, no flags) are still read back: their slots inherit
+//! the layer's native tensor types.
+//!
 //! Layout:
 //!
 //! ```text
-//! 0..4096          header (magic, geometry, slot-table location)
-//! table_offset     slot table, one packed 28-byte OxfSlot per
-//!                  (layer_idx, expert_id) in expert-id order; each slot
-//!                  records the expert's physical `slot_index` and offset
+//! 0..4096          header (magic, geometry, flags, slot-table location)
+//! table_offset     slot table, one packed OxfSlot per (layer_idx, expert_id)
+//!                  in expert-id order; each slot records the expert's
+//!                  physical `slot_index`, offset, and tensor types
+//!                  (28 bytes per slot in v1, 32 bytes in v2)
 //! data_offset      first 4096-byte boundary after the slot table;
 //!                  one page-aligned fused block per expert
 //! ```
@@ -27,12 +33,26 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 pub const OXF_MAGIC: [u8; 4] = *b"OXF1";
-pub const OXF_VERSION: u32 = 1;
+pub const OXF_VERSION_V1: u32 = 1;
+pub const OXF_VERSION_V2: u32 = 2;
+pub const OXF_VERSION: u32 = OXF_VERSION_V2;
 pub const OXF_PAGE_SIZE: u32 = 4096;
 /// Serialized header size; the rest of the first page is zero padding.
 pub const OXF_HEADER_SIZE: u64 = OXF_PAGE_SIZE as u64;
-/// Packed on-disk size of one [`OxfSlot`].
-pub const OXF_SLOT_SIZE: u64 = 28;
+/// Packed on-disk size of one v1 [`OxfSlot`] (no tensor types or flags).
+pub const OXF_SLOT_SIZE_V1: u64 = 28;
+/// Packed on-disk size of one v2 [`OxfSlot`].
+pub const OXF_SLOT_SIZE_V2: u64 = 32;
+/// Packed on-disk size of one [`OxfSlot`] written by this build.
+pub const OXF_SLOT_SIZE: u64 = OXF_SLOT_SIZE_V2;
+/// Sentinel tensor type used only when decoding v1 slots: inherit the layer's
+/// native GGML tensor type instead of an explicitly stored one.
+pub const OXF_TTYPE_INHERIT: u8 = 0xFF;
+/// Header flag: every slot's tensors match the layer's native tensor types.
+pub const OXF_FLAG_ALL_NATIVE: u32 = 1 << 0;
+/// Slot flag: the expert is not part of the hot set.
+#[allow(dead_code)]
+pub const OXF_SLOT_FLAG_COLD: u8 = 1 << 0;
 /// Reusable streaming buffer for `pack_oxf` (bounded memory).
 const COPY_BUF_BYTES: usize = 4 * 1024 * 1024;
 
@@ -46,6 +66,30 @@ pub struct OxfHeader {
     pub expert_used_count: u32,
     pub table_offset: u64,
     pub table_entries: u64,
+    /// Version 2 flag word; always zero in v1 files.
+    pub flags: u32,
+}
+
+impl OxfHeader {
+    /// Packed on-disk slot size implied by the file version.
+    pub fn slot_size(&self) -> Result<u64> {
+        match self.version {
+            OXF_VERSION_V1 => Ok(OXF_SLOT_SIZE_V1),
+            OXF_VERSION_V2 => Ok(OXF_SLOT_SIZE_V2),
+            other => bail!(
+                "unsupported .oxf version {other} (expected {OXF_VERSION_V1} or {OXF_VERSION_V2})"
+            ),
+        }
+    }
+
+    /// True when every slot's tensors match the layer's native tensor types.
+    ///
+    /// Version 1 files have no per-slot tensor types, so they are always
+    /// considered all-native.
+    #[allow(dead_code)]
+    pub fn is_all_native(&self) -> bool {
+        self.version == OXF_VERSION_V1 || (self.flags & OXF_FLAG_ALL_NATIVE) != 0
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,12 +103,55 @@ pub struct OxfSlot {
     pub padded_len: u32,
     /// Physical position of the expert inside its layer.
     pub slot_index: u32,
+    /// GGML tensor type of the fused gate tensor, or [`OXF_TTYPE_INHERIT`].
+    pub gate_ttype: u8,
+    /// GGML tensor type of the fused up tensor, or [`OXF_TTYPE_INHERIT`].
+    pub up_ttype: u8,
+    /// GGML tensor type of the fused down tensor, or [`OXF_TTYPE_INHERIT`].
+    pub down_ttype: u8,
+    /// Per-slot flags ([`OXF_SLOT_FLAG_COLD`]).
+    pub flags: u8,
 }
 
 impl OxfSlot {
     /// Real tensor payload bytes, excluding page padding.
     pub fn payload_len(&self) -> u64 {
         self.gate_len as u64 + self.up_len as u64 + self.down_len as u64
+    }
+
+    #[allow(dead_code)]
+    pub fn resolved_gate_ttype(&self, native: u32) -> u32 {
+        if self.gate_ttype == OXF_TTYPE_INHERIT {
+            native
+        } else {
+            self.gate_ttype as u32
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn resolved_up_ttype(&self, native: u32) -> u32 {
+        if self.up_ttype == OXF_TTYPE_INHERIT {
+            native
+        } else {
+            self.up_ttype as u32
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn resolved_down_ttype(&self, native: u32) -> u32 {
+        if self.down_ttype == OXF_TTYPE_INHERIT {
+            native
+        } else {
+            self.down_ttype as u32
+        }
+    }
+
+    /// True when all three fused tensors use their layer's native tensor types.
+    #[allow(dead_code)]
+    pub fn is_native(&self, native_gate: u32, native_up: u32, native_down: u32) -> bool {
+        self.resolved_gate_ttype(native_gate) == native_gate
+            && self.resolved_up_ttype(native_up) == native_up
+            && self.resolved_down_ttype(native_down) == native_down
     }
 }
 
@@ -101,13 +188,15 @@ impl OxfFile {
         let header = decode_header(&page)
             .with_context(|| format!("invalid .oxf header in {}", path.display()))?;
 
-        if header.version != OXF_VERSION {
+        if header.version != OXF_VERSION && header.version != OXF_VERSION_V1 {
             bail!(
-                "unsupported .oxf version {} (expected {})",
+                "unsupported .oxf version {} (expected {} or {})",
                 header.version,
-                OXF_VERSION
+                OXF_VERSION_V1,
+                OXF_VERSION_V2
             );
         }
+        let slot_size = header.slot_size()?;
         if header.page_size != OXF_PAGE_SIZE {
             bail!(
                 "unsupported .oxf page size {} (expected {})",
@@ -133,7 +222,7 @@ impl OxfFile {
         }
         let table_bytes = header
             .table_entries
-            .checked_mul(OXF_SLOT_SIZE)
+            .checked_mul(slot_size)
             .ok_or_else(|| anyhow!("slot table size overflow"))?;
         let table_end = header
             .table_offset
@@ -155,10 +244,23 @@ impl OxfFile {
             .with_context(|| format!("failed to read .oxf slot table {}", path.display()))?;
 
         let mut slots = Vec::with_capacity(header.table_entries as usize);
-        for chunk in table.chunks_exact(OXF_SLOT_SIZE as usize) {
-            let slot = decode_slot(chunk);
+        for chunk in table.chunks_exact(slot_size as usize) {
+            let slot = decode_slot(chunk, header.version);
             if slot.offset % OXF_PAGE_SIZE as u64 != 0 {
                 bail!(".oxf slot offset {} is not page aligned", slot.offset);
+            }
+            if slot.padded_len as u64 % OXF_PAGE_SIZE as u64 != 0 {
+                bail!(
+                    ".oxf slot padded length {} is not page aligned",
+                    slot.padded_len
+                );
+            }
+            if slot.payload_len() > slot.padded_len as u64 {
+                bail!(
+                    ".oxf slot payload length {} exceeds padded length {}",
+                    slot.payload_len(),
+                    slot.padded_len
+                );
             }
             let end = slot
                 .offset
@@ -170,6 +272,16 @@ impl OxfFile {
                     slot.offset,
                     end,
                     file_size
+                );
+            }
+            if header.version == OXF_VERSION_V2
+                && (slot.gate_ttype == OXF_TTYPE_INHERIT
+                    || slot.up_ttype == OXF_TTYPE_INHERIT
+                    || slot.down_ttype == OXF_TTYPE_INHERIT)
+            {
+                bail!(
+                    ".oxf v2 slot at offset {} has an inherit tensor type (0xFF)",
+                    slot.offset
                 );
             }
             slots.push(slot);
@@ -193,6 +305,38 @@ impl OxfFile {
         }
         let index = layer_idx as u64 * self.header.expert_count as u64 + expert as u64;
         self.slots.get(index as usize)
+    }
+
+    /// True when every slot of `layer` uses the given native tensor types.
+    ///
+    /// Returns `false` for layers outside the file and when any expert's fused
+    /// tensor types differ from the native ones (mixed-precision slots).
+    #[allow(dead_code)]
+    pub fn is_layer_uniform_native(
+        &self,
+        layer: u32,
+        native_gate: u32,
+        native_up: u32,
+        native_down: u32,
+    ) -> bool {
+        let Some(layer_idx) = layer.checked_sub(self.header.first_layer) else {
+            return false;
+        };
+        if layer_idx >= self.header.num_layers {
+            return false;
+        }
+        let Some(start) = (layer_idx as usize).checked_mul(self.header.expert_count as usize) else {
+            return false;
+        };
+        let Some(end) = start.checked_add(self.header.expert_count as usize) else {
+            return false;
+        };
+        let Some(slots) = self.slots.get(start..end) else {
+            return false;
+        };
+        slots
+            .iter()
+            .all(|slot| slot.is_native(native_gate, native_up, native_down))
     }
 }
 
@@ -249,6 +393,7 @@ fn encode_header(header: &OxfHeader) -> Vec<u8> {
     put_u32(&mut page, 24, header.expert_used_count);
     put_u64(&mut page, 28, header.table_offset);
     put_u64(&mut page, 36, header.table_entries);
+    put_u32(&mut page, 44, header.flags);
     page
 }
 
@@ -268,29 +413,47 @@ fn decode_header(page: &[u8]) -> Result<OxfHeader> {
         expert_used_count: get_u32(page, 24),
         table_offset: get_u64(page, 28),
         table_entries: get_u64(page, 36),
+        flags: get_u32(page, 44),
     })
 }
 
-fn encode_slot(slot: &OxfSlot) -> [u8; OXF_SLOT_SIZE as usize] {
-    let mut buf = [0u8; OXF_SLOT_SIZE as usize];
+fn encode_slot(slot: &OxfSlot) -> [u8; OXF_SLOT_SIZE_V2 as usize] {
+    let mut buf = [0u8; OXF_SLOT_SIZE_V2 as usize];
     put_u64(&mut buf, 0, slot.offset);
     put_u32(&mut buf, 8, slot.gate_len);
     put_u32(&mut buf, 12, slot.up_len);
     put_u32(&mut buf, 16, slot.down_len);
     put_u32(&mut buf, 20, slot.padded_len);
     put_u32(&mut buf, 24, slot.slot_index);
+    buf[28] = slot.gate_ttype;
+    buf[29] = slot.up_ttype;
+    buf[30] = slot.down_ttype;
+    buf[31] = slot.flags;
     buf
 }
 
-fn decode_slot(buf: &[u8]) -> OxfSlot {
-    OxfSlot {
+/// Decode one slot. Version 1 slots are 28 bytes and carry no tensor types, so
+/// they inherit the layer's native types; version 2 slots add four bytes.
+fn decode_slot(buf: &[u8], version: u32) -> OxfSlot {
+    let mut slot = OxfSlot {
         offset: get_u64(buf, 0),
         gate_len: get_u32(buf, 8),
         up_len: get_u32(buf, 12),
         down_len: get_u32(buf, 16),
         padded_len: get_u32(buf, 20),
         slot_index: get_u32(buf, 24),
+        gate_ttype: OXF_TTYPE_INHERIT,
+        up_ttype: OXF_TTYPE_INHERIT,
+        down_ttype: OXF_TTYPE_INHERIT,
+        flags: 0,
+    };
+    if version == OXF_VERSION_V2 {
+        slot.gate_ttype = buf[28];
+        slot.up_ttype = buf[29];
+        slot.down_ttype = buf[30];
+        slot.flags = buf[31];
     }
+    slot
 }
 
 fn copy_range(
@@ -385,6 +548,31 @@ fn permutation_for_layer(
     Ok(perm.clone())
 }
 
+/// Look up a layer's native gate/up/down GGML tensor types from the GGUF
+/// tensor table. Version 2 slots store these explicitly.
+fn native_layer_ttypes(model: &GgufModel, layer: u32) -> Result<(u8, u8, u8)> {
+    let lookup = |suffix: &str| -> Result<u8> {
+        let name = format!("blk.{layer}.{suffix}");
+        let tensor = model
+            .tensors
+            .iter()
+            .find(|tensor| tensor.name == name)
+            .ok_or_else(|| anyhow!("missing GGUF tensor {name}"))?;
+        if tensor.ttype >= OXF_TTYPE_INHERIT as u32 {
+            bail!(
+                "GGUF tensor {name} has unsupported tensor type {}",
+                tensor.ttype
+            );
+        }
+        Ok(tensor.ttype as u8)
+    };
+    Ok((
+        lookup("ffn_gate_exps.weight")?,
+        lookup("ffn_up_exps.weight")?,
+        lookup("ffn_down_exps.weight")?,
+    ))
+}
+
 /// Pack the routed experts of the trailing `layers` transformer blocks into a
 /// new `.oxf` file.
 ///
@@ -457,6 +645,7 @@ pub fn pack_oxf(
     let mut cursor = data_offset;
     for &layer in &active_layers {
         let order = permutation_for_layer(layer, expert_count, profile)?;
+        let (gate_ttype, up_ttype, down_ttype) = native_layer_ttypes(model, layer)?;
         // Table rows are indexed by expert id; `slot_index` records where the
         // expert physically lives inside the layer's data region.
         let placeholder = OxfSlot {
@@ -466,6 +655,10 @@ pub fn pack_oxf(
             down_len: 0,
             padded_len: 0,
             slot_index: 0,
+            gate_ttype,
+            up_ttype,
+            down_ttype,
+            flags: 0,
         };
         let mut slots = vec![placeholder; expert_count as usize];
         for (slot_index, &expert) in order.iter().enumerate() {
@@ -490,6 +683,10 @@ pub fn pack_oxf(
                 down_len,
                 padded_len,
                 slot_index: slot_index as u32,
+                gate_ttype,
+                up_ttype,
+                down_ttype,
+                flags: 0,
             };
             cursor = cursor
                 .checked_add(padded)
@@ -509,7 +706,7 @@ pub fn pack_oxf(
     let mut writer = BufWriter::with_capacity(1024 * 1024, out);
 
     let header = OxfHeader {
-        version: OXF_VERSION,
+        version: OXF_VERSION_V2,
         page_size: OXF_PAGE_SIZE,
         first_layer,
         num_layers,
@@ -517,6 +714,7 @@ pub fn pack_oxf(
         expert_used_count: model.info.expert_used_count,
         table_offset,
         table_entries,
+        flags: OXF_FLAG_ALL_NATIVE,
     };
     writer
         .write_all(&encode_header(&header))
@@ -739,13 +937,15 @@ mod tests {
             assert_eq!(stats.num_layers, 2);
             assert_eq!(stats.experts, 8);
 
-            // header 4096 + 8 slots * 28 bytes rounded to a page, then 8 pages.
+            // header 4096 + 8 slots * 32 bytes rounded to a page, then 8 pages.
             let data_offset = 8192u64;
             let expected_size = data_offset + 8 * 4096;
             assert_eq!(stats.bytes_written, expected_size);
 
             let oxf = OxfFile::open_header(&oxf_path)?;
-            assert_eq!(oxf.header.version, OXF_VERSION);
+            assert_eq!(oxf.header.version, OXF_VERSION_V2);
+            assert_eq!(oxf.header.flags, OXF_FLAG_ALL_NATIVE);
+            assert!(oxf.header.is_all_native());
             assert_eq!(oxf.header.page_size, OXF_PAGE_SIZE);
             assert_eq!(oxf.header.first_layer, 0);
             assert_eq!(oxf.header.num_layers, 2);
@@ -755,6 +955,7 @@ mod tests {
             assert_eq!(oxf.header.table_entries, 8);
             assert_eq!(oxf.file_size, expected_size);
             assert_eq!(oxf.slots.len(), 8);
+            assert_eq!(oxf.header.slot_size()?, OXF_SLOT_SIZE_V2);
 
             // Physical order follows the profile permutation.
             assert_eq!(oxf.slot(0, 2).unwrap().slot_index, 0);
@@ -777,6 +978,14 @@ mod tests {
                     assert_eq!(slot.down_len, 8);
                     assert_eq!(slot.padded_len, OXF_PAGE_SIZE);
                     assert_eq!(slot.payload_len(), 24);
+                    assert_eq!(slot.gate_ttype, 0, "native F32 gate ttype stored explicitly");
+                    assert_eq!(slot.up_ttype, 0, "native F32 up ttype stored explicitly");
+                    assert_eq!(slot.down_ttype, 0, "native F32 down ttype stored explicitly");
+                    assert_eq!(slot.flags, 0);
+                    assert!(slot.is_native(0, 0, 0));
+                    assert_eq!(slot.resolved_gate_ttype(9), 0);
+                    assert_eq!(slot.resolved_up_ttype(9), 0);
+                    assert_eq!(slot.resolved_down_ttype(9), 0);
 
                     let base = (layer * 16 + expert) as u8;
                     let block = &bytes[slot.offset as usize..(slot.offset + slot.padded_len as u64) as usize];
@@ -790,6 +999,11 @@ mod tests {
                 }
             }
 
+            assert!(oxf.is_layer_uniform_native(0, 0, 0, 0));
+            assert!(oxf.is_layer_uniform_native(1, 0, 0, 0));
+            assert!(!oxf.is_layer_uniform_native(0, 1, 0, 0));
+            assert!(!oxf.is_layer_uniform_native(2, 0, 0, 0));
+
             // The fused blocks of consecutive physical slots coalesce into one
             // sequential read per layer.
             let layer0: Vec<FileSlice> = order_slices(&oxf, 0);
@@ -801,6 +1015,259 @@ mod tests {
 
         let _ = std::fs::remove_file(&gguf_path);
         let _ = std::fs::remove_file(&oxf_path);
+        result
+    }
+
+    fn make_slot(
+        offset: u64,
+        gate_len: u32,
+        up_len: u32,
+        down_len: u32,
+        padded_len: u32,
+        gate_ttype: u8,
+        up_ttype: u8,
+        down_ttype: u8,
+        flags: u8,
+    ) -> OxfSlot {
+        OxfSlot {
+            offset,
+            gate_len,
+            up_len,
+            down_len,
+            padded_len,
+            slot_index: 0,
+            gate_ttype,
+            up_ttype,
+            down_ttype,
+            flags,
+        }
+    }
+
+    /// Serialize a raw `.oxf` image with the given version/flags and slot list.
+    fn raw_oxf_bytes(
+        version: u32,
+        flags: u32,
+        first_layer: u32,
+        num_layers: u32,
+        expert_count: u32,
+        slots: &[OxfSlot],
+    ) -> Vec<u8> {
+        let slot_size = match version {
+            OXF_VERSION_V1 => OXF_SLOT_SIZE_V1,
+            _ => OXF_SLOT_SIZE_V2,
+        };
+        let table_offset = OXF_HEADER_SIZE;
+        let table_bytes = slots.len() as u64 * slot_size;
+        let data_offset =
+            align_up(table_offset + table_bytes, OXF_PAGE_SIZE as u64).expect("align table end");
+        let file_size = slots
+            .iter()
+            .map(|slot| slot.offset + slot.padded_len as u64)
+            .max()
+            .unwrap_or(data_offset)
+            .max(data_offset);
+        let mut bytes = vec![0u8; file_size as usize];
+        bytes[0..4].copy_from_slice(&OXF_MAGIC);
+        put_u32(&mut bytes, 4, version);
+        put_u32(&mut bytes, 8, OXF_PAGE_SIZE);
+        put_u32(&mut bytes, 12, first_layer);
+        put_u32(&mut bytes, 16, num_layers);
+        put_u32(&mut bytes, 20, expert_count);
+        put_u32(&mut bytes, 24, 2);
+        put_u64(&mut bytes, 28, table_offset);
+        put_u64(&mut bytes, 36, slots.len() as u64);
+        put_u32(&mut bytes, 44, flags);
+        for (i, slot) in slots.iter().enumerate() {
+            let start = table_offset as usize + i * slot_size as usize;
+            let encoded = encode_slot(slot);
+            bytes[start..start + slot_size as usize]
+                .copy_from_slice(&encoded[..slot_size as usize]);
+        }
+        bytes
+    }
+
+    #[test]
+    fn v1_backward_compatibility_loads_28_byte_slots_with_inherit_ttypes() -> Result<()> {
+        let path = temp_path("v1.oxf");
+        let result = (|| -> Result<()> {
+            let slots = vec![
+                make_slot(
+                    8192,
+                    8,
+                    8,
+                    8,
+                    4096,
+                    OXF_TTYPE_INHERIT,
+                    OXF_TTYPE_INHERIT,
+                    OXF_TTYPE_INHERIT,
+                    0,
+                ),
+                make_slot(
+                    12288,
+                    16,
+                    16,
+                    16,
+                    4096,
+                    OXF_TTYPE_INHERIT,
+                    OXF_TTYPE_INHERIT,
+                    OXF_TTYPE_INHERIT,
+                    0,
+                ),
+            ];
+            let bytes = raw_oxf_bytes(OXF_VERSION_V1, 0, 3, 1, 2, &slots);
+            std::fs::write(&path, &bytes)?;
+
+            let oxf = OxfFile::open_header(&path)?;
+            assert_eq!(oxf.header.version, OXF_VERSION_V1);
+            assert_eq!(oxf.header.flags, 0);
+            assert!(oxf.header.is_all_native());
+            assert_eq!(oxf.header.slot_size()?, OXF_SLOT_SIZE_V1);
+            assert_eq!(oxf.header.page_size, OXF_PAGE_SIZE);
+            assert_eq!(oxf.header.first_layer, 3);
+            assert_eq!(oxf.header.num_layers, 1);
+            assert_eq!(oxf.header.expert_count, 2);
+            assert_eq!(oxf.header.table_entries, 2);
+            assert_eq!(oxf.file_size, 16384);
+            assert_eq!(oxf.slots.len(), 2);
+
+            let first = oxf.slot(3, 0).expect("layer 3, expert 0");
+            assert_eq!(first.offset, 8192);
+            assert_eq!(first.gate_ttype, OXF_TTYPE_INHERIT);
+            assert_eq!(first.up_ttype, OXF_TTYPE_INHERIT);
+            assert_eq!(first.down_ttype, OXF_TTYPE_INHERIT);
+            assert_eq!(first.flags, 0);
+            assert_eq!(first.resolved_gate_ttype(12), 12);
+            assert_eq!(first.resolved_up_ttype(13), 13);
+            assert_eq!(first.resolved_down_ttype(14), 14);
+            assert!(first.is_native(12, 13, 14));
+            // Inherited slots always match whatever native types are passed.
+            assert!(first.is_native(1, 2, 3));
+
+            let second = oxf.slot(3, 1).expect("layer 3, expert 1");
+            assert_eq!(second.offset, 12288);
+            assert_eq!(second.gate_len, 16);
+            assert_eq!(second.up_len, 16);
+            assert_eq!(second.down_len, 16);
+            assert_eq!(second.resolved_gate_ttype(7), 7);
+            assert_eq!(second.resolved_up_ttype(8), 8);
+            assert_eq!(second.resolved_down_ttype(9), 9);
+            assert!(oxf.is_layer_uniform_native(3, 7, 8, 9));
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(&path);
+        result
+    }
+
+    #[test]
+    fn v2_mixed_precision_slots_round_trip_and_validation() -> Result<()> {
+        let path = temp_path("mixed.oxf");
+        let result = (|| -> Result<()> {
+            let slots = vec![
+                make_slot(8192, 8, 8, 8, 4096, 2, 2, 2, 0),
+                make_slot(12288, 8, 8, 8, 4096, 2, 3, 4, OXF_SLOT_FLAG_COLD),
+            ];
+            let bytes = raw_oxf_bytes(OXF_VERSION_V2, 0, 0, 1, 2, &slots);
+            std::fs::write(&path, &bytes)?;
+
+            let oxf = OxfFile::open_header(&path)?;
+            assert_eq!(oxf.header.version, OXF_VERSION_V2);
+            assert_eq!(oxf.header.flags, 0);
+            assert!(!oxf.header.is_all_native());
+            assert_eq!(oxf.header.slot_size()?, OXF_SLOT_SIZE_V2);
+
+            let hot = oxf.slot(0, 0).expect("hot slot");
+            assert_eq!((hot.gate_ttype, hot.up_ttype, hot.down_ttype), (2, 2, 2));
+            assert_eq!(hot.flags, 0);
+            assert!(hot.is_native(2, 2, 2));
+            assert_eq!(hot.resolved_gate_ttype(9), 2);
+            assert_eq!(hot.resolved_up_ttype(9), 2);
+            assert_eq!(hot.resolved_down_ttype(9), 2);
+
+            let cold = oxf.slot(0, 1).expect("cold slot");
+            assert_eq!((cold.gate_ttype, cold.up_ttype, cold.down_ttype), (2, 3, 4));
+            assert_eq!(cold.flags, OXF_SLOT_FLAG_COLD);
+            assert!(!cold.is_native(2, 2, 2));
+            assert!(cold.is_native(2, 3, 4));
+            assert_eq!(cold.resolved_gate_ttype(9), 2);
+            assert_eq!(cold.resolved_up_ttype(9), 3);
+            assert_eq!(cold.resolved_down_ttype(9), 4);
+
+            assert!(!oxf.is_layer_uniform_native(0, 2, 2, 2));
+            assert!(!oxf.is_layer_uniform_native(0, 2, 3, 4));
+            assert!(!oxf.is_layer_uniform_native(1, 2, 2, 2));
+
+            let reject = |name: &str, bytes: Vec<u8>| -> bool {
+                let bad_path = temp_path(name);
+                let written = std::fs::write(&bad_path, &bytes);
+                let rejected = written.is_ok() && OxfFile::open_header(&bad_path).is_err();
+                let _ = std::fs::remove_file(&bad_path);
+                rejected
+            };
+
+            // Version 3 is unsupported.
+            assert!(reject(
+                "v3.oxf",
+                raw_oxf_bytes(
+                    3,
+                    0,
+                    0,
+                    1,
+                    1,
+                    &[make_slot(8192, 8, 8, 8, 4096, 2, 2, 2, 0)],
+                )
+            ));
+
+            // v2 slots may not inherit tensor types (0xFF).
+            for (name, gate, up, down) in [
+                ("v2-inherit-gate.oxf", OXF_TTYPE_INHERIT, 2, 2),
+                ("v2-inherit-up.oxf", 2, OXF_TTYPE_INHERIT, 2),
+                ("v2-inherit-down.oxf", 2, 2, OXF_TTYPE_INHERIT),
+            ] {
+                assert!(
+                    reject(
+                        name,
+                        raw_oxf_bytes(
+                            OXF_VERSION_V2,
+                            OXF_FLAG_ALL_NATIVE,
+                            0,
+                            1,
+                            1,
+                            &[make_slot(8192, 8, 8, 8, 4096, gate, up, down, 0)],
+                        )
+                    ),
+                    "{name} should be rejected"
+                );
+            }
+
+            // padded_len must be page aligned.
+            assert!(reject(
+                "v2-unaligned.oxf",
+                raw_oxf_bytes(
+                    OXF_VERSION_V2,
+                    0,
+                    0,
+                    1,
+                    1,
+                    &[make_slot(8192, 8, 8, 8, 4000, 2, 2, 2, 0)],
+                )
+            ));
+
+            // payload_len must not exceed padded_len.
+            assert!(reject(
+                "v2-overflow.oxf",
+                raw_oxf_bytes(
+                    OXF_VERSION_V2,
+                    0,
+                    0,
+                    1,
+                    1,
+                    &[make_slot(8192, 4096, 4096, 4096, 4096, 2, 2, 2, 0)],
+                )
+            ));
+
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(&path);
         result
     }
 
