@@ -34,6 +34,8 @@ static constexpr int MAX_EXPERTS_K = 16;
 static constexpr int MAX_BATCH_T = 32;
 static constexpr int MAX_UNIQUE_E = 256;
 static constexpr int MAX_BATCH_PAIRS = MAX_BATCH_T * MAX_EXPERTS_K;
+static constexpr uint32_t SMEM_FLAG_IQ3S = 1u;
+static constexpr uint32_t SMEM_FLAG_IQ4NL = 2u;
 
 __constant__ uint32_t d_iq3s_grid[512];
 
@@ -988,12 +990,28 @@ __device__ __forceinline__ float dot_row_q8_1_dispatch(
 struct OxideExpertArgs {
     const uint8_t* ptrs[MAX_EXPERTS_K];
     float weights[MAX_EXPERTS_K];
+    uint32_t gate_ttype[MAX_EXPERTS_K];
+    uint32_t up_ttype[MAX_EXPERTS_K];
+    uint32_t down_ttype[MAX_EXPERTS_K];
+    uint32_t gate_row_bytes[MAX_EXPERTS_K];
+    uint32_t up_row_bytes[MAX_EXPERTS_K];
+    uint32_t down_row_bytes[MAX_EXPERTS_K];
+    uint32_t up_offset[MAX_EXPERTS_K];
+    uint32_t down_offset[MAX_EXPERTS_K];
 };
 
 struct OxideBatchMeta {
     const uint8_t* u_ptrs[MAX_UNIQUE_E];
     uint32_t u_tok_mask[MAX_UNIQUE_E];
     uint16_t u_pair_off[MAX_UNIQUE_E];
+    uint32_t u_gate_ttype[MAX_UNIQUE_E];
+    uint32_t u_up_ttype[MAX_UNIQUE_E];
+    uint32_t u_down_ttype[MAX_UNIQUE_E];
+    uint32_t u_gate_row_bytes[MAX_UNIQUE_E];
+    uint32_t u_up_row_bytes[MAX_UNIQUE_E];
+    uint32_t u_down_row_bytes[MAX_UNIQUE_E];
+    uint32_t u_up_offset[MAX_UNIQUE_E];
+    uint32_t u_down_offset[MAX_UNIQUE_E];
     float pair_weights[MAX_BATCH_PAIRS];
     uint8_t pair_toks[MAX_BATCH_PAIRS];
 };
@@ -1863,16 +1881,17 @@ __global__ void moe_gate_up_silu_kernel(
     const float* __restrict__ x,
     float* __restrict__ act_out,
     int hidden_dim,
-    int inter_dim,
-    uint32_t gate_ttype,
-    uint32_t up_ttype,
-    size_t gate_row_bytes,
-    size_t up_row_bytes,
-    size_t up_offset
+    int inter_dim
 ) {
     __shared__ uint32_t s_grid[512];
     __shared__ int8_t s_iq4nl[16];
     extern __shared__ BlockQ8_1 s_x_q8[];
+    const int e = blockIdx.y;
+    uint32_t gate_ttype = args.gate_ttype[e];
+    uint32_t up_ttype = args.up_ttype[e];
+    uint32_t gate_row_bytes = args.gate_row_bytes[e];
+    uint32_t up_row_bytes = args.up_row_bytes[e];
+    uint32_t up_offset = args.up_offset[e];
     if (gate_ttype == TTYPE_IQ3_S || up_ttype == TTYPE_IQ3_S) {
         for (int i = threadIdx.x; i < 512; i += blockDim.x) {
             s_grid[i] = d_iq3s_grid[i];
@@ -1888,7 +1907,6 @@ __global__ void moe_gate_up_silu_kernel(
     const int warp_in_block = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * 8 + warp_in_block;
-    const int e = blockIdx.y;
     if (row >= inter_dim) return;
 
     const uint8_t* blob = args.ptrs[e];
@@ -1912,19 +1930,17 @@ __global__ void moe_down_reduce_kernel(
     int k,
     int hidden_dim,
     int inter_dim,
-    uint32_t down_ttype,
-    size_t down_row_bytes,
-    size_t down_offset
+    uint32_t smem_flags
 ) {
     __shared__ uint32_t s_grid[512];
     __shared__ int8_t s_iq4nl[16];
     extern __shared__ BlockQ8_1 s_act_q8[];
-    if (down_ttype == TTYPE_IQ3_S) {
+    if ((smem_flags & SMEM_FLAG_IQ3S) != 0) {
         for (int i = threadIdx.x; i < 512; i += blockDim.x) {
             s_grid[i] = d_iq3s_grid[i];
         }
     }
-    if (down_ttype == TTYPE_IQ4_XS || down_ttype == TTYPE_IQ4_NL) {
+    if ((smem_flags & SMEM_FLAG_IQ4NL) != 0) {
         load_iq4nl_smem(s_iq4nl);
     }
     quantize_f32_to_q8_1_smem(act_in, s_act_q8, k * inter_dim);
@@ -1940,6 +1956,9 @@ __global__ void moe_down_reduce_kernel(
     float acc = 0.0f;
 
     for (int e = 0; e < k; ++e) {
+        const uint32_t down_offset = args.down_offset[e];
+        const uint32_t down_row_bytes = args.down_row_bytes[e];
+        const uint32_t down_ttype = args.down_ttype[e];
         const uint8_t* down_row = args.ptrs[e] + down_offset + (size_t)row * down_row_bytes;
         const BlockQ8_1* act_e = s_act_q8 + (size_t)e * groups_per_expert;
         const float d_val = dot_row_q8_1_dispatch(down_row, down_ttype, act_e, s_grid, s_iq4nl, n_blocks, lane);
@@ -1962,16 +1981,17 @@ __global__ void moe_gate_up_silu_batched_kernel(
     const float* __restrict__ x_batched,
     float* __restrict__ act_batched,
     int hidden_dim,
-    int inter_dim,
-    uint32_t gate_ttype,
-    uint32_t up_ttype,
-    size_t gate_row_bytes,
-    size_t up_row_bytes,
-    size_t up_offset
+    int inter_dim
 ) {
     __shared__ uint32_t s_grid[512];
     __shared__ int8_t s_iq4nl[16];
     extern __shared__ BlockQ8_1 s_xq[];
+    const int u = blockIdx.y;
+    const uint32_t gate_ttype = meta->u_gate_ttype[u];
+    const uint32_t up_ttype = meta->u_up_ttype[u];
+    const uint32_t gate_row_bytes = meta->u_gate_row_bytes[u];
+    const uint32_t up_row_bytes = meta->u_up_row_bytes[u];
+    const uint32_t up_offset = meta->u_up_offset[u];
     if (gate_ttype == TTYPE_IQ3_S || up_ttype == TTYPE_IQ3_S) {
         for (int i = threadIdx.x; i < 512; i += blockDim.x) {
             s_grid[i] = d_iq3s_grid[i];
@@ -1986,7 +2006,6 @@ __global__ void moe_gate_up_silu_batched_kernel(
     const int warp_in_block = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * 8 + warp_in_block;
-    const int u = blockIdx.y;
     const uint32_t mask = meta->u_tok_mask[u];
     const int total_m = __popc((unsigned int)mask);
     if (total_m == 0) return;
@@ -2040,20 +2059,18 @@ __global__ void moe_down_reduce_batched_kernel(
     int n_tokens,
     int hidden_dim,
     int inter_dim,
-    uint32_t down_ttype,
-    size_t down_row_bytes,
-    size_t down_offset
+    uint32_t smem_flags
 ) {
     __shared__ uint32_t s_grid[512];
     __shared__ int8_t s_iq4nl[16];
     __shared__ float s_out[8][MAX_BATCH_T];
     extern __shared__ BlockQ8_1 s_act_q8[];
-    if (down_ttype == TTYPE_IQ3_S) {
+    if ((smem_flags & SMEM_FLAG_IQ3S) != 0) {
         for (int i = threadIdx.x; i < 512; i += blockDim.x) {
             s_grid[i] = d_iq3s_grid[i];
         }
     }
-    if (down_ttype == TTYPE_IQ4_XS || down_ttype == TTYPE_IQ4_NL) {
+    if ((smem_flags & SMEM_FLAG_IQ4NL) != 0) {
         load_iq4nl_smem(s_iq4nl);
     }
     const int warp_in_block = threadIdx.x >> 5;
@@ -2074,6 +2091,9 @@ __global__ void moe_down_reduce_batched_kernel(
         const int total_m = __popc((unsigned int)mask);
         if (total_m == 0) continue;
         const int pair_off = (int)meta->u_pair_off[u];
+        const uint32_t down_offset = meta->u_down_offset[u];
+        const uint32_t down_row_bytes = meta->u_down_row_bytes[u];
+        const uint32_t down_ttype = meta->u_down_ttype[u];
         const uint8_t* down_row = meta->u_ptrs[u] + down_offset + (size_t)srow * down_row_bytes;
 
         for (int base = 0; base < total_m; base += 4) {
@@ -2169,6 +2189,25 @@ static size_t row_bytes_for_ttype(uint32_t ttype, int n_cols) {
         case TTYPE_IQ4_NL: return (size_t)(n_cols / QK4_NL) * BLOCK_IQ4_NL_BYTES;
         case TTYPE_Q8_0: return (size_t)(n_cols / QK8_0) * BLOCK_Q8_0_BYTES;
         default: return (size_t)(n_cols / QK_K) * BLOCK_Q4_K_BYTES;
+    }
+}
+
+static bool is_supported_cuda_ttype(uint32_t ttype) {
+    switch (ttype) {
+        case TTYPE_Q2_K:
+        case TTYPE_Q3_K:
+        case TTYPE_Q4_K:
+        case TTYPE_Q5_K:
+        case TTYPE_Q6_K:
+        case TTYPE_IQ4_NL:
+        case TTYPE_IQ3_S:
+        case TTYPE_IQ2_S:
+        case TTYPE_IQ3_XXS:
+        case TTYPE_IQ4_XS:
+        case TTYPE_Q8_0:
+            return true;
+        default:
+            return false;
     }
 }
 
@@ -2390,7 +2429,7 @@ bool oxide_cuda_moe_commit_stage_upload(
     return true;
 }
 
-bool oxide_cuda_moe_launch_async(
+bool oxide_cuda_moe_launch_mixed_async(
     OxideCudaMoeCtx* ctx,
     const uint32_t* slot_indices,
     const float* weights,
@@ -2398,27 +2437,53 @@ bool oxide_cuda_moe_launch_async(
     const float* x_host,
     int hidden_dim,
     int inter_dim,
-    uint32_t gate_ttype,
-    uint32_t up_ttype,
-    uint32_t down_ttype,
-    size_t gate_len,
-    size_t up_len
+    const uint32_t* gate_ttypes,
+    const uint32_t* up_ttypes,
+    const uint32_t* down_ttypes,
+    const size_t* gate_lens,
+    const size_t* up_lens
 ) {
-    if (!ctx || k <= 0 || k > MAX_EXPERTS_K || (size_t)hidden_dim > ctx->max_hidden || (size_t)inter_dim > ctx->max_inter) {
+    if (!ctx || !slot_indices || !weights || !x_host ||
+        !gate_ttypes || !up_ttypes || !down_ttypes || !gate_lens || !up_lens ||
+        k <= 0 || k > MAX_EXPERTS_K || hidden_dim <= 0 || inter_dim <= 0 ||
+        (size_t)hidden_dim > ctx->max_hidden || (size_t)inter_dim > ctx->max_inter) {
         return false;
     }
     OxideExpertArgs args{};
+    uint32_t down_smem_flags = 0;
     for (int e = 0; e < k; ++e) {
         if (slot_indices[e] >= ctx->num_slots) return false;
+        const uint32_t gt = gate_ttypes[e];
+        const uint32_t ut = up_ttypes[e];
+        const uint32_t dt = down_ttypes[e];
+        if (!is_supported_cuda_ttype(gt) ||
+            !is_supported_cuda_ttype(ut) ||
+            !is_supported_cuda_ttype(dt)) {
+            return false;
+        }
+        const size_t gl = gate_lens[e];
+        const size_t ul = up_lens[e];
+        const size_t down_offset = gl + ul;
+        if (gl > 0xFFFFFFFFu || ul > 0xFFFFFFFFu || down_offset > 0xFFFFFFFFu) return false;
+        const size_t grb = row_bytes_for_ttype(gt, hidden_dim);
+        const size_t urb = row_bytes_for_ttype(ut, hidden_dim);
+        const size_t drb = row_bytes_for_ttype(dt, inter_dim);
+        if (grb > 0xFFFFFFFFu || urb > 0xFFFFFFFFu || drb > 0xFFFFFFFFu) return false;
         args.ptrs[e] = ctx->d_slab + (size_t)slot_indices[e] * ctx->slot_stride;
         args.weights[e] = weights[e];
+        args.gate_ttype[e] = gt;
+        args.up_ttype[e] = ut;
+        args.down_ttype[e] = dt;
+        args.gate_row_bytes[e] = (uint32_t)grb;
+        args.up_row_bytes[e] = (uint32_t)urb;
+        args.down_row_bytes[e] = (uint32_t)drb;
+        args.up_offset[e] = (uint32_t)gl;
+        args.down_offset[e] = (uint32_t)down_offset;
+        if (dt == TTYPE_IQ3_S) down_smem_flags |= SMEM_FLAG_IQ3S;
+        if (dt == TTYPE_IQ4_XS || dt == TTYPE_IQ4_NL) down_smem_flags |= SMEM_FLAG_IQ4NL;
     }
     memcpy(ctx->h_x, x_host, (size_t)hidden_dim * sizeof(float));
     if (cudaMemcpyAsync(ctx->d_x, ctx->h_x, (size_t)hidden_dim * sizeof(float), cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) return false;
-
-    const size_t gate_row_bytes = row_bytes_for_ttype(gate_ttype, hidden_dim);
-    const size_t up_row_bytes = row_bytes_for_ttype(up_ttype, hidden_dim);
-    const size_t down_row_bytes = row_bytes_for_ttype(down_ttype, inter_dim);
 
     // The compute stream must not read expert weights until the copy stream
     // has finished the pending H2D uploads they depend on.
@@ -2434,12 +2499,7 @@ bool oxide_cuda_moe_launch_async(
         ctx->d_x,
         ctx->d_act,
         hidden_dim,
-        inter_dim,
-        gate_ttype,
-        up_ttype,
-        gate_row_bytes,
-        up_row_bytes,
-        gate_len
+        inter_dim
     );
 
     dim3 grid2((hidden_dim + 7) / 8, 1, 1);
@@ -2451,14 +2511,44 @@ bool oxide_cuda_moe_launch_async(
         k,
         hidden_dim,
         inter_dim,
-        down_ttype,
-        down_row_bytes,
-        gate_len + up_len
+        down_smem_flags
     );
     if (cudaGetLastError() != cudaSuccess) return false;
 
     if (cudaMemcpyAsync(ctx->h_out, ctx->d_out, (size_t)hidden_dim * sizeof(float), cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess) return false;
     return true;
+}
+
+bool oxide_cuda_moe_launch_async(
+    OxideCudaMoeCtx* ctx,
+    const uint32_t* slot_indices,
+    const float* weights,
+    int k,
+    const float* x_host,
+    int hidden_dim,
+    int inter_dim,
+    uint32_t gate_ttype,
+    uint32_t up_ttype,
+    uint32_t down_ttype,
+    size_t gate_len,
+    size_t up_len
+) {
+    if (k <= 0 || k > MAX_EXPERTS_K) return false;
+    uint32_t gate_ttypes[MAX_EXPERTS_K];
+    uint32_t up_ttypes[MAX_EXPERTS_K];
+    uint32_t down_ttypes[MAX_EXPERTS_K];
+    size_t gate_lens[MAX_EXPERTS_K];
+    size_t up_lens[MAX_EXPERTS_K];
+    for (int e = 0; e < k; ++e) {
+        gate_ttypes[e] = gate_ttype;
+        up_ttypes[e] = up_ttype;
+        down_ttypes[e] = down_ttype;
+        gate_lens[e] = gate_len;
+        up_lens[e] = up_len;
+    }
+    return oxide_cuda_moe_launch_mixed_async(
+        ctx, slot_indices, weights, k, x_host, hidden_dim, inter_dim,
+        gate_ttypes, up_ttypes, down_ttypes, gate_lens, up_lens);
 }
 
 bool oxide_cuda_moe_finish(
@@ -2504,6 +2594,137 @@ bool oxide_cuda_moe_forward(
     return oxide_cuda_moe_finish(ctx, out_host, hidden_dim, false);
 }
 
+bool oxide_cuda_moe_forward_mixed(
+    OxideCudaMoeCtx* ctx,
+    const uint32_t* slot_indices,
+    const float* weights,
+    int k,
+    const float* x_host,
+    float* out_host,
+    int hidden_dim,
+    int inter_dim,
+    const uint32_t* gate_ttypes,
+    const uint32_t* up_ttypes,
+    const uint32_t* down_ttypes,
+    const size_t* gate_lens,
+    const size_t* up_lens
+) {
+    if (!oxide_cuda_moe_launch_mixed_async(
+            ctx, slot_indices, weights, k, x_host, hidden_dim, inter_dim,
+            gate_ttypes, up_ttypes, down_ttypes, gate_lens, up_lens)) {
+        return false;
+    }
+    return oxide_cuda_moe_finish(ctx, out_host, hidden_dim, false);
+}
+
+bool oxide_cuda_moe_launch_batched_mixed_async(
+    OxideCudaMoeCtx* ctx,
+    const uint32_t* unique_slots,
+    const uint32_t* unique_tok_masks,
+    const uint16_t* unique_pair_offs,
+    int num_unique,
+    const uint8_t* pair_toks,
+    const float* pair_weights,
+    int num_pairs,
+    const float* x_batched_host,
+    int n_tokens,
+    int hidden_dim,
+    int inter_dim,
+    const uint32_t* u_gate_ttypes,
+    const uint32_t* u_up_ttypes,
+    const uint32_t* u_down_ttypes,
+    const size_t* u_gate_lens,
+    const size_t* u_up_lens
+) {
+    if (!ctx || !unique_slots || !unique_tok_masks || !unique_pair_offs ||
+        !pair_toks || !pair_weights || !x_batched_host ||
+        !u_gate_ttypes || !u_up_ttypes || !u_down_ttypes ||
+        !u_gate_lens || !u_up_lens ||
+        num_unique <= 0 || num_unique > MAX_UNIQUE_E ||
+        num_pairs <= 0 || num_pairs > MAX_BATCH_PAIRS ||
+        n_tokens <= 0 || n_tokens > MAX_BATCH_T ||
+        hidden_dim <= 0 || inter_dim <= 0 ||
+        (size_t)hidden_dim > ctx->max_hidden || (size_t)inter_dim > ctx->max_inter) {
+        return false;
+    }
+
+    OxideBatchMeta* m = ctx->h_batch_meta;
+    uint32_t down_smem_flags = 0;
+    for (int u = 0; u < num_unique; ++u) {
+        if (unique_slots[u] >= ctx->num_slots) return false;
+        const uint32_t gt = u_gate_ttypes[u];
+        const uint32_t ut = u_up_ttypes[u];
+        const uint32_t dt = u_down_ttypes[u];
+        if (!is_supported_cuda_ttype(gt) ||
+            !is_supported_cuda_ttype(ut) ||
+            !is_supported_cuda_ttype(dt)) {
+            return false;
+        }
+        const size_t gl = u_gate_lens[u];
+        const size_t ul = u_up_lens[u];
+        const size_t down_offset = gl + ul;
+        if (gl > 0xFFFFFFFFu || ul > 0xFFFFFFFFu || down_offset > 0xFFFFFFFFu) return false;
+        const size_t grb = row_bytes_for_ttype(gt, hidden_dim);
+        const size_t urb = row_bytes_for_ttype(ut, hidden_dim);
+        const size_t drb = row_bytes_for_ttype(dt, inter_dim);
+        if (grb > 0xFFFFFFFFu || urb > 0xFFFFFFFFu || drb > 0xFFFFFFFFu) return false;
+        m->u_ptrs[u] = ctx->d_slab + (size_t)unique_slots[u] * ctx->slot_stride;
+        m->u_tok_mask[u] = unique_tok_masks[u];
+        m->u_pair_off[u] = unique_pair_offs[u];
+        m->u_gate_ttype[u] = gt;
+        m->u_up_ttype[u] = ut;
+        m->u_down_ttype[u] = dt;
+        m->u_gate_row_bytes[u] = (uint32_t)grb;
+        m->u_up_row_bytes[u] = (uint32_t)urb;
+        m->u_down_row_bytes[u] = (uint32_t)drb;
+        m->u_up_offset[u] = (uint32_t)gl;
+        m->u_down_offset[u] = (uint32_t)down_offset;
+        if (dt == TTYPE_IQ3_S) down_smem_flags |= SMEM_FLAG_IQ3S;
+        if (dt == TTYPE_IQ4_XS || dt == TTYPE_IQ4_NL) down_smem_flags |= SMEM_FLAG_IQ4NL;
+    }
+    memcpy(m->pair_toks, pair_toks, (size_t)num_pairs * sizeof(uint8_t));
+    memcpy(m->pair_weights, pair_weights, (size_t)num_pairs * sizeof(float));
+
+    const size_t x_bytes = (size_t)n_tokens * (size_t)hidden_dim * sizeof(float);
+    memcpy(ctx->h_x, x_batched_host, x_bytes);
+
+    if (cudaMemcpyAsync(ctx->d_batch_meta, ctx->h_batch_meta, sizeof(OxideBatchMeta), cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) return false;
+    if (cudaMemcpyAsync(ctx->d_x, ctx->h_x, x_bytes, cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) return false;
+
+    // Order expert weight uploads on copy_stream before the first compute kernel.
+    if (ctx->upload_pending) {
+        if (cudaStreamWaitEvent(ctx->stream, ctx->upload_done, 0) != cudaSuccess) return false;
+        ctx->upload_pending = false;
+    }
+
+    dim3 grid1((inter_dim + 7) / 8, num_unique, 1);
+    const size_t smem_b1 = (size_t)4 * (size_t)(hidden_dim >> 5) * sizeof(BlockQ8_1);
+    moe_gate_up_silu_batched_kernel<<<grid1, 256, smem_b1, ctx->stream>>>(
+        ctx->d_batch_meta,
+        ctx->d_x,
+        ctx->d_act,
+        hidden_dim,
+        inter_dim
+    );
+
+    dim3 grid2((hidden_dim + 7) / 8, 1, 1);
+    const size_t smem_b2 = (size_t)4 * (size_t)(inter_dim >> 5) * sizeof(BlockQ8_1);
+    moe_down_reduce_batched_kernel<<<grid2, 256, smem_b2, ctx->stream>>>(
+        ctx->d_batch_meta,
+        ctx->d_act,
+        ctx->d_out,
+        num_unique,
+        n_tokens,
+        hidden_dim,
+        inter_dim,
+        down_smem_flags
+    );
+    if (cudaGetLastError() != cudaSuccess) return false;
+
+    if (cudaMemcpyAsync(ctx->h_out, ctx->d_out, x_bytes, cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess) return false;
+    return true;
+}
+
 bool oxide_cuda_moe_launch_batched_async(
     OxideCudaMoeCtx* ctx,
     const uint32_t* unique_slots,
@@ -2523,72 +2744,24 @@ bool oxide_cuda_moe_launch_batched_async(
     size_t gate_len,
     size_t up_len
 ) {
-    if (!ctx || num_unique <= 0 || num_unique > MAX_UNIQUE_E ||
-        num_pairs <= 0 || num_pairs > MAX_BATCH_PAIRS ||
-        n_tokens <= 0 || n_tokens > MAX_BATCH_T ||
-        (size_t)hidden_dim > ctx->max_hidden || (size_t)inter_dim > ctx->max_inter) {
-        return false;
-    }
-
-    OxideBatchMeta* m = ctx->h_batch_meta;
+    if (num_unique <= 0 || num_unique > MAX_UNIQUE_E) return false;
+    uint32_t gate_ttypes[MAX_UNIQUE_E];
+    uint32_t up_ttypes[MAX_UNIQUE_E];
+    uint32_t down_ttypes[MAX_UNIQUE_E];
+    size_t gate_lens[MAX_UNIQUE_E];
+    size_t up_lens[MAX_UNIQUE_E];
     for (int u = 0; u < num_unique; ++u) {
-        if (unique_slots[u] >= ctx->num_slots) return false;
-        m->u_ptrs[u] = ctx->d_slab + (size_t)unique_slots[u] * ctx->slot_stride;
-        m->u_tok_mask[u] = unique_tok_masks[u];
-        m->u_pair_off[u] = unique_pair_offs[u];
+        gate_ttypes[u] = gate_ttype;
+        up_ttypes[u] = up_ttype;
+        down_ttypes[u] = down_ttype;
+        gate_lens[u] = gate_len;
+        up_lens[u] = up_len;
     }
-    memcpy(m->pair_toks, pair_toks, (size_t)num_pairs * sizeof(uint8_t));
-    memcpy(m->pair_weights, pair_weights, (size_t)num_pairs * sizeof(float));
-
-    const size_t x_bytes = (size_t)n_tokens * (size_t)hidden_dim * sizeof(float);
-    memcpy(ctx->h_x, x_batched_host, x_bytes);
-
-    if (cudaMemcpyAsync(ctx->d_batch_meta, ctx->h_batch_meta, sizeof(OxideBatchMeta), cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) return false;
-    if (cudaMemcpyAsync(ctx->d_x, ctx->h_x, x_bytes, cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) return false;
-
-    const size_t gate_row_bytes = row_bytes_for_ttype(gate_ttype, hidden_dim);
-    const size_t up_row_bytes = row_bytes_for_ttype(up_ttype, hidden_dim);
-    const size_t down_row_bytes = row_bytes_for_ttype(down_ttype, inter_dim);
-
-    // Order expert weight uploads on copy_stream before the first compute kernel.
-    if (ctx->upload_pending) {
-        if (cudaStreamWaitEvent(ctx->stream, ctx->upload_done, 0) != cudaSuccess) return false;
-        ctx->upload_pending = false;
-    }
-
-    dim3 grid1((inter_dim + 7) / 8, num_unique, 1);
-    const size_t smem_b1 = (size_t)4 * (size_t)(hidden_dim >> 5) * sizeof(BlockQ8_1);
-    moe_gate_up_silu_batched_kernel<<<grid1, 256, smem_b1, ctx->stream>>>(
-        ctx->d_batch_meta,
-        ctx->d_x,
-        ctx->d_act,
-        hidden_dim,
-        inter_dim,
-        gate_ttype,
-        up_ttype,
-        gate_row_bytes,
-        up_row_bytes,
-        gate_len
-    );
-
-    dim3 grid2((hidden_dim + 7) / 8, 1, 1);
-    const size_t smem_b2 = (size_t)4 * (size_t)(inter_dim >> 5) * sizeof(BlockQ8_1);
-    moe_down_reduce_batched_kernel<<<grid2, 256, smem_b2, ctx->stream>>>(
-        ctx->d_batch_meta,
-        ctx->d_act,
-        ctx->d_out,
-        num_unique,
-        n_tokens,
-        hidden_dim,
-        inter_dim,
-        down_ttype,
-        down_row_bytes,
-        gate_len + up_len
-    );
-    if (cudaGetLastError() != cudaSuccess) return false;
-
-    if (cudaMemcpyAsync(ctx->h_out, ctx->d_out, x_bytes, cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess) return false;
-    return true;
+    return oxide_cuda_moe_launch_batched_mixed_async(
+        ctx, unique_slots, unique_tok_masks, unique_pair_offs, num_unique,
+        pair_toks, pair_weights, num_pairs, x_batched_host, n_tokens,
+        hidden_dim, inter_dim, gate_ttypes, up_ttypes, down_ttypes,
+        gate_lens, up_lens);
 }
 
 bool oxide_cuda_moe_finish_batched(

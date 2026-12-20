@@ -2,7 +2,7 @@
 //! fused CUDA `IQ3_S`/`Q4_K` SwiGLU MoE kernel (`csrc/cuda_moe.cu`).
 
 use crate::cache::ExpertKey;
-use crate::moe_compute::MoeGeometry;
+use crate::moe_compute::{MoeGeometry, SlotPrecision};
 use anyhow::{bail, Result};
 
 #[cfg(oxide_cuda)]
@@ -66,6 +66,57 @@ extern "C" {
         down_ttype: u32,
         gate_len: usize,
         up_len: usize,
+    ) -> bool;
+
+    fn oxide_cuda_moe_launch_mixed_async(
+        ctx: *mut c_void,
+        slot_indices: *const u32,
+        weights: *const f32,
+        k: i32,
+        x_host: *const f32,
+        hidden_dim: i32,
+        inter_dim: i32,
+        gate_ttypes: *const u32,
+        up_ttypes: *const u32,
+        down_ttypes: *const u32,
+        gate_lens: *const usize,
+        up_lens: *const usize,
+    ) -> bool;
+
+    fn oxide_cuda_moe_forward_mixed(
+        ctx: *mut c_void,
+        slot_indices: *const u32,
+        weights: *const f32,
+        k: i32,
+        x_host: *const f32,
+        out_host: *mut f32,
+        hidden_dim: i32,
+        inter_dim: i32,
+        gate_ttypes: *const u32,
+        up_ttypes: *const u32,
+        down_ttypes: *const u32,
+        gate_lens: *const usize,
+        up_lens: *const usize,
+    ) -> bool;
+
+    fn oxide_cuda_moe_launch_batched_mixed_async(
+        ctx: *mut c_void,
+        unique_slots: *const u32,
+        unique_tok_masks: *const u32,
+        unique_pair_offs: *const u16,
+        num_unique: i32,
+        pair_toks: *const u8,
+        pair_weights: *const f32,
+        num_pairs: i32,
+        x_batched_host: *const f32,
+        n_tokens: i32,
+        hidden_dim: i32,
+        inter_dim: i32,
+        u_gate_ttypes: *const u32,
+        u_up_ttypes: *const u32,
+        u_down_ttypes: *const u32,
+        u_gate_lens: *const usize,
+        u_up_lens: *const usize,
     ) -> bool;
 
     fn oxide_cuda_moe_finish(
@@ -149,6 +200,7 @@ pub struct VramExpertPool {
     pub vram_uploads: u64,
     pub vram_evictions: u64,
     pub vram_bytes_uploaded: u64,
+    slot_precisions: Vec<Option<SlotPrecision>>,
 }
 
 #[cfg(oxide_cuda)]
@@ -196,6 +248,7 @@ impl VramExpertPool {
             slot_bytes: aligned_slot,
             tick: 0,
             entries: HashMap::with_capacity(num_slots),
+            slot_precisions: vec![None; num_slots],
             free_slots,
             vram_hits: 0,
             vram_misses: 0,
@@ -266,6 +319,7 @@ impl VramExpertPool {
 
     /// Upload an expert blob from host RAM into a VRAM slot (evicting the
     /// coldest unprotected VRAM entry if the slab is full).
+    #[allow(dead_code)]
     pub fn upload_expert(
         &mut self,
         key: ExpertKey,
@@ -273,10 +327,34 @@ impl VramExpertPool {
         protected: &[ExpertKey],
         initial_hits: u16,
     ) -> Result<u32> {
+        self.upload_expert_impl(key, blob, None, protected, initial_hits)
+    }
+
+    pub fn upload_expert_with_precision(
+        &mut self,
+        key: ExpertKey,
+        blob: &[u8],
+        precision: SlotPrecision,
+        protected: &[ExpertKey],
+        initial_hits: u16,
+    ) -> Result<u32> {
+        self.upload_expert_impl(key, blob, Some(precision), protected, initial_hits)
+    }
+
+    fn upload_expert_impl(
+        &mut self,
+        key: ExpertKey,
+        blob: &[u8],
+        precision: Option<SlotPrecision>,
+        protected: &[ExpertKey],
+        initial_hits: u16,
+    ) -> Result<u32> {
         if let Some(entry) = self.entries.get_mut(&key) {
             self.tick = self.tick.wrapping_add(1);
             entry.last_used = self.tick;
-            return Ok(entry.slot);
+            let slot = entry.slot;
+            self.slot_precisions[slot as usize] = precision;
+            return Ok(slot);
         }
 
         let slot = if let Some(s) = self.free_slots.pop() {
@@ -290,6 +368,7 @@ impl VramExpertPool {
                 .map(|(k, _)| *k)
                 .ok_or_else(|| anyhow!("no evictable VRAM slot available"))?;
             let evicted = self.entries.remove(&victim).expect("victim existed");
+            self.slot_precisions[evicted.slot as usize] = None;
             self.vram_evictions += 1;
             evicted.slot
         };
@@ -311,9 +390,15 @@ impl VramExpertPool {
                 hits: initial_hits,
             },
         );
+        self.slot_precisions[slot as usize] = precision;
         self.vram_uploads += 1;
         self.vram_bytes_uploaded += blob.len() as u64;
         Ok(slot)
+    }
+
+    #[allow(dead_code)]
+    pub fn slot_precision(&self, slot: u32) -> Option<SlotPrecision> {
+        self.slot_precisions.get(slot as usize).copied().flatten()
     }
 
     /// Return the two CUDA-pinned staging buffers (ptr, capacity bytes) used for
@@ -348,11 +433,36 @@ impl VramExpertPool {
     /// Commit a staging buffer (filled by the caller, e.g. via io_uring read)
     /// as an async H2D upload into a VRAM slot for `key`. Allocates/evicts a slot
     /// like `upload_expert`, then launches cudaMemcpyAsync on the copy stream.
+    #[allow(dead_code)]
     pub fn commit_stage_upload(
         &mut self,
         key: ExpertKey,
         stage_idx: usize,
         bytes: usize,
+        protected: &[ExpertKey],
+        initial_hits: u16,
+    ) -> Result<u32> {
+        self.commit_stage_upload_impl(key, stage_idx, bytes, None, protected, initial_hits)
+    }
+
+    pub fn commit_stage_upload_with_precision(
+        &mut self,
+        key: ExpertKey,
+        stage_idx: usize,
+        bytes: usize,
+        precision: SlotPrecision,
+        protected: &[ExpertKey],
+        initial_hits: u16,
+    ) -> Result<u32> {
+        self.commit_stage_upload_impl(key, stage_idx, bytes, Some(precision), protected, initial_hits)
+    }
+
+    fn commit_stage_upload_impl(
+        &mut self,
+        key: ExpertKey,
+        stage_idx: usize,
+        bytes: usize,
+        precision: Option<SlotPrecision>,
         protected: &[ExpertKey],
         initial_hits: u16,
     ) -> Result<u32> {
@@ -363,7 +473,9 @@ impl VramExpertPool {
         if let Some(entry) = self.entries.get_mut(&key) {
             self.tick = self.tick.wrapping_add(1);
             entry.last_used = self.tick;
-            return Ok(entry.slot);
+            let slot = entry.slot;
+            self.slot_precisions[slot as usize] = precision;
+            return Ok(slot);
         }
 
         let slot = if let Some(s) = self.free_slots.pop() {
@@ -377,6 +489,7 @@ impl VramExpertPool {
                 .map(|(k, _)| *k)
                 .ok_or_else(|| anyhow!("no evictable VRAM slot available"))?;
             let evicted = self.entries.remove(&victim).expect("victim existed");
+            self.slot_precisions[evicted.slot as usize] = None;
             self.vram_evictions += 1;
             evicted.slot
         };
@@ -398,6 +511,7 @@ impl VramExpertPool {
                 hits: initial_hits,
             },
         );
+        self.slot_precisions[slot as usize] = precision;
         self.vram_uploads += 1;
         self.vram_bytes_uploaded += bytes as u64;
         Ok(slot)
@@ -514,6 +628,145 @@ impl VramExpertPool {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_mixed_async(
+        &mut self,
+        slot_indices: &[u32],
+        weights: &[f32],
+        precisions: &[SlotPrecision],
+        x: &[f32],
+        geom: &MoeGeometry,
+    ) -> Result<()> {
+        if slot_indices.is_empty() {
+            return Ok(());
+        }
+        if slot_indices.len() != weights.len() || slot_indices.len() != precisions.len() {
+            bail!("mixed-precision launch length mismatch");
+        }
+        let gate_ttypes: Vec<u32> = precisions.iter().map(|p| p.gate_ttype).collect();
+        let up_ttypes: Vec<u32> = precisions.iter().map(|p| p.up_ttype).collect();
+        let down_ttypes: Vec<u32> = precisions.iter().map(|p| p.down_ttype).collect();
+        let gate_lens: Vec<usize> = precisions.iter().map(|p| p.gate_len).collect();
+        let up_lens: Vec<usize> = precisions.iter().map(|p| p.up_len).collect();
+        let ok = unsafe {
+            oxide_cuda_moe_launch_mixed_async(
+                self.ctx,
+                slot_indices.as_ptr(),
+                weights.as_ptr(),
+                slot_indices.len() as i32,
+                x.as_ptr(),
+                geom.hidden_dim as i32,
+                geom.inter_dim as i32,
+                gate_ttypes.as_ptr(),
+                up_ttypes.as_ptr(),
+                down_ttypes.as_ptr(),
+                gate_lens.as_ptr(),
+                up_lens.as_ptr(),
+            )
+        };
+        if !ok {
+            bail!("oxide_cuda_moe_launch_mixed_async failed");
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_batched_mixed_async(
+        &mut self,
+        unique_slots: &[u32],
+        unique_tok_masks: &[u32],
+        unique_pair_offs: &[u16],
+        pair_toks: &[u8],
+        pair_weights: &[f32],
+        precisions: &[SlotPrecision],
+        x_batched: &[f32],
+        n_tokens: usize,
+        geom: &MoeGeometry,
+    ) -> Result<()> {
+        if unique_slots.is_empty() || pair_toks.is_empty() || n_tokens == 0 {
+            return Ok(());
+        }
+        if unique_slots.len() != unique_tok_masks.len()
+            || unique_slots.len() != unique_pair_offs.len()
+            || unique_slots.len() != precisions.len()
+        {
+            bail!("mixed-precision batched launch length mismatch");
+        }
+        let gate_ttypes: Vec<u32> = precisions.iter().map(|p| p.gate_ttype).collect();
+        let up_ttypes: Vec<u32> = precisions.iter().map(|p| p.up_ttype).collect();
+        let down_ttypes: Vec<u32> = precisions.iter().map(|p| p.down_ttype).collect();
+        let gate_lens: Vec<usize> = precisions.iter().map(|p| p.gate_len).collect();
+        let up_lens: Vec<usize> = precisions.iter().map(|p| p.up_len).collect();
+        let ok = unsafe {
+            oxide_cuda_moe_launch_batched_mixed_async(
+                self.ctx,
+                unique_slots.as_ptr(),
+                unique_tok_masks.as_ptr(),
+                unique_pair_offs.as_ptr(),
+                unique_slots.len() as i32,
+                pair_toks.as_ptr(),
+                pair_weights.as_ptr(),
+                pair_toks.len() as i32,
+                x_batched.as_ptr(),
+                n_tokens as i32,
+                geom.hidden_dim as i32,
+                geom.inter_dim as i32,
+                gate_ttypes.as_ptr(),
+                up_ttypes.as_ptr(),
+                down_ttypes.as_ptr(),
+                gate_lens.as_ptr(),
+                up_lens.as_ptr(),
+            )
+        };
+        if !ok {
+            bail!("oxide_cuda_moe_launch_batched_mixed_async failed");
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_layer_mixed(
+        &mut self,
+        slot_indices: &[u32],
+        weights: &[f32],
+        precisions: &[SlotPrecision],
+        x: &[f32],
+        out: &mut [f32],
+        geom: &MoeGeometry,
+    ) -> Result<()> {
+        if slot_indices.is_empty() {
+            out.fill(0.0);
+            return Ok(());
+        }
+        let gate_ttypes: Vec<u32> = precisions.iter().map(|p| p.gate_ttype).collect();
+        let up_ttypes: Vec<u32> = precisions.iter().map(|p| p.up_ttype).collect();
+        let down_ttypes: Vec<u32> = precisions.iter().map(|p| p.down_ttype).collect();
+        let gate_lens: Vec<usize> = precisions.iter().map(|p| p.gate_len).collect();
+        let up_lens: Vec<usize> = precisions.iter().map(|p| p.up_len).collect();
+        let ok = unsafe {
+            oxide_cuda_moe_forward_mixed(
+                self.ctx,
+                slot_indices.as_ptr(),
+                weights.as_ptr(),
+                slot_indices.len() as i32,
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                geom.hidden_dim as i32,
+                geom.inter_dim as i32,
+                gate_ttypes.as_ptr(),
+                up_ttypes.as_ptr(),
+                down_ttypes.as_ptr(),
+                gate_lens.as_ptr(),
+                up_lens.as_ptr(),
+            )
+        };
+        if !ok {
+            bail!("oxide_cuda_moe_forward_mixed failed");
+        }
+        Ok(())
+    }
+
     #[allow(dead_code)]
     #[allow(clippy::too_many_arguments)]
     pub fn forward_layer(
@@ -571,6 +824,7 @@ impl Drop for VramExpertPool {
 mod tests {
     use super::*;
     use crate::moe_compute::forward_expert;
+    use crate::moe_compute::forward_expert_with_precision;
     use crate::quant::{
         row_bytes_for, TTYPE_IQ2_S, TTYPE_IQ3_S, TTYPE_IQ3_XXS, TTYPE_IQ4_NL, TTYPE_IQ4_XS,
         TTYPE_Q2_K, TTYPE_Q3_K, TTYPE_Q4_K, TTYPE_Q5_K, TTYPE_Q6_K, TTYPE_Q8_0,
@@ -1166,6 +1420,266 @@ mod tests {
         }
         Ok(())
     }
+
+    fn mixed_slot_precision(
+        hidden: usize,
+        inter: usize,
+        gate_ttype: u32,
+        up_ttype: u32,
+        down_ttype: u32,
+    ) -> Result<SlotPrecision> {
+        let gate_len = inter * row_bytes_for(gate_ttype, hidden)?;
+        let up_len = inter * row_bytes_for(up_ttype, hidden)?;
+        let down_len = hidden * row_bytes_for(down_ttype, inter)?;
+        Ok(SlotPrecision {
+            gate_ttype,
+            up_ttype,
+            down_ttype,
+            gate_len,
+            up_len,
+            down_len,
+        })
+    }
+
+    fn set_safe_scales_for_ttype(blob: &mut [u8], ttype: u32) -> Result<()> {
+        let (block_bytes, d_off, dmin_off) = match ttype {
+            TTYPE_Q2_K => (84usize, 80usize, Some(82usize)),
+            TTYPE_Q4_K => (144usize, 0usize, Some(2usize)),
+            TTYPE_IQ4_XS => (136usize, 0usize, None),
+            TTYPE_IQ3_S => (110usize, 0usize, None),
+            TTYPE_IQ2_S => (82usize, 0usize, None),
+            _ => bail!("unsupported ttype in test helper: {ttype}"),
+        };
+        set_safe_scales_at(blob, block_bytes, d_off, dmin_off);
+        Ok(())
+    }
+
+    fn make_mixed_blob(seed: u64, precision: &SlotPrecision) -> Result<Vec<u8>> {
+        let mut blob = make_fake_blob(seed, precision.payload_len());
+        let gate_end = precision.gate_len;
+        let up_end = gate_end + precision.up_len;
+        set_safe_scales_for_ttype(&mut blob[..gate_end], precision.gate_ttype)?;
+        set_safe_scales_for_ttype(&mut blob[gate_end..up_end], precision.up_ttype)?;
+        set_safe_scales_for_ttype(&mut blob[up_end..], precision.down_ttype)?;
+        Ok(blob)
+    }
+
+    fn mixed_test_experts(
+        hidden: usize,
+        inter: usize,
+    ) -> Result<(Vec<SlotPrecision>, Vec<Vec<u8>>)> {
+        let specs = [
+            (TTYPE_IQ4_XS, TTYPE_IQ4_XS, TTYPE_IQ4_XS),
+            (TTYPE_Q2_K, TTYPE_Q2_K, TTYPE_IQ4_XS),
+            (TTYPE_IQ3_S, TTYPE_IQ2_S, TTYPE_Q4_K),
+        ];
+        let mut precisions = Vec::with_capacity(specs.len());
+        let mut blobs = Vec::with_capacity(specs.len());
+        for (i, &(gate, up, down)) in specs.iter().enumerate() {
+            let precision = mixed_slot_precision(hidden, inter, gate, up, down)?;
+            let seed = 0x7777_1234_0000_0000u64 ^ ((i as u64 + 1).wrapping_mul(0x9e37_79b9));
+            let blob = make_mixed_blob(seed, &precision)?;
+            precisions.push(precision);
+            blobs.push(blob);
+        }
+        Ok((precisions, blobs))
+    }
+
+    #[test]
+    fn cuda_moe_mixed_precision_single_token_matches_cpu() -> Result<()> {
+        let hidden = 512usize;
+        let inter = 256usize;
+        let geom = MoeGeometry {
+            hidden_dim: hidden,
+            inter_dim: inter,
+            gate_ttype: TTYPE_IQ4_XS,
+            up_ttype: TTYPE_IQ4_XS,
+            down_ttype: TTYPE_IQ4_XS,
+        };
+        let (precisions, blobs) = mixed_test_experts(hidden, inter)?;
+        let max_len = precisions
+            .iter()
+            .map(SlotPrecision::payload_len)
+            .max()
+            .unwrap();
+        let weights = [0.5f32, 0.3, 0.2];
+        let x: Vec<f32> = (0..hidden)
+            .map(|i| ((i as f32 * 0.037).sin()) * 0.5)
+            .collect();
+
+        let mut cpu_out = vec![0.0f32; hidden];
+        for (i, blob) in blobs.iter().enumerate() {
+            forward_expert_with_precision(
+                blob,
+                &geom,
+                &precisions[i],
+                &x,
+                weights[i],
+                &mut cpu_out,
+            )?;
+        }
+
+        let mut pool = VramExpertPool::new(16, max_len, hidden, inter)?;
+        assert!(max_len <= pool.slot_bytes());
+        let mut slots = Vec::with_capacity(blobs.len());
+        let mut protected: Vec<ExpertKey> = Vec::new();
+        for (i, blob) in blobs.iter().enumerate() {
+            let key = ExpertKey {
+                layer: 20,
+                expert: i as u32,
+            };
+            let slot =
+                pool.upload_expert_with_precision(key, blob, precisions[i], &protected, 0)?;
+            slots.push(slot);
+            protected.push(key);
+        }
+        let mut gpu_out = vec![0.0f32; hidden];
+        pool.forward_layer_mixed(&slots, &weights, &precisions, &x, &mut gpu_out, &geom)?;
+
+        let mut max_diff = 0.0f32;
+        let mut max_mag = 0.0f32;
+        for i in 0..hidden {
+            max_diff = max_diff.max((cpu_out[i] - gpu_out[i]).abs());
+            max_mag = max_mag.max(cpu_out[i].abs());
+        }
+        let rel = max_diff / max_mag.max(1e-3);
+        assert!(
+            rel < 4e-2,
+            "mixed single-token CUDA vs CPU mismatch: max_diff={max_diff:.5}, max_mag={max_mag:.5}, rel={rel:.5}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cuda_moe_mixed_precision_batched_matches_cpu() -> Result<()> {
+        let hidden = 512usize;
+        let inter = 256usize;
+        let n_tokens = 4usize;
+        let geom = MoeGeometry {
+            hidden_dim: hidden,
+            inter_dim: inter,
+            gate_ttype: TTYPE_IQ4_XS,
+            up_ttype: TTYPE_IQ4_XS,
+            down_ttype: TTYPE_IQ4_XS,
+        };
+        let (precisions, blobs) = mixed_test_experts(hidden, inter)?;
+        let max_len = precisions
+            .iter()
+            .map(SlotPrecision::payload_len)
+            .max()
+            .unwrap();
+        let weights = [0.5f32, 0.3, 0.2];
+        let x_batched: Vec<f32> = (0..n_tokens * hidden)
+            .map(|i| ((i as f32 * 0.017).sin() * 0.4) + ((i / hidden) as f32) * 0.05)
+            .collect();
+        let unique_tok_masks = [0b0011u32, 0b0110u32, 0b1110u32];
+        let mut unique_pair_offs = Vec::with_capacity(unique_tok_masks.len());
+        let mut pair_toks = Vec::new();
+        let mut pair_weights = Vec::new();
+        for (u, &mask) in unique_tok_masks.iter().enumerate() {
+            unique_pair_offs.push(pair_toks.len() as u16);
+            for t in 0..n_tokens {
+                if mask & (1u32 << t) != 0 {
+                    pair_toks.push(t as u8);
+                    pair_weights.push(weights[u]);
+                }
+            }
+        }
+
+        let mut cpu_batched = vec![0.0f32; n_tokens * hidden];
+        for t in 0..n_tokens {
+            let x_tok = &x_batched[t * hidden..(t + 1) * hidden];
+            let dst = &mut cpu_batched[t * hidden..(t + 1) * hidden];
+            for u in 0..blobs.len() {
+                if unique_tok_masks[u] & (1u32 << t) != 0 {
+                    forward_expert_with_precision(
+                        &blobs[u],
+                        &geom,
+                        &precisions[u],
+                        x_tok,
+                        weights[u],
+                        dst,
+                    )?;
+                }
+            }
+        }
+
+        let mut pool = VramExpertPool::new(16, max_len, hidden, inter)?;
+        assert!(max_len <= pool.slot_bytes());
+        let mut slots = Vec::with_capacity(blobs.len());
+        let mut protected: Vec<ExpertKey> = Vec::new();
+        for (i, blob) in blobs.iter().enumerate() {
+            let key = ExpertKey {
+                layer: 21,
+                expert: i as u32,
+            };
+            let slot =
+                pool.upload_expert_with_precision(key, blob, precisions[i], &protected, 0)?;
+            slots.push(slot);
+            protected.push(key);
+        }
+        let mut gpu_batched = vec![0.0f32; n_tokens * hidden];
+        pool.launch_batched_mixed_async(
+            &slots,
+            &unique_tok_masks,
+            &unique_pair_offs,
+            &pair_toks,
+            &pair_weights,
+            &precisions,
+            &x_batched,
+            n_tokens,
+            &geom,
+        )?;
+        pool.finish_batched(&mut gpu_batched, n_tokens, hidden, false)?;
+
+        let mut max_diff = 0.0f32;
+        let mut max_mag = 0.0f32;
+        for i in 0..n_tokens * hidden {
+            max_diff = max_diff.max((cpu_batched[i] - gpu_batched[i]).abs());
+            max_mag = max_mag.max(cpu_batched[i].abs());
+        }
+        let rel = max_diff / max_mag.max(1e-3);
+        assert!(
+            rel < 4e-2,
+            "mixed batched CUDA vs CPU mismatch: max_diff={max_diff:.5}, max_mag={max_mag:.5}, rel={rel:.5}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cuda_moe_mixed_rejects_unsupported_ttype() -> Result<()> {
+        let hidden = 512usize;
+        let inter = 256usize;
+        let geom = MoeGeometry {
+            hidden_dim: hidden,
+            inter_dim: inter,
+            gate_ttype: TTYPE_IQ4_XS,
+            up_ttype: TTYPE_IQ4_XS,
+            down_ttype: TTYPE_IQ4_XS,
+        };
+        let (precisions, blobs) = mixed_test_experts(hidden, inter)?;
+        let max_len = precisions
+            .iter()
+            .map(SlotPrecision::payload_len)
+            .max()
+            .unwrap();
+        let mut pool = VramExpertPool::new(16, max_len, hidden, inter)?;
+        let key = ExpertKey {
+            layer: 22,
+            expert: 0,
+        };
+        let slot = pool.upload_expert_with_precision(key, &blobs[0], precisions[0], &[], 0)?;
+        let mut bad = precisions[0];
+        bad.gate_ttype = 99;
+        let x = vec![0.5f32; hidden];
+        let mut out = vec![0.0f32; hidden];
+        let res = pool.forward_layer_mixed(&[slot], &[1.0f32], &[bad], &x, &mut out, &geom);
+        assert!(
+            res.is_err(),
+            "unsupported gate ttype 99 must be rejected by mixed CUDA launch"
+        );
+        Ok(())
+    }
 }
 
 #[cfg(not(oxide_cuda))]
@@ -1236,6 +1750,7 @@ impl VramExpertPool {
     }
 
     /// Upload an expert blob from host RAM into a VRAM slot.
+    #[allow(dead_code)]
     pub fn upload_expert(
         &mut self,
         _key: ExpertKey,
@@ -1246,6 +1761,22 @@ impl VramExpertPool {
         bail!("oxide-flash was built without CUDA support; VRAM cache is unavailable")
     }
 
+    pub fn upload_expert_with_precision(
+        &mut self,
+        _key: ExpertKey,
+        _blob: &[u8],
+        _precision: SlotPrecision,
+        _protected: &[ExpertKey],
+        _initial_hits: u16,
+    ) -> Result<u32> {
+        bail!("oxide-flash was built without CUDA support; VRAM cache is unavailable")
+    }
+
+    #[allow(dead_code)]
+    pub fn slot_precision(&self, _slot: u32) -> Option<SlotPrecision> {
+        None
+    }
+
     pub fn stage_buffers(&self) -> Option<[(*mut u8, usize); 2]> {
         None
     }
@@ -1254,6 +1785,7 @@ impl VramExpertPool {
         bail!("oxide-flash was built without CUDA support; VRAM cache is unavailable")
     }
 
+    #[allow(dead_code)]
     pub fn commit_stage_upload(
         &mut self,
         _key: ExpertKey,
@@ -1262,6 +1794,60 @@ impl VramExpertPool {
         _protected: &[ExpertKey],
         _initial_hits: u16,
     ) -> Result<u32> {
+        bail!("oxide-flash was built without CUDA support; VRAM cache is unavailable")
+    }
+
+    pub fn commit_stage_upload_with_precision(
+        &mut self,
+        _key: ExpertKey,
+        _stage_idx: usize,
+        _bytes: usize,
+        _precision: SlotPrecision,
+        _protected: &[ExpertKey],
+        _initial_hits: u16,
+    ) -> Result<u32> {
+        bail!("oxide-flash was built without CUDA support; VRAM cache is unavailable")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_mixed_async(
+        &mut self,
+        _slot_indices: &[u32],
+        _weights: &[f32],
+        _precisions: &[SlotPrecision],
+        _x: &[f32],
+        _geom: &MoeGeometry,
+    ) -> Result<()> {
+        bail!("oxide-flash was built without CUDA support; VRAM cache is unavailable")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_batched_mixed_async(
+        &mut self,
+        _unique_slots: &[u32],
+        _unique_tok_masks: &[u32],
+        _unique_pair_offs: &[u16],
+        _pair_toks: &[u8],
+        _pair_weights: &[f32],
+        _precisions: &[SlotPrecision],
+        _x_batched: &[f32],
+        _n_tokens: usize,
+        _geom: &MoeGeometry,
+    ) -> Result<()> {
+        bail!("oxide-flash was built without CUDA support; VRAM cache is unavailable")
+    }
+
+    #[allow(dead_code)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_layer_mixed(
+        &mut self,
+        _slot_indices: &[u32],
+        _weights: &[f32],
+        _precisions: &[SlotPrecision],
+        _x: &[f32],
+        _out: &mut [f32],
+        _geom: &MoeGeometry,
+    ) -> Result<()> {
         bail!("oxide-flash was built without CUDA support; VRAM cache is unavailable")
     }
 

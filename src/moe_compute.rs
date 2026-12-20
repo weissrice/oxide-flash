@@ -30,6 +30,69 @@ pub struct MoeGeometry {
     pub down_ttype: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotPrecision {
+    pub gate_ttype: u32,
+    pub up_ttype: u32,
+    pub down_ttype: u32,
+    pub gate_len: usize,
+    pub up_len: usize,
+    pub down_len: usize,
+}
+
+impl SlotPrecision {
+    pub fn from_uniform(geom: &MoeGeometry) -> Result<Self> {
+        let (gate_len, up_len, down_len) = expected_expert_lengths(geom)?;
+        Ok(Self {
+            gate_ttype: geom.gate_ttype,
+            up_ttype: geom.up_ttype,
+            down_ttype: geom.down_ttype,
+            gate_len,
+            up_len,
+            down_len,
+        })
+    }
+
+    pub fn from_oxf_slot(slot: &OxfSlot, geom: &MoeGeometry) -> Result<Self> {
+        let gate_ttype = slot.resolved_gate_ttype(geom.gate_ttype);
+        let up_ttype = slot.resolved_up_ttype(geom.up_ttype);
+        let down_ttype = slot.resolved_down_ttype(geom.down_ttype);
+        let gate_len = checked_rows_bytes(gate_ttype, geom.inter_dim, geom.hidden_dim)?;
+        let up_len = checked_rows_bytes(up_ttype, geom.inter_dim, geom.hidden_dim)?;
+        let down_len = checked_rows_bytes(down_ttype, geom.hidden_dim, geom.inter_dim)?;
+        if slot.gate_len as usize != gate_len
+            || slot.up_len as usize != up_len
+            || slot.down_len as usize != down_len
+        {
+            bail!(
+                "slot precision length mismatch: slot has gate={} up={} down={}, expected gate={gate_len} up={up_len} down={down_len} for ttypes ({gate_ttype}, {up_ttype}, {down_ttype})",
+                slot.gate_len,
+                slot.up_len,
+                slot.down_len
+            );
+        }
+        Ok(Self {
+            gate_ttype,
+            up_ttype,
+            down_ttype,
+            gate_len,
+            up_len,
+            down_len,
+        })
+    }
+
+    pub fn payload_len(&self) -> usize {
+        self.gate_len + self.up_len + self.down_len
+    }
+}
+
+fn oxf_slot_precision(oxf: &OxfFile, key: ExpertKey, geom: &MoeGeometry) -> Result<SlotPrecision> {
+    let slot = oxf
+        .slot(key.layer, key.expert)
+        .ok_or_else(|| anyhow!("missing .oxf slot ({}, {})", key.layer, key.expert))?;
+    SlotPrecision::from_oxf_slot(slot, geom)
+}
+
 fn checked_rows_bytes(ttype: u32, n_rows: usize, n_cols: usize) -> Result<usize> {
     let row_bytes = row_bytes_for(ttype, n_cols)?;
     n_rows
@@ -182,9 +245,10 @@ pub fn compute_lfu_delta(weight: f32, layer: u32, total_layers: u32) -> u16 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn forward_expert_with_buffers(
+fn forward_expert_with_buffers_precision(
     blob: &[u8],
     geom: &MoeGeometry,
+    precision: &SlotPrecision,
     x: &[f32],
     weight: f32,
     gate_out: &mut [f32],
@@ -193,10 +257,10 @@ fn forward_expert_with_buffers(
     down_out: &mut [f32],
     layer_out: &mut [f32],
 ) -> Result<()> {
-    let (gate_len, up_len, down_len) = expected_expert_lengths(geom)?;
-    let total = gate_len
-        .checked_add(up_len)
-        .and_then(|v| v.checked_add(down_len))
+    let total = precision
+        .gate_len
+        .checked_add(precision.up_len)
+        .and_then(|v| v.checked_add(precision.down_len))
         .ok_or_else(|| anyhow!("fused expert blob size overflow"))?;
     if blob.len() < total {
         bail!(
@@ -214,13 +278,15 @@ fn forward_expert_with_buffers(
         bail!("MoE forward buffer dimensions do not match geometry");
     }
 
-    let gate_bytes = &blob[..gate_len];
-    let up_bytes = &blob[gate_len..gate_len + up_len];
-    let down_bytes = &blob[gate_len + up_len..gate_len + up_len + down_len];
+    let gate_bytes = &blob[..precision.gate_len];
+    let up_bytes =
+        &blob[precision.gate_len..precision.gate_len + precision.up_len];
+    let down_bytes = &blob[precision.gate_len + precision.up_len
+        ..precision.gate_len + precision.up_len + precision.down_len];
 
     matvec_quant(
         gate_bytes,
-        geom.gate_ttype,
+        precision.gate_ttype,
         geom.inter_dim,
         geom.hidden_dim,
         x,
@@ -228,7 +294,7 @@ fn forward_expert_with_buffers(
     )?;
     matvec_quant(
         up_bytes,
-        geom.up_ttype,
+        precision.up_ttype,
         geom.inter_dim,
         geom.hidden_dim,
         x,
@@ -239,7 +305,7 @@ fn forward_expert_with_buffers(
     }
     matvec_quant(
         down_bytes,
-        geom.down_ttype,
+        precision.down_ttype,
         geom.hidden_dim,
         geom.inter_dim,
         act,
@@ -251,12 +317,41 @@ fn forward_expert_with_buffers(
     Ok(())
 }
 
-/// Run one full SwiGLU MoE expert on a contiguous `gate || up || down` blob and
-/// accumulate `weight * down_out` into `layer_out`.
 #[allow(dead_code)]
-pub fn forward_expert(
+#[allow(clippy::too_many_arguments)]
+fn forward_expert_with_buffers(
     blob: &[u8],
     geom: &MoeGeometry,
+    x: &[f32],
+    weight: f32,
+    gate_out: &mut [f32],
+    up_out: &mut [f32],
+    act: &mut [f32],
+    down_out: &mut [f32],
+    layer_out: &mut [f32],
+) -> Result<()> {
+    let precision = SlotPrecision::from_uniform(geom)?;
+    forward_expert_with_buffers_precision(
+        blob,
+        geom,
+        &precision,
+        x,
+        weight,
+        gate_out,
+        up_out,
+        act,
+        down_out,
+        layer_out,
+    )
+}
+
+/// Run one full mixed-precision SwiGLU MoE expert on a contiguous
+/// `gate || up || down` blob and accumulate `weight * down_out` into `layer_out`.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_expert_with_precision(
+    blob: &[u8],
+    geom: &MoeGeometry,
+    precision: &SlotPrecision,
     x: &[f32],
     weight: f32,
     layer_out: &mut [f32],
@@ -279,9 +374,10 @@ pub fn forward_expert(
     let mut up_out = vec![0.0f32; geom.inter_dim];
     let mut act = vec![0.0f32; geom.inter_dim];
     let mut down_out = vec![0.0f32; geom.hidden_dim];
-    forward_expert_with_buffers(
+    forward_expert_with_buffers_precision(
         blob,
         geom,
+        precision,
         x,
         weight,
         &mut gate_out,
@@ -292,6 +388,87 @@ pub fn forward_expert(
     )
 }
 
+/// Run one full SwiGLU MoE expert on a contiguous `gate || up || down` blob and
+/// accumulate `weight * down_out` into `layer_out`.
+#[allow(dead_code)]
+pub fn forward_expert(
+    blob: &[u8],
+    geom: &MoeGeometry,
+    x: &[f32],
+    weight: f32,
+    layer_out: &mut [f32],
+) -> Result<()> {
+    let precision = SlotPrecision::from_uniform(geom)?;
+    forward_expert_with_precision(blob, geom, &precision, x, weight, layer_out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_expert_with_buffers_q8_precision(
+    blob: &[u8],
+    geom: &MoeGeometry,
+    precision: &SlotPrecision,
+    x_q8: &[BlockQ8K],
+    weight: f32,
+    gate_out: &mut [f32],
+    up_out: &mut [f32],
+    act: &mut [f32],
+    act_q8: &mut Vec<BlockQ8K>,
+    down_out: &mut [f32],
+    layer_out: &mut [f32],
+) -> Result<()> {
+    let total = precision
+        .gate_len
+        .checked_add(precision.up_len)
+        .and_then(|v| v.checked_add(precision.down_len))
+        .ok_or_else(|| anyhow!("fused expert blob size overflow"))?;
+    if blob.len() < total {
+        bail!(
+            "fused expert blob too small: need {total} bytes, got {}",
+            blob.len()
+        );
+    }
+
+    let gate_bytes = &blob[..precision.gate_len];
+    let up_bytes =
+        &blob[precision.gate_len..precision.gate_len + precision.up_len];
+    let down_bytes = &blob[precision.gate_len + precision.up_len
+        ..precision.gate_len + precision.up_len + precision.down_len];
+
+    matvec_quant_q8(
+        gate_bytes,
+        precision.gate_ttype,
+        geom.inter_dim,
+        geom.hidden_dim,
+        x_q8,
+        gate_out,
+    )?;
+    matvec_quant_q8(
+        up_bytes,
+        precision.up_ttype,
+        geom.inter_dim,
+        geom.hidden_dim,
+        x_q8,
+        up_out,
+    )?;
+    for i in 0..geom.inter_dim {
+        act[i] = silu(gate_out[i]) * up_out[i];
+    }
+    quantize_row_q8_k(act, act_q8);
+    matvec_quant_q8(
+        down_bytes,
+        precision.down_ttype,
+        geom.hidden_dim,
+        geom.inter_dim,
+        act_q8,
+        down_out,
+    )?;
+    for i in 0..geom.hidden_dim {
+        layer_out[i] += weight * down_out[i];
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 fn forward_expert_with_buffers_q8(
     blob: &[u8],
@@ -305,54 +482,20 @@ fn forward_expert_with_buffers_q8(
     down_out: &mut [f32],
     layer_out: &mut [f32],
 ) -> Result<()> {
-    let (gate_len, up_len, down_len) = expected_expert_lengths(geom)?;
-    let total = gate_len
-        .checked_add(up_len)
-        .and_then(|v| v.checked_add(down_len))
-        .ok_or_else(|| anyhow!("fused expert blob size overflow"))?;
-    if blob.len() < total {
-        bail!(
-            "fused expert blob too small: need {total} bytes, got {}",
-            blob.len()
-        );
-    }
-
-    let gate_bytes = &blob[..gate_len];
-    let up_bytes = &blob[gate_len..gate_len + up_len];
-    let down_bytes = &blob[gate_len + up_len..gate_len + up_len + down_len];
-
-    matvec_quant_q8(
-        gate_bytes,
-        geom.gate_ttype,
-        geom.inter_dim,
-        geom.hidden_dim,
+    let precision = SlotPrecision::from_uniform(geom)?;
+    forward_expert_with_buffers_q8_precision(
+        blob,
+        geom,
+        &precision,
         x_q8,
+        weight,
         gate_out,
-    )?;
-    matvec_quant_q8(
-        up_bytes,
-        geom.up_ttype,
-        geom.inter_dim,
-        geom.hidden_dim,
-        x_q8,
         up_out,
-    )?;
-    for i in 0..geom.inter_dim {
-        act[i] = silu(gate_out[i]) * up_out[i];
-    }
-    quantize_row_q8_k(act, act_q8);
-    matvec_quant_q8(
-        down_bytes,
-        geom.down_ttype,
-        geom.hidden_dim,
-        geom.inter_dim,
+        act,
         act_q8,
         down_out,
-    )?;
-    for i in 0..geom.hidden_dim {
-        layer_out[i] += weight * down_out[i];
-    }
-    Ok(())
+        layer_out,
+    )
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -360,6 +503,7 @@ struct ExpertInput {
     addr: usize,
     len: usize,
     weight: f32,
+    precision: SlotPrecision,
 }
 
 /// Persistent zero-allocation worker pool for MoE expert compute.
@@ -609,9 +753,10 @@ impl MoeThreadPool {
                                                 entry.len,
                                             )
                                         };
-                                        let _ = forward_expert_with_buffers_q8(
+                                        let _ = forward_expert_with_buffers_q8_precision(
                                             blob,
                                             &geom,
+                                            &entry.precision,
                                             x_q8,
                                             entry.weight,
                                             &mut gate_out,
@@ -773,16 +918,16 @@ impl MoeThreadPool {
         // Intra-expert row-parallel fast path when fewer than 4 experts run on CPU
         // (keeps all 8 threads saturated instead of 1-3 threads working while 5-7 sit idle!).
         if entries.len() < 4 && self.num_threads > entries.len() {
-            let (gate_len, up_len, _) = expected_expert_lengths(geom)?;
-            let gate_row_bytes = row_bytes_for(geom.gate_ttype, geom.hidden_dim)?;
-            let up_row_bytes = row_bytes_for(geom.up_ttype, geom.hidden_dim)?;
-            let down_row_bytes = row_bytes_for(geom.down_ttype, geom.inter_dim)?;
             let active_workers = self.num_threads;
 
             for entry in entries {
+                let precision = &entry.precision;
+                let gate_row_bytes = row_bytes_for(precision.gate_ttype, geom.hidden_dim)?;
+                let up_row_bytes = row_bytes_for(precision.up_ttype, geom.hidden_dim)?;
+                let down_row_bytes = row_bytes_for(precision.down_ttype, geom.inter_dim)?;
                 let gate_ptr = entry.addr;
-                let up_ptr = entry.addr + gate_len;
-                let down_ptr = entry.addr + gate_len + up_len;
+                let up_ptr = entry.addr + precision.gate_len;
+                let down_ptr = entry.addr + precision.gate_len + precision.up_len;
 
                 // Pass 1: all threads split inter_dim rows of gate + up
                 let gate_out_ptr = self.main_gate.as_mut_ptr() as usize;
@@ -794,8 +939,8 @@ impl MoeThreadPool {
                     up_ptr,
                     gate_row_bytes,
                     up_row_bytes,
-                    gate_ttype: geom.gate_ttype,
-                    up_ttype: geom.up_ttype,
+                    gate_ttype: precision.gate_ttype,
+                    up_ttype: precision.up_ttype,
                     hidden_dim: geom.hidden_dim,
                     inter_dim: geom.inter_dim,
                     x_q8_ptr,
@@ -811,8 +956,8 @@ impl MoeThreadPool {
                     up_ptr,
                     gate_row_bytes,
                     up_row_bytes,
-                    geom.gate_ttype,
-                    geom.up_ttype,
+                    precision.gate_ttype,
+                    precision.up_ttype,
                     geom.hidden_dim,
                     geom.inter_dim,
                     &self.x_q8,
@@ -831,7 +976,7 @@ impl MoeThreadPool {
                 self.dispatch_and_wait(MoePoolJob::RowParallelDown {
                     down_ptr,
                     down_row_bytes,
-                    down_ttype: geom.down_ttype,
+                    down_ttype: precision.down_ttype,
                     hidden_dim: geom.hidden_dim,
                     inter_dim: geom.inter_dim,
                     act_q8_ptr: self.main_act_q8.as_ptr() as usize,
@@ -845,7 +990,7 @@ impl MoeThreadPool {
                     active_workers,
                     down_ptr,
                     down_row_bytes,
-                    geom.down_ttype,
+                    precision.down_ttype,
                     geom.hidden_dim,
                     geom.inter_dim,
                     &self.main_act_q8,
@@ -878,9 +1023,10 @@ impl MoeThreadPool {
         let end0 = chunk_size.min(entries.len());
         for entry in &entries[..end0] {
             let blob = unsafe { std::slice::from_raw_parts(entry.addr as *const u8, entry.len) };
-            forward_expert_with_buffers_q8(
+            forward_expert_with_buffers_q8_precision(
                 blob,
                 geom,
+                &entry.precision,
                 &self.x_q8,
                 entry.weight,
                 &mut self.main_gate,
@@ -951,9 +1097,10 @@ fn run_layer_experts(
                     let blob = unsafe {
                         std::slice::from_raw_parts(entry.addr as *const u8, entry.len)
                     };
-                    forward_expert_with_buffers(
+                    forward_expert_with_buffers_precision(
                         blob,
                         &geom,
+                        &entry.precision,
                         x_ref,
                         entry.weight,
                         &mut gate_out,
@@ -990,7 +1137,7 @@ fn run_layer_experts(
 /// pipelined engine they point straight at `AlignedBuf` storage owned by
 /// [`AlignedExpertCache`]), so no intermediate `Vec<u8>` copy exists anywhere.
 fn run_layer_experts_slices(
-    entries: &[(&[u8], f32)],
+    entries: &[(&[u8], f32, SlotPrecision)],
     geom: &MoeGeometry,
     x: &[f32],
     layer_out: &mut [f32],
@@ -1013,10 +1160,11 @@ fn run_layer_experts_slices(
                 let mut up_out = vec![0.0f32; geom.inter_dim];
                 let mut act = vec![0.0f32; geom.inter_dim];
                 let mut down_out = vec![0.0f32; geom.hidden_dim];
-                for &(blob, weight) in chunk {
-                    forward_expert_with_buffers(
+                for &(blob, weight, precision) in chunk {
+                    forward_expert_with_buffers_precision(
                         blob,
                         &geom,
+                        &precision,
                         x_ref,
                         weight,
                         &mut gate_out,
@@ -1461,7 +1609,7 @@ fn run_pipelined_moe(
     let mut staged: Vec<StagedRead> = Vec::with_capacity(top_k.max(1));
     let mut local: Vec<(ExpertKey, usize, AlignedBuf)> = Vec::with_capacity(top_k.max(1));
     let mut active_keys: Vec<ExpertKey> = Vec::with_capacity(top_k.max(1));
-    let mut inputs: Vec<(&[u8], f32)> = Vec::with_capacity(top_k.max(1));
+    let mut inputs: Vec<(&[u8], f32, SlotPrecision)> = Vec::with_capacity(top_k.max(1));
 
     let bench_start = Instant::now();
     for step in 0..steps {
@@ -1560,7 +1708,11 @@ fn run_pipelined_moe(
                 // scoped compute threads below join, and `active_keys` blocks
                 // eviction of the cache entries.
                 let blob: &[u8] = unsafe { std::slice::from_raw_parts(addr as *const u8, len) };
-                inputs.push((blob, weights[i]));
+                let slot = oxf.slot(layer, key.expert).ok_or_else(|| {
+                    anyhow!("missing .oxf slot ({}, {})", layer, key.expert)
+                })?;
+                let precision = SlotPrecision::from_oxf_slot(slot, geom)?;
+                inputs.push((blob, weights[i], precision));
             }
             let compute_start = Instant::now();
             run_layer_experts_slices(&inputs, geom, &x, &mut layer_out, threads)?;
@@ -1794,19 +1946,19 @@ pub fn run_bench_moe(
     }
     let gate_parity = check_tensor_parity(
         "gate",
-        check_geom.gate_ttype,
+        check_slot.resolved_gate_ttype(check_geom.gate_ttype),
         &check_blob[..gate_len],
         check_geom.inter_dim * check_geom.hidden_dim,
     )?;
     let up_parity = check_tensor_parity(
         "up",
-        check_geom.up_ttype,
+        check_slot.resolved_up_ttype(check_geom.up_ttype),
         &check_blob[gate_len..gate_len + up_len],
         check_geom.inter_dim * check_geom.hidden_dim,
     )?;
     let down_parity = check_tensor_parity(
         "down",
-        check_geom.down_ttype,
+        check_slot.resolved_down_ttype(check_geom.down_ttype),
         &check_blob[gate_len + up_len..payload_len],
         check_geom.hidden_dim * check_geom.inter_dim,
     )?;
@@ -1999,13 +2151,24 @@ pub fn run_bench_moe(
                     expert: expert as u32,
                 };
                 let weight = weights[i];
+                let precision = SlotPrecision::from_oxf_slot(
+                    oxf.slot(layer, expert as u32).ok_or_else(|| {
+                        anyhow!(".oxf is missing layer {layer}, expert {expert}")
+                    })?,
+                    geom,
+                )?;
                 if let Some(data) = cache.get(&key) {
                     let addr = data.as_ptr() as usize;
                     let len = data.len();
                     // Undo the accounting side effect of this retrieval; the
                     // pass-1 access already decided hit/miss.
                     cache.hits = cache.hits.saturating_sub(1);
-                    expert_inputs.push(ExpertInput { addr, len, weight });
+                    expert_inputs.push(ExpertInput {
+                        addr,
+                        len,
+                        weight,
+                        precision,
+                    });
                 } else {
                     // Entry was evicted/rejected because the cache budget is
                     // smaller than the active working set: stream a private
@@ -2037,6 +2200,7 @@ pub fn run_bench_moe(
                         addr: buf.as_ptr() as usize,
                         len: buf.len(),
                         weight,
+                        precision,
                     });
                 }
             }
@@ -2125,6 +2289,7 @@ pub struct OxfLiveMoeBackend {
     max_hidden: usize,
     max_inter: usize,
     geoms: HashMap<u32, MoeGeometry>,
+    layer_uniform_native: HashMap<u32, bool>,
     pool: MoeThreadPool,
     /// Persistent TinyLFU frequency table (`num_layers * expert_count`, ~20 KB)
     /// that survives RAM cache eviction so genuinely hot experts earn VRAM admission.
@@ -2182,8 +2347,11 @@ impl OxfLiveMoeBackend {
         let mut reader = DirectUringReader::open(oxf_path)
             .with_context(|| format!("failed to open .oxf for io_uring {}", oxf_path.display()))?;
         let mut geoms = HashMap::with_capacity(oxf.header.num_layers as usize);
+        let mut layer_uniform_native = HashMap::with_capacity(oxf.header.num_layers as usize);
         let first = oxf.header.first_layer;
         let end = first + oxf.header.num_layers;
+        let num_layers = oxf.header.num_layers as usize;
+        let expert_count = oxf.header.expert_count as usize;
         let mut max_hidden = 0usize;
         let mut max_inter = 0usize;
         let mut max_expert_bytes = 0usize;
@@ -2201,6 +2369,22 @@ impl OxfLiveMoeBackend {
             if layer < main_end {
                 max_expert_bytes = max_expert_bytes.max(expert_bytes);
             }
+            for e in 0..oxf.header.expert_count {
+                if let Some(slot) = oxf.slot(layer, e) {
+                    if slot.padded_len > 0 {
+                        let prec = SlotPrecision::from_oxf_slot(slot, &g)?;
+                        let bytes = prec.payload_len();
+                        max_expert_bytes_all = max_expert_bytes_all.max(bytes);
+                        if layer < main_end {
+                            max_expert_bytes = max_expert_bytes.max(bytes);
+                        }
+                    }
+                }
+            }
+            layer_uniform_native.insert(
+                layer,
+                oxf.is_layer_uniform_native(layer, g.gate_ttype, g.up_ttype, g.down_ttype),
+            );
             max_hidden = max_hidden.max(g.hidden_dim);
             max_inter = max_inter.max(g.inter_dim);
             geoms.insert(layer, g);
@@ -2208,8 +2392,6 @@ impl OxfLiveMoeBackend {
         if max_expert_bytes == 0 {
             max_expert_bytes = max_expert_bytes_all;
         }
-        let num_layers = oxf.header.num_layers as usize;
-        let expert_count = oxf.header.expert_count as usize;
         let cache_bytes = cache_mb.saturating_mul(1024 * 1024);
         let pool = MoeThreadPool::new(threads.max(1), max_hidden, max_inter);
         let vram = if vram_cache_mb > 0 {
@@ -2242,6 +2424,7 @@ impl OxfLiveMoeBackend {
             max_hidden,
             max_inter,
             geoms,
+            layer_uniform_native,
             pool,
             expert_freq: vec![0u16; num_layers.saturating_mul(expert_count)],
             freq_routes: 0,
@@ -2297,6 +2480,10 @@ impl OxfLiveMoeBackend {
         }
         self.vram = Some(pool);
         Ok(slots)
+    }
+
+    fn slot_precision(&self, key: ExpertKey, geom: &MoeGeometry) -> Result<SlotPrecision> {
+        oxf_slot_precision(&self.oxf, key, geom)
     }
 
     #[inline]
@@ -2461,9 +2648,20 @@ impl OxfLiveMoeBackend {
                 // Outlier experts larger than a VRAM slot fall back to the RAM tier.
                 let fits_vram = payload_len <= self.vram.as_ref().map_or(0, |v| v.slot_bytes());
                 if to_vram && fits_vram {
+                    let geom = *self
+                        .geoms
+                        .get(&key.layer)
+                        .ok_or_else(|| anyhow!("layer {} not present in .oxf file", key.layer))?;
+                    let precision = self.slot_precision(key, &geom)?;
                     let freq_idx = self.freq_index(key);
                     if let Some(ref mut vram) = self.vram {
-                        let _ = vram.upload_expert(key, &buf.as_slice()[..payload_len], &[], 3)?;
+                        let _ = vram.upload_expert_with_precision(
+                            key,
+                            &buf.as_slice()[..payload_len],
+                            precision,
+                            &[],
+                            3,
+                        )?;
                         vram_loaded += 1;
                     }
                     if let Some(idx) = freq_idx {
@@ -2856,10 +3054,17 @@ impl OxfLiveMoeBackend {
 
         let comp_t0 = Instant::now();
         let (gate_len, up_len, _) = expected_expert_lengths(&geom)?;
+        let is_uniform_native = self
+            .layer_uniform_native
+            .get(&layer)
+            .copied()
+            .unwrap_or(false);
 
         // Group VRAM-resident (and promoted) experts by unique expert key across all tokens.
         let mut unique_keys: Vec<ExpertKey> = Vec::with_capacity(n_tokens * n_used);
         let mut unique_slots: Vec<u32> = Vec::with_capacity(n_tokens * n_used);
+        let mut unique_precisions: Vec<SlotPrecision> =
+            Vec::with_capacity(n_tokens * n_used);
         let mut unique_tok_masks: Vec<u32> = Vec::with_capacity(n_tokens * n_used);
         let mut unique_tok_weights: Vec<[f32; 32]> = Vec::with_capacity(n_tokens * n_used);
         let mut cpu_per_tok: Vec<Vec<ExpertInput>> = vec![Vec::new(); n_tokens];
@@ -2886,10 +3091,12 @@ impl OxfLiveMoeBackend {
                         continue;
                     }
                     let freq = freq_of(key);
+                    let precision = oxf_slot_precision(&self.oxf, key, &geom)?;
                     if let Some(slot) = vram.get_slot(&key) {
                         vram.set_hits(&key, freq);
                         unique_keys.push(key);
                         unique_slots.push(slot);
+                        unique_precisions.push(precision);
                         unique_tok_masks.push(1u32 << t);
                         let mut tw = [0.0f32; 32];
                         tw[t] = w;
@@ -2903,11 +3110,17 @@ impl OxfLiveMoeBackend {
                             };
                         if let Some(slice) = self.cache.peek_slice(&key) {
                             if promote && slice.len() <= vram.slot_bytes() {
-                                let slot =
-                                    vram.upload_expert(key, slice, &all_protected, freq)?;
+                                let slot = vram.upload_expert_with_precision(
+                                    key,
+                                    slice,
+                                    precision,
+                                    &all_protected,
+                                    freq,
+                                )?;
                                 self.cache.remove_and_recycle(&key);
                                 unique_keys.push(key);
                                 unique_slots.push(slot);
+                                unique_precisions.push(precision);
                                 unique_tok_masks.push(1u32 << t);
                                 let mut tw = [0.0f32; 32];
                                 tw[t] = w;
@@ -2917,6 +3130,7 @@ impl OxfLiveMoeBackend {
                                     addr: slice.as_ptr() as usize,
                                     len: slice.len(),
                                     weight: w,
+                                    precision,
                                 });
                             }
                         } else if let Some((_, buf, len)) =
@@ -2926,6 +3140,7 @@ impl OxfLiveMoeBackend {
                                 addr: buf.as_ptr() as usize,
                                 len: *len,
                                 weight: w,
+                                precision,
                             });
                         }
                     }
@@ -2950,18 +3165,33 @@ impl OxfLiveMoeBackend {
 
         let gpu_launched = !unique_slots.is_empty();
         if gpu_launched {
-            self.vram.as_mut().unwrap().launch_batched_async(
-                &unique_slots,
-                &unique_tok_masks,
-                &unique_pair_offs,
-                &pair_toks,
-                &pair_weights,
-                x,
-                n_tokens,
-                &geom,
-                gate_len,
-                up_len,
-            )?;
+            let vram = self.vram.as_mut().unwrap();
+            if is_uniform_native {
+                vram.launch_batched_async(
+                    &unique_slots,
+                    &unique_tok_masks,
+                    &unique_pair_offs,
+                    &pair_toks,
+                    &pair_weights,
+                    x,
+                    n_tokens,
+                    &geom,
+                    gate_len,
+                    up_len,
+                )?;
+            } else {
+                vram.launch_batched_mixed_async(
+                    &unique_slots,
+                    &unique_tok_masks,
+                    &unique_pair_offs,
+                    &pair_toks,
+                    &pair_weights,
+                    &unique_precisions,
+                    x,
+                    n_tokens,
+                    &geom,
+                )?;
+            }
         }
 
         let mut any_cpu = false;
@@ -3041,6 +3271,12 @@ impl OxfLiveMoeBackend {
             }
             return Ok((total_changed, total_slots));
         }
+
+        let is_uniform_native = self
+            .layer_uniform_native
+            .get(&layer)
+            .copied()
+            .unwrap_or(false);
 
         let mut nudge_changed = 0u64;
         let mut nudge_total = 0u64;
@@ -3301,6 +3537,8 @@ impl OxfLiveMoeBackend {
                         Vec::with_capacity(active_keys.len());
                     let mut res_gpu_weights: Vec<f32> =
                         Vec::with_capacity(active_keys.len());
+                    let mut res_gpu_precisions: Vec<SlotPrecision> =
+                        Vec::with_capacity(active_keys.len());
                     let mut res_cpu_entries: Vec<ExpertInput> =
                         Vec::with_capacity(active_keys.len());
 
@@ -3310,10 +3548,12 @@ impl OxfLiveMoeBackend {
                         }
                         let w = active_weights[idx];
                         let freq = freq_of(key);
+                        let precision = oxf_slot_precision(&self.oxf, key, &geom)?;
                         if let Some(slot) = vram.get_slot(&key) {
                             vram.set_hits(&key, freq);
                             res_gpu_slots.push(slot);
                             res_gpu_weights.push(w);
+                            res_gpu_precisions.push(precision);
                         } else {
                             let promote = match vram.min_unprotected_hits(&active_keys) {
                                 None => true,
@@ -3327,16 +3567,23 @@ impl OxfLiveMoeBackend {
                                     && promote
                                     && slice.len() <= vram.slot_bytes()
                                 {
-                                    let slot =
-                                        vram.upload_expert(key, slice, &active_keys, freq)?;
+                                    let slot = vram.upload_expert_with_precision(
+                                        key,
+                                        slice,
+                                        precision,
+                                        &active_keys,
+                                        freq,
+                                    )?;
                                     self.cache.remove_and_recycle(&key);
                                     res_gpu_slots.push(slot);
                                     res_gpu_weights.push(w);
+                                    res_gpu_precisions.push(precision);
                                 } else {
                                     res_cpu_entries.push(ExpertInput {
                                         addr: slice.as_ptr() as usize,
                                         len: slice.len(),
                                         weight: w,
+                                        precision,
                                     });
                                 }
                             } else if let Some((_, buf, payload_len)) =
@@ -3346,20 +3593,31 @@ impl OxfLiveMoeBackend {
                                     addr: buf.as_slice().as_ptr() as usize,
                                     len: *payload_len,
                                     weight: w,
+                                    precision,
                                 });
                             }
                         }
                     }
 
                     if !res_gpu_slots.is_empty() {
-                        vram.launch_async(
-                            &res_gpu_slots,
-                            &res_gpu_weights,
-                            x_tok,
-                            &geom,
-                            gate_len,
-                            up_len,
-                        )?;
+                        if is_uniform_native {
+                            vram.launch_async(
+                                &res_gpu_slots,
+                                &res_gpu_weights,
+                                x_tok,
+                                &geom,
+                                gate_len,
+                                up_len,
+                            )?;
+                        } else {
+                            vram.launch_mixed_async(
+                                &res_gpu_slots,
+                                &res_gpu_weights,
+                                &res_gpu_precisions,
+                                x_tok,
+                                &geom,
+                            )?;
+                        }
                         launched_res_gpu = true;
                     }
                     if !res_cpu_entries.is_empty() {
@@ -3375,11 +3633,13 @@ impl OxfLiveMoeBackend {
                             continue;
                         }
                         let w = active_weights[idx];
+                        let precision = oxf_slot_precision(&self.oxf, key, &geom)?;
                         if let Some(slice) = self.cache.peek_slice(&key) {
                             res_cpu_entries.push(ExpertInput {
                                 addr: slice.as_ptr() as usize,
                                 len: slice.len(),
                                 weight: w,
+                                precision,
                             });
                         } else if let Some((_, buf, payload_len)) =
                             uncached_fallback.iter().find(|(k, _, _)| *k == key)
@@ -3388,6 +3648,7 @@ impl OxfLiveMoeBackend {
                                 addr: buf.as_slice().as_ptr() as usize,
                                 len: *payload_len,
                                 weight: w,
+                                precision,
                             });
                         }
                     }
@@ -3421,10 +3682,12 @@ impl OxfLiveMoeBackend {
                     &vram_staged
                 {
                     let committed = if let Some(ref mut vram) = self.vram {
-                        vram.commit_stage_upload(
+                        let precision = oxf_slot_precision(&self.oxf, *key, &geom)?;
+                        vram.commit_stage_upload_with_precision(
                             *key,
                             *stage_idx,
                             *payload_len,
+                            precision,
                             &active_keys,
                             *freq,
                         )
@@ -3496,6 +3759,8 @@ impl OxfLiveMoeBackend {
                         Vec::with_capacity(active_keys.len());
                     let mut miss_gpu_weights: Vec<f32> =
                         Vec::with_capacity(active_keys.len());
+                    let mut miss_gpu_precisions: Vec<SlotPrecision> =
+                        Vec::with_capacity(active_keys.len());
                     let mut miss_cpu_entries: Vec<ExpertInput> =
                         Vec::with_capacity(active_keys.len());
 
@@ -3505,10 +3770,12 @@ impl OxfLiveMoeBackend {
                         }
                         let w = active_weights[idx];
                         let freq = freq_of(key);
+                        let precision = oxf_slot_precision(&self.oxf, key, &geom)?;
                         if let Some(slot) = vram.get_slot(&key) {
                             vram.set_hits(&key, freq);
                             miss_gpu_slots.push(slot);
                             miss_gpu_weights.push(w);
+                            miss_gpu_precisions.push(precision);
                         } else {
                             let promote = match vram.min_unprotected_hits(&active_keys) {
                                 None => true,
@@ -3516,16 +3783,23 @@ impl OxfLiveMoeBackend {
                             };
                             if let Some(slice) = self.cache.peek_slice(&key) {
                                 if promote && slice.len() <= vram.slot_bytes() {
-                                    let slot =
-                                        vram.upload_expert(key, slice, &active_keys, freq)?;
+                                    let slot = vram.upload_expert_with_precision(
+                                        key,
+                                        slice,
+                                        precision,
+                                        &active_keys,
+                                        freq,
+                                    )?;
                                     self.cache.remove_and_recycle(&key);
                                     miss_gpu_slots.push(slot);
                                     miss_gpu_weights.push(w);
+                                    miss_gpu_precisions.push(precision);
                                 } else {
                                     miss_cpu_entries.push(ExpertInput {
                                         addr: slice.as_ptr() as usize,
                                         len: slice.len(),
                                         weight: w,
+                                        precision,
                                     });
                                 }
                             } else if let Some((_, buf, payload_len)) =
@@ -3535,6 +3809,7 @@ impl OxfLiveMoeBackend {
                                     addr: buf.as_slice().as_ptr() as usize,
                                     len: *payload_len,
                                     weight: w,
+                                    precision,
                                 });
                             }
                         }
@@ -3542,14 +3817,24 @@ impl OxfLiveMoeBackend {
 
                     let launched_miss_gpu = !miss_gpu_slots.is_empty();
                     if launched_miss_gpu {
-                        vram.launch_async(
-                            &miss_gpu_slots,
-                            &miss_gpu_weights,
-                            x_tok,
-                            &geom,
-                            gate_len,
-                            up_len,
-                        )?;
+                        if is_uniform_native {
+                            vram.launch_async(
+                                &miss_gpu_slots,
+                                &miss_gpu_weights,
+                                x_tok,
+                                &geom,
+                                gate_len,
+                                up_len,
+                            )?;
+                        } else {
+                            vram.launch_mixed_async(
+                                &miss_gpu_slots,
+                                &miss_gpu_weights,
+                                &miss_gpu_precisions,
+                                x_tok,
+                                &geom,
+                            )?;
+                        }
                     }
                     if !miss_cpu_entries.is_empty() {
                         self.pool
@@ -3567,11 +3852,13 @@ impl OxfLiveMoeBackend {
                             continue;
                         }
                         let w = active_weights[idx];
+                        let precision = oxf_slot_precision(&self.oxf, key, &geom)?;
                         if let Some(slice) = self.cache.peek_slice(&key) {
                             miss_cpu_entries.push(ExpertInput {
                                 addr: slice.as_ptr() as usize,
                                 len: slice.len(),
                                 weight: w,
+                                precision,
                             });
                         } else if let Some((_, buf, payload_len)) =
                             uncached_fallback.iter().find(|(k, _, _)| *k == key)
@@ -3580,6 +3867,7 @@ impl OxfLiveMoeBackend {
                                 addr: buf.as_slice().as_ptr() as usize,
                                 len: *payload_len,
                                 weight: w,
+                                precision,
                             });
                         }
                     }
@@ -3629,10 +3917,12 @@ impl OxfLiveMoeBackend {
                         &vram_staged
                     {
                         let committed = if let Some(ref mut vram) = self.vram {
-                            vram.commit_stage_upload(
+                            let precision = oxf_slot_precision(&self.oxf, *key, &geom)?;
+                            vram.commit_stage_upload_with_precision(
                                 *key,
                                 *stage_idx,
                                 *payload_len,
+                                precision,
                                 &active_keys,
                                 *freq,
                             )
@@ -3700,6 +3990,8 @@ impl OxfLiveMoeBackend {
                     let (gate_len, up_len, _) = expected_expert_lengths(&geom)?;
                     let mut gpu_slots: Vec<u32> = Vec::with_capacity(active_keys.len());
                     let mut gpu_weights: Vec<f32> = Vec::with_capacity(active_keys.len());
+                    let mut gpu_precisions: Vec<SlotPrecision> =
+                        Vec::with_capacity(active_keys.len());
                     let mut cpu_entries: Vec<ExpertInput> = Vec::with_capacity(active_keys.len());
 
                     let first_layer = self.oxf.header.first_layer;
@@ -3717,10 +4009,12 @@ impl OxfLiveMoeBackend {
                     for (idx, &key) in active_keys.iter().enumerate() {
                         let w = active_weights[idx];
                         let freq = freq_of(key);
+                        let precision = oxf_slot_precision(&self.oxf, key, &geom)?;
                         if let Some(slot) = vram.get_slot(&key) {
                             vram.set_hits(&key, freq);
                             gpu_slots.push(slot);
                             gpu_weights.push(w);
+                            gpu_precisions.push(precision);
                         } else {
                             let promote = match vram.min_unprotected_hits(&active_keys) {
                                 None => true, // Free VRAM slot available -> warm-fill immediately
@@ -3728,18 +4022,26 @@ impl OxfLiveMoeBackend {
                             };
                             if let Some(slice) = self.cache.peek_slice(&key) {
                                 if promote && slice.len() <= vram.slot_bytes() {
-                                    let slot = vram.upload_expert(key, slice, &active_keys, freq)?;
+                                    let slot = vram.upload_expert_with_precision(
+                                        key,
+                                        slice,
+                                        precision,
+                                        &active_keys,
+                                        freq,
+                                    )?;
                                     // Exclusive 2-tier cache: now that `key` lives in Tier-1 VRAM,
                                     // free its duplicate copy from Tier-2 RAM so RAM holds ~400
                                     // additional UNIQUE warm experts (960 MiB effective cache!).
                                     self.cache.remove_and_recycle(&key);
                                     gpu_slots.push(slot);
                                     gpu_weights.push(w);
+                                    gpu_precisions.push(precision);
                                 } else {
                                     cpu_entries.push(ExpertInput {
                                         addr: slice.as_ptr() as usize,
                                         len: slice.len(),
                                         weight: w,
+                                        precision,
                                     });
                                 }
                             } else if let Some((_, buf, payload_len)) =
@@ -3749,6 +4051,7 @@ impl OxfLiveMoeBackend {
                                     addr: buf.as_slice().as_ptr() as usize,
                                     len: *payload_len,
                                     weight: w,
+                                    precision,
                                 });
                             }
                         }
@@ -3757,7 +4060,24 @@ impl OxfLiveMoeBackend {
                     // Launch RTX 4050 asynchronously FIRST...
                     let launched_gpu = !gpu_slots.is_empty();
                     if launched_gpu {
-                        vram.launch_async(&gpu_slots, &gpu_weights, x_tok, &geom, gate_len, up_len)?;
+                        if is_uniform_native {
+                            vram.launch_async(
+                                &gpu_slots,
+                                &gpu_weights,
+                                x_tok,
+                                &geom,
+                                gate_len,
+                                up_len,
+                            )?;
+                        } else {
+                            vram.launch_mixed_async(
+                                &gpu_slots,
+                                &gpu_weights,
+                                &gpu_precisions,
+                                x_tok,
+                                &geom,
+                            )?;
+                        }
                     }
                     // ...while GPU computes VRAM experts, run CPU experts in parallel!
                     if !cpu_entries.is_empty() {
@@ -3771,11 +4091,13 @@ impl OxfLiveMoeBackend {
                     let mut entries: Vec<ExpertInput> = Vec::with_capacity(active_keys.len());
                     for (idx, &key) in active_keys.iter().enumerate() {
                         let w = active_weights[idx];
+                        let precision = oxf_slot_precision(&self.oxf, key, &geom)?;
                         if let Some(slice) = self.cache.peek_slice(&key) {
                             entries.push(ExpertInput {
                                 addr: slice.as_ptr() as usize,
                                 len: slice.len(),
                                 weight: w,
+                                precision,
                             });
                         } else if let Some((_, buf, payload_len)) =
                             uncached_fallback.iter().find(|(k, _, _)| *k == key)
@@ -3784,6 +4106,7 @@ impl OxfLiveMoeBackend {
                                 addr: buf.as_slice().as_ptr() as usize,
                                 len: *payload_len,
                                 weight: w,
+                                precision,
                             });
                         }
                     }
@@ -4047,5 +4370,199 @@ mod m15_tests {
 
         let _ = std::fs::remove_file(&oxf_path);
         result
+    }
+
+    use crate::quant::TTYPE_IQ4_XS;
+
+    fn mixed_test_precision(
+        hidden: usize,
+        inter: usize,
+        gate_ttype: u32,
+        up_ttype: u32,
+        down_ttype: u32,
+    ) -> Result<SlotPrecision> {
+        let gate_len = checked_rows_bytes(gate_ttype, inter, hidden)?;
+        let up_len = checked_rows_bytes(up_ttype, inter, hidden)?;
+        let down_len = checked_rows_bytes(down_ttype, hidden, inter)?;
+        Ok(SlotPrecision {
+            gate_ttype,
+            up_ttype,
+            down_ttype,
+            gate_len,
+            up_len,
+            down_len,
+        })
+    }
+
+    fn apply_safe_scales_for_ttype(blob: &mut [u8], ttype: u32) -> Result<()> {
+        let (block_bytes, d_off, dmin_off) = match ttype {
+            TTYPE_Q2_K => (84usize, 80usize, Some(82usize)),
+            TTYPE_Q4_K => (144usize, 0usize, Some(2usize)),
+            TTYPE_IQ4_XS => (136usize, 0usize, None),
+            TTYPE_IQ3_S => (110usize, 0usize, None),
+            TTYPE_IQ2_S => (82usize, 0usize, None),
+            _ => bail!("unsupported ttype in test helper: {ttype}"),
+        };
+        let mut off = 0usize;
+        while off + block_bytes <= blob.len() {
+            blob[off + d_off] = 0x00;
+            blob[off + d_off + 1] = 0x2c;
+            if let Some(m) = dmin_off {
+                blob[off + m] = 0x00;
+                blob[off + m + 1] = 0x28;
+            }
+            off += block_bytes;
+        }
+        Ok(())
+    }
+
+    fn make_mixed_test_blob(seed: u64, precision: &SlotPrecision) -> Result<Vec<u8>> {
+        let mut state = seed;
+        let mut blob = vec![0u8; precision.payload_len()];
+        for b in &mut blob {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *b = (state >> 56) as u8;
+        }
+        let gate_end = precision.gate_len;
+        let up_end = gate_end + precision.up_len;
+        apply_safe_scales_for_ttype(&mut blob[..gate_end], precision.gate_ttype)?;
+        apply_safe_scales_for_ttype(&mut blob[gate_end..up_end], precision.up_ttype)?;
+        apply_safe_scales_for_ttype(&mut blob[up_end..], precision.down_ttype)?;
+        Ok(blob)
+    }
+
+    #[test]
+    fn moe_thread_pool_mixed_precision_row_and_expert_parallel_parity() -> Result<()> {
+        let hidden = 256usize;
+        let inter = 256usize;
+        let geom = MoeGeometry {
+            hidden_dim: hidden,
+            inter_dim: inter,
+            gate_ttype: TTYPE_IQ4_XS,
+            up_ttype: TTYPE_IQ4_XS,
+            down_ttype: TTYPE_IQ4_XS,
+        };
+        let precisions = vec![
+            mixed_test_precision(hidden, inter, TTYPE_IQ4_XS, TTYPE_IQ4_XS, TTYPE_IQ4_XS)?,
+            mixed_test_precision(hidden, inter, TTYPE_Q2_K, TTYPE_Q2_K, TTYPE_IQ4_XS)?,
+            mixed_test_precision(hidden, inter, TTYPE_IQ2_S, TTYPE_IQ4_XS, TTYPE_Q2_K)?,
+            mixed_test_precision(hidden, inter, TTYPE_IQ3_S, TTYPE_IQ2_S, TTYPE_IQ4_XS)?,
+        ];
+        let blobs: Vec<Vec<u8>> = precisions
+            .iter()
+            .enumerate()
+            .map(|(i, p)| make_mixed_test_blob(0x9000_0000 + (i as u64) * 7919, p))
+            .collect::<Result<Vec<_>>>()?;
+        let x: Vec<f32> = (0..hidden)
+            .map(|i| ((i as f32 * 0.037).sin()) * 0.5)
+            .collect();
+        let weights = [0.45f32, 0.30, 0.15, 0.10];
+
+        let entries_for = |n: usize| -> Vec<ExpertInput> {
+            (0..n)
+                .map(|i| ExpertInput {
+                    addr: blobs[i].as_ptr() as usize,
+                    len: blobs[i].len(),
+                    weight: weights[i],
+                    precision: precisions[i],
+                })
+                .collect()
+        };
+        let sequential = |n: usize| -> Result<Vec<f32>> {
+            let mut out = vec![0.0f32; hidden];
+            for i in 0..n {
+                forward_expert_with_precision(
+                    &blobs[i],
+                    &geom,
+                    &precisions[i],
+                    &x,
+                    weights[i],
+                    &mut out,
+                )?;
+            }
+            Ok(out)
+        };
+
+        // RowParallel path: 2 mixed experts on 4 threads (entries.len() < 4).
+        let mut pool = MoeThreadPool::new(4, hidden, inter);
+        let row_entries = entries_for(2);
+        let mut row_out = vec![0.0f32; hidden];
+        pool.run(&row_entries, &geom, &x, &mut row_out)?;
+        let row_expected = sequential(2)?;
+        let (row_diff, row_mag) = row_out
+            .iter()
+            .zip(row_expected.iter())
+            .fold((0.0f32, 0.0f32), |(md, mm), (a, b)| {
+                (md.max((a - b).abs()), mm.max(b.abs()))
+            });
+        let row_rel = row_diff / row_mag.max(1e-3);
+        assert!(
+            row_rel < 4e-2,
+            "row-parallel mixed precision mismatch: max_diff={row_diff:.6}, max_mag={row_mag:.6}, rel={row_rel:.6}"
+        );
+
+        // ExpertParallel path: 4 mixed experts on 4 threads.
+        let expert_entries = entries_for(4);
+        let mut expert_out = vec![0.0f32; hidden];
+        pool.run(&expert_entries, &geom, &x, &mut expert_out)?;
+        let expert_expected = sequential(4)?;
+        let (expert_diff, expert_mag) = expert_out
+            .iter()
+            .zip(expert_expected.iter())
+            .fold((0.0f32, 0.0f32), |(md, mm), (a, b)| {
+                (md.max((a - b).abs()), mm.max(b.abs()))
+            });
+        let expert_rel = expert_diff / expert_mag.max(1e-3);
+        assert!(
+            expert_rel < 4e-2,
+            "expert-parallel mixed precision mismatch: max_diff={expert_diff:.6}, max_mag={expert_mag:.6}, rel={expert_rel:.6}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn slot_precision_rejects_mismatched_lengths_and_unsupported_ttype() -> Result<()> {
+        let hidden = 256usize;
+        let inter = 256usize;
+        let geom = MoeGeometry {
+            hidden_dim: hidden,
+            inter_dim: inter,
+            gate_ttype: TTYPE_Q4_K,
+            up_ttype: TTYPE_Q4_K,
+            down_ttype: TTYPE_Q4_K,
+        };
+        let gate_len = checked_rows_bytes(TTYPE_IQ4_XS, inter, hidden)?;
+        let up_len = checked_rows_bytes(TTYPE_IQ4_XS, inter, hidden)?;
+        let down_len = checked_rows_bytes(TTYPE_IQ4_XS, hidden, inter)?;
+        let payload_len = gate_len + up_len + down_len;
+        let mut slot = OxfSlot {
+            offset: 0,
+            gate_len: gate_len as u32,
+            up_len: up_len as u32,
+            down_len: down_len as u32,
+            padded_len: (payload_len as u32).div_ceil(4096) * 4096,
+            slot_index: 0,
+            gate_ttype: TTYPE_IQ4_XS as u8,
+            up_ttype: TTYPE_IQ4_XS as u8,
+            down_ttype: TTYPE_IQ4_XS as u8,
+            flags: 0,
+        };
+        assert!(SlotPrecision::from_oxf_slot(&slot, &geom).is_ok());
+
+        slot.gate_len = (gate_len - 1) as u32;
+        assert!(
+            SlotPrecision::from_oxf_slot(&slot, &geom).is_err(),
+            "mismatched gate_len must be rejected"
+        );
+
+        slot.gate_len = gate_len as u32;
+        slot.gate_ttype = 99;
+        assert!(
+            SlotPrecision::from_oxf_slot(&slot, &geom).is_err(),
+            "unsupported gate ttype 99 must be rejected"
+        );
+        Ok(())
     }
 }
