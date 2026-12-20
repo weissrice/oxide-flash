@@ -26,6 +26,8 @@ pub struct CoActivationProfiler {
     pair_counts: HashMap<(u32, u32, u32), u32>,
     /// (layer, expert) -> number of tokens where the expert fired.
     expert_counts: HashMap<(u32, u32), u32>,
+    /// (layer, expert) -> accumulated normalized router probability mass.
+    expert_router_mass: HashMap<(u32, u32), f64>,
     /// Total number of experts known for the model (0 = infer from observations).
     total_experts: u32,
     max_expert: Option<u32>,
@@ -37,13 +39,74 @@ pub struct CoActivationProfiler {
 
 /// Persisted co-activation profile: per-layer packing permutations plus the
 /// real observed routing traces used to replay an identical access sequence.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SavedProfile {
     pub first_layer: u32,
     pub total_layers: u32,
     pub expert_count: u32,
     pub perms: HashMap<u32, Vec<u32>>,
     pub traces: Vec<(u32, Vec<u32>)>,
+    pub version: u32,
+    pub expert_stats: HashMap<(u32, u32), (u32, f64)>,
+}
+
+impl SavedProfile {
+    /// Select the hottest experts in `layer` until their cumulative router
+    /// mass reaches `target_mass_frac` of the layer's total router mass.
+    ///
+    /// For v1 profiles (or layers without any positive router mass), falls
+    /// back to taking `ceil(target_mass_frac * expert_count)` experts from the
+    /// layer's saved packing permutation.
+    #[allow(dead_code)]
+    pub fn hot_experts_by_mass(&self, layer: u32, target_mass_frac: f64) -> Vec<u32> {
+        let target = if target_mass_frac.is_nan() {
+            0.0
+        } else {
+            target_mass_frac.clamp(0.0, 1.0)
+        };
+        if target <= 0.0 {
+            return Vec::new();
+        }
+
+        let mut entries: Vec<(u32, u32, f64)> = self
+            .expert_stats
+            .iter()
+            .filter(|((l, _), _)| *l == layer)
+            .map(|((_, expert), (count, mass))| (*expert, *count, *mass))
+            .collect();
+        let total_layer_mass: f64 = entries
+            .iter()
+            .map(|(_, _, mass)| mass.max(0.0))
+            .sum();
+
+        if total_layer_mass <= 0.0 || !total_layer_mass.is_finite() {
+            let mut out = Vec::new();
+            if let Some(perm) = self.perms.get(&layer) {
+                let count = (target * self.expert_count as f64).ceil() as usize;
+                out.extend(perm.iter().copied().take(count));
+            }
+            return out;
+        }
+
+        entries.sort_by(|a, b| {
+            b.2.partial_cmp(&a.2)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        let threshold = target * total_layer_mass;
+        let mut out = Vec::new();
+        let mut cumulative = 0.0f64;
+        for (expert, _count, mass) in entries {
+            out.push(expert);
+            cumulative += mass.max(0.0);
+            if cumulative >= threshold {
+                break;
+            }
+        }
+        out
+    }
 }
 
 impl CoActivationProfiler {
@@ -182,6 +245,41 @@ impl CoActivationProfiler {
         }
     }
 
+    /// Record a token's selected experts together with their router weights.
+    ///
+    /// Activation counts and co-activations are recorded exactly as in
+    /// [`Self::record`]. The non-negative router weights for valid expert ids
+    /// are normalized by their positive sum and accumulated into per-expert
+    /// router mass.
+    pub fn record_weighted(&mut self, layer: u32, experts: &[i32], weights: &[f32]) {
+        self.record(layer, experts);
+        let mut sum = 0.0f64;
+        for (&expert, &weight) in experts.iter().zip(weights.iter()) {
+            if expert >= 0 && weight.is_finite() && weight > 0.0 {
+                sum += weight as f64;
+            }
+        }
+        if sum <= 0.0 {
+            return;
+        }
+        for (&expert, &weight) in experts.iter().zip(weights.iter()) {
+            if expert >= 0 && weight.is_finite() && weight > 0.0 {
+                let mass = self
+                    .expert_router_mass
+                    .entry((layer, expert as u32))
+                    .or_insert(0.0);
+                *mass += weight as f64 / sum;
+            }
+        }
+    }
+
+    pub fn expert_router_mass(&self, layer: u32, expert: u32) -> f64 {
+        self.expert_router_mass
+            .get(&(layer, expert))
+            .copied()
+            .unwrap_or(0.0)
+    }
+
     /// Observed top-k selections in router order: `(layer, sorted expert ids)`.
     pub fn observed_traces(&self) -> &[(u32, Vec<u32>)] {
         &self.observed_traces
@@ -227,9 +325,10 @@ impl CoActivationProfiler {
     /// Save the profile as a clean, human-readable text file.
     ///
     /// The file contains a small key/value header, one `L:<layer> ...` line per
-    /// layer with the complete packing permutation, one `T:<layer> ...` line
-    /// per observed routing trace, and informational `P:` lines for the top
-    /// co-activated pairs (ignored on load).
+    /// layer with the complete packing permutation, one `S:<layer> ...` line
+    /// per layer with per-expert counts and router mass, one `T:<layer> ...`
+    /// line per observed routing trace, and informational `P:` lines for the
+    /// top co-activated pairs (ignored on load).
     pub fn save_profile(
         &self,
         path: &Path,
@@ -251,7 +350,7 @@ impl CoActivationProfiler {
         let mut out = BufWriter::new(file);
         let write_ctx = || format!("failed to write profile file {}", path.display());
 
-        writeln!(out, "# oxide-flash co-activation profile v1").with_context(write_ctx)?;
+        writeln!(out, "# oxide-flash profile v2").with_context(write_ctx)?;
         writeln!(out, "first_layer {first_layer}").with_context(write_ctx)?;
         writeln!(out, "total_layers {total_layers}").with_context(write_ctx)?;
         writeln!(out, "expert_count {expert_count}").with_context(write_ctx)?;
@@ -263,6 +362,34 @@ impl CoActivationProfiler {
             write!(out, "L:{layer}").with_context(write_ctx)?;
             for expert in perm {
                 write!(out, " {expert}").with_context(write_ctx)?;
+            }
+            writeln!(out).with_context(write_ctx)?;
+        }
+
+        writeln!(
+            out,
+            "# expert stats: S:<layer> <expert>:<count>:<router mass>"
+        )
+        .with_context(write_ctx)?;
+        let mut keys: BTreeSet<(u32, u32)> = BTreeSet::new();
+        keys.extend(self.expert_counts.keys().copied());
+        keys.extend(self.expert_router_mass.keys().copied());
+        let mut stats: Vec<(u32, u32, u32, f64)> = Vec::new();
+        for (layer, expert) in keys {
+            let count = self.expert_activation_count(layer, expert);
+            let mass = self.expert_router_mass(layer, expert);
+            if count > 0 || mass != 0.0 {
+                stats.push((layer, expert, count, mass));
+            }
+        }
+        let mut idx = 0usize;
+        while idx < stats.len() {
+            let layer = stats[idx].0;
+            write!(out, "S:{layer}").with_context(write_ctx)?;
+            while idx < stats.len() && stats[idx].0 == layer {
+                let (_, expert, count, mass) = stats[idx];
+                write!(out, " {expert}:{count}:{mass:.6}").with_context(write_ctx)?;
+                idx += 1;
             }
             writeln!(out).with_context(write_ctx)?;
         }
@@ -487,6 +614,8 @@ pub fn load_profile(path: &Path) -> Result<SavedProfile> {
     let mut expert_count: Option<u32> = None;
     let mut perms: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut traces: Vec<(u32, Vec<u32>)> = Vec::new();
+    let mut has_stats = false;
+    let mut expert_stats: HashMap<(u32, u32), (u32, f64)> = HashMap::new();
 
     for (line_no, raw) in text.lines().enumerate() {
         let line = raw.trim();
@@ -514,6 +643,38 @@ pub fn load_profile(path: &Path) -> Result<SavedProfile> {
                 .map_err(|_| bad("layer permutation entry"))?;
             if perms.insert(layer, perm).is_some() {
                 bail!("{}:{}: duplicate permutation for layer {layer}", path.display(), line_no + 1);
+            }
+        } else if let Some(layer_str) = first.strip_prefix("S:") {
+            has_stats = true;
+            let layer: u32 = layer_str
+                .parse()
+                .map_err(|_| bad("expert stats header"))?;
+            for field in fields {
+                let mut parts = field.split(':');
+                let expert_str = parts.next().ok_or_else(|| bad("expert stats entry"))?;
+                let count_str = parts.next().ok_or_else(|| bad("expert stats count"))?;
+                let mass_str = parts.next().ok_or_else(|| bad("expert stats mass"))?;
+                if parts.next().is_some() {
+                    return Err(bad("expert stats entry"));
+                }
+                let expert: u32 = expert_str
+                    .parse()
+                    .map_err(|_| bad("expert stats expert id"))?;
+                let count: u32 = count_str.parse().map_err(|_| bad("expert stats count"))?;
+                let mass: f64 = mass_str.parse().map_err(|_| bad("expert stats mass"))?;
+                if !mass.is_finite() || mass < 0.0 {
+                    return Err(bad("expert stats mass"));
+                }
+                if expert_stats
+                    .insert((layer, expert), (count, mass))
+                    .is_some()
+                {
+                    bail!(
+                        "{}:{}: duplicate expert stats for layer {layer}, expert {expert}",
+                        path.display(),
+                        line_no + 1
+                    );
+                }
             }
         } else if let Some(layer_str) = first.strip_prefix("T:") {
             let layer: u32 = layer_str
@@ -588,6 +749,27 @@ pub fn load_profile(path: &Path) -> Result<SavedProfile> {
             }
         }
     }
+    for ((layer, expert), (_, mass)) in &expert_stats {
+        if *layer < first_layer || *layer >= total_layers {
+            bail!(
+                "{}: expert stats layer {layer} outside {}..{total_layers}",
+                path.display(),
+                first_layer
+            );
+        }
+        if *expert >= expert_count {
+            bail!(
+                "{}: expert stats for layer {layer} contains out-of-range expert {expert}",
+                path.display()
+            );
+        }
+        if !mass.is_finite() || *mass < 0.0 {
+            bail!(
+                "{}: expert stats for layer {layer} expert {expert} has invalid mass {mass}",
+                path.display()
+            );
+        }
+    }
 
     Ok(SavedProfile {
         first_layer,
@@ -595,6 +777,8 @@ pub fn load_profile(path: &Path) -> Result<SavedProfile> {
         expert_count,
         perms,
         traces,
+        version: if has_stats { 2 } else { 1 },
+        expert_stats,
     })
 }
 
@@ -769,5 +953,104 @@ mod tests {
         })();
         let _ = std::fs::remove_file(&path);
         result
+    }
+
+    #[test]
+    fn v1_profile_loads_with_empty_stats_and_fallback_hot_experts() -> Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "oxide-flash-v1-profile-test-{}.prof",
+            std::process::id()
+        ));
+        let v1 = "\
+# oxide-flash co-activation profile v1
+first_layer 0
+total_layers 2
+expert_count 4
+L:0 3 1 0 2
+L:1 2 0 3 1
+T:0 1 0
+";
+        std::fs::write(&path, v1)?;
+        let result = (|| -> Result<()> {
+            let saved = load_profile(&path)?;
+            assert_eq!(saved.version, 1);
+            assert!(saved.expert_stats.is_empty());
+            assert_eq!(saved.hot_experts_by_mass(0, 0.0), Vec::<u32>::new());
+            assert_eq!(saved.hot_experts_by_mass(0, 0.25), vec![3]);
+            assert_eq!(saved.hot_experts_by_mass(0, 0.5), vec![3, 1]);
+            assert_eq!(saved.hot_experts_by_mass(0, 1.0), vec![3, 1, 0, 2]);
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(&path);
+        result
+    }
+
+    #[test]
+    fn v2_profile_round_trip_preserves_expert_stats_perms_and_traces() -> Result<()> {
+        let mut profiler = CoActivationProfiler::new();
+        profiler.set_total_experts(4);
+        profiler.record_weighted(1, &[2, 0], &[0.75, 0.25]);
+        profiler.record_weighted(1, &[2], &[1.0]);
+        profiler.record(1, &[3]);
+
+        let path = std::env::temp_dir().join(format!(
+            "oxide-flash-v2-profile-test-{}.prof",
+            std::process::id()
+        ));
+        let result = (|| -> Result<()> {
+            profiler.save_profile(&path, 1, 3, 4)?;
+            let text = std::fs::read_to_string(&path)?;
+            assert!(text.contains("# oxide-flash profile v2"));
+            assert!(text.contains("S:1 0:1:0.250000 2:2:1.750000 3:1:0.000000"));
+
+            let saved = load_profile(&path)?;
+            assert_eq!(saved.version, 2);
+            assert_eq!(saved.first_layer, 1);
+            assert_eq!(saved.total_layers, 3);
+            assert_eq!(saved.expert_count, 4);
+            assert_eq!(saved.expert_stats.get(&(1, 0)), Some(&(1, 0.25)));
+            assert_eq!(saved.expert_stats.get(&(1, 2)), Some(&(2, 1.75)));
+            assert_eq!(saved.expert_stats.get(&(1, 3)), Some(&(1, 0.0)));
+            assert!((saved.expert_stats[&(1, 0)].1 - 0.25).abs() < 1e-6);
+            assert!((saved.expert_stats[&(1, 2)].1 - 1.75).abs() < 1e-6);
+
+            let expected_perms = profiler.compute_layer_permutations(1, 3, 4);
+            for (offset, layer) in (1..3u32).enumerate() {
+                assert_eq!(saved.perms.get(&layer), Some(&expected_perms[offset]));
+            }
+            assert_eq!(saved.traces, profiler.observed_traces().to_vec());
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(&path);
+        result
+    }
+
+    #[test]
+    fn hot_experts_by_mass_selects_by_router_mass_not_count() -> Result<()> {
+        // Expert 0 fires less often but carries far more router mass than expert 1.
+        let mut expert_stats = HashMap::new();
+        expert_stats.insert((0, 0), (2, 0.8));
+        expert_stats.insert((0, 1), (5, 0.2));
+        let saved = SavedProfile {
+            first_layer: 0,
+            total_layers: 1,
+            expert_count: 4,
+            perms: HashMap::from([(0, vec![1, 3, 2, 0])]),
+            traces: Vec::new(),
+            version: 2,
+            expert_stats,
+        };
+        assert_eq!(saved.hot_experts_by_mass(0, 0.5), vec![0]);
+        assert_eq!(saved.hot_experts_by_mass(0, 0.9), vec![0, 1]);
+
+        let mut profiler = CoActivationProfiler::new();
+        profiler.set_total_experts(4);
+        profiler.record_weighted(0, &[0, 2], &[0.75, 0.25]);
+        profiler.record_weighted(0, &[2], &[1.0]);
+        assert_eq!(profiler.expert_activation_count(0, 0), 1);
+        assert_eq!(profiler.expert_activation_count(0, 2), 2);
+        assert!((profiler.expert_router_mass(0, 0) - 0.75).abs() < 1e-9);
+        assert!((profiler.expert_router_mass(0, 2) - 1.25).abs() < 1e-9);
+        Ok(())
     }
 }

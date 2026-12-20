@@ -22,6 +22,8 @@ struct ServerMetrics {
     last_tg_tps: f64,
     last_vram_hit_pct: f64,
     last_io_ms: f64,
+    last_io_service_ms: f64,
+    last_io_overlap_ms: f64,
 }
 
 struct ServerState {
@@ -46,6 +48,8 @@ impl ServerState {
         m.last_tg_tps = tg_tps(report);
         m.last_vram_hit_pct = report.vram_hit_pct;
         m.last_io_ms = report.io_ms;
+        m.last_io_service_ms = report.io_service_ms;
+        m.last_io_overlap_ms = report.io_overlap_ms;
     }
 }
 
@@ -469,6 +473,8 @@ fn route(stream: &mut TcpStream, req: &HttpRequest, state: &ServerState) -> io::
                 "last_tg_tps": m.last_tg_tps,
                 "last_vram_hit_pct": m.last_vram_hit_pct,
                 "last_io_ms": m.last_io_ms,
+                "last_io_service_ms": m.last_io_service_ms,
+                "last_io_overlap_ms": m.last_io_overlap_ms,
                 "rss_mib": rss_mib,
             });
             send_json(stream, 200, "OK", &body.to_string())

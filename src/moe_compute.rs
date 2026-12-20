@@ -2109,6 +2109,8 @@ pub fn run_bench_moe(
 struct InflightPrefetch {
     staged: Vec<(ExpertKey, AlignedBuf, usize)>,
     submitted: usize,
+    submitted_at: Instant,
+    submitted_bytes: u64,
 }
 
 /// Live pure-Rust `.oxf` MoE backend invoked directly by `ik_llama.cpp` via
@@ -2138,6 +2140,9 @@ pub struct OxfLiveMoeBackend {
     fixed_io_active: bool,
     total_layers: u32,
     pub io_time: Duration,
+    pub io_service_time: Duration,
+    pub io_overlap_time: Duration,
+    pub prefetch_bytes_submitted: u64,
     pub compute_time: Duration,
     pub bytes_read: u64,
     pub sqes: u64,
@@ -2245,6 +2250,9 @@ impl OxfLiveMoeBackend {
             fixed_io_active,
             total_layers: model.info.block_count,
             io_time: Duration::ZERO,
+            io_service_time: Duration::ZERO,
+            io_overlap_time: Duration::ZERO,
+            prefetch_bytes_submitted: 0,
             compute_time: Duration::ZERO,
             bytes_read: 0,
             sqes: 0,
@@ -2530,7 +2538,12 @@ impl OxfLiveMoeBackend {
         if let Some(pf) = self.inflight_prefetch.take() {
             let io_t0 = Instant::now();
             let bytes = self.reader.wait_direct_reads(pf.submitted)?;
-            self.io_time += io_t0.elapsed();
+            let wait_elapsed = io_t0.elapsed();
+            let service_elapsed = pf.submitted_at.elapsed();
+            self.io_time += wait_elapsed;
+            self.io_service_time += service_elapsed;
+            self.io_overlap_time += service_elapsed.saturating_sub(wait_elapsed);
+            self.prefetch_bytes_submitted += pf.submitted_bytes;
             self.bytes_read += bytes;
             self.sqes += pf.submitted as u64;
             for (key, buf, payload_len) in pf.staged {
@@ -2571,6 +2584,7 @@ impl OxfLiveMoeBackend {
         };
         let mut staged: Vec<(ExpertKey, AlignedBuf, usize)> = Vec::new();
         let mut targets: Vec<DirectReadTarget> = Vec::new();
+        let mut submitted_bytes = 0u64;
         for eid in predicted {
             let key = ExpertKey {
                 layer: next_layer,
@@ -2590,13 +2604,20 @@ impl OxfLiveMoeBackend {
                     buf_ptr: buf.as_mut_ptr(),
                     fixed_buf_index: None,
                 });
+                submitted_bytes += read_len as u64;
                 staged.push((key, buf, payload_len));
             }
         }
         if !targets.is_empty() {
+            let submitted_at = Instant::now();
             let submitted = self.reader.submit_direct_reads(&targets)?;
             self.prefetch_submitted += submitted as u64;
-            self.inflight_prefetch = Some(InflightPrefetch { staged, submitted });
+            self.inflight_prefetch = Some(InflightPrefetch {
+                staged,
+                submitted,
+                submitted_at,
+                submitted_bytes,
+            });
         }
         Ok(())
     }
@@ -2798,7 +2819,9 @@ impl OxfLiveMoeBackend {
                 self.sqes += submitted as u64;
                 offset = end;
             }
-            self.io_time += io_t0.elapsed();
+            let io_elapsed = io_t0.elapsed();
+            self.io_time += io_elapsed;
+            self.io_service_time += io_elapsed;
 
             for (key, buf, payload_len, _, _) in staged {
                 if payload_len <= self.cache_bytes {
@@ -3218,7 +3241,9 @@ impl OxfLiveMoeBackend {
                     self.sqes += submitted as u64;
                     offset = end;
                 }
-                self.io_time += io_t0.elapsed();
+                let io_elapsed = io_t0.elapsed();
+                self.io_time += io_elapsed;
+                self.io_service_time += io_elapsed;
 
                 for (key, stage_idx, stage_ptr, payload_len, _file_offset, read_len, freq) in
                     &vram_staged

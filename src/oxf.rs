@@ -717,6 +717,8 @@ mod tests {
             expert_count: 4,
             perms,
             traces: vec![(0, vec![2, 0]), (1, vec![1, 3])],
+            version: 2,
+            expert_stats: std::collections::HashMap::new(),
         }
     }
 

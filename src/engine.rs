@@ -545,7 +545,11 @@ extern "C" fn on_external_moe_cb(
     let out_slice = unsafe { std::slice::from_raw_parts_mut(out, h * nt) };
     if ctrl.profile {
         for t in 0..nt {
-            ctrl.profiler.record(layer as u32, &ids_slice[t * k..(t + 1) * k]);
+            ctrl.profiler.record_weighted(
+                layer as u32,
+                &ids_slice[t * k..(t + 1) * k],
+                &probs_slice[t * k..(t + 1) * k],
+            );
         }
     }
     match backend.forward_layer(
@@ -844,8 +848,13 @@ pub struct StreamGenReport {
     #[allow(dead_code)]
     pub ram_hit_pct: f64,
     pub io_ms: f64,
+    pub io_service_ms: f64,
+    pub io_overlap_ms: f64,
     pub rss_mib: f64,
 }
+
+#[allow(dead_code)]
+pub type GenerationStats = StreamGenReport;
 
 struct ChunkState<'a, F: FnMut(&str) -> bool> {
     utf8: Utf8StreamBuffer,
@@ -1311,7 +1320,7 @@ impl LoadedEngine {
             bail!("generation failed with bridge error code {rc}");
         }
 
-        let (vram_hit_pct, ram_hit_pct, io_ms) =
+        let (vram_hit_pct, ram_hit_pct, io_ms, io_service_ms, io_overlap_ms) =
             if let Some(ref oxf) = self.controller.oxf_backend {
                 let vram_hit_pct = oxf
                     .vram
@@ -1335,6 +1344,8 @@ impl LoadedEngine {
                     vram_hit_pct,
                     ram_hit_pct,
                     oxf.io_time.as_secs_f64() * 1000.0,
+                    oxf.io_service_time.as_secs_f64() * 1000.0,
+                    oxf.io_overlap_time.as_secs_f64() * 1000.0,
                 )
             } else {
                 let st = self.controller.stats;
@@ -1344,7 +1355,7 @@ impl LoadedEngine {
                 } else {
                     0.0
                 };
-                (0.0, ram_hit_pct, 0.0)
+                (0.0, ram_hit_pct, 0.0, 0.0, 0.0)
             };
         let rss_mib = KernelTelemetry::read().vm_rss_kb as f64 / 1024.0;
         Ok(StreamGenReport {
@@ -1356,6 +1367,8 @@ impl LoadedEngine {
             vram_hit_pct,
             ram_hit_pct,
             io_ms,
+            io_service_ms,
+            io_overlap_ms,
             rss_mib,
         })
     }
@@ -1544,8 +1557,10 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
             "pure-Rust AVX2 compute"
         };
         println!(
-            "  .oxf timing: I/O {:.1} ms ({:.2} MiB, {} SQEs) | {} {:.1} ms ({} layer calls)",
+            "  .oxf timing: I/O stall {:.1} ms (service {:.1} ms, overlap {:.1} ms, {:.2} MiB, {} SQEs) | {} {:.1} ms ({} layer calls)",
             oxf.io_time.as_secs_f64() * 1000.0,
+            oxf.io_service_time.as_secs_f64() * 1000.0,
+            oxf.io_overlap_time.as_secs_f64() * 1000.0,
             oxf.bytes_read as f64 / MIB,
             oxf.sqes,
             compute_label,
