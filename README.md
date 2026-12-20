@@ -6,6 +6,25 @@
 
 oxide-flash keeps attention, shared weights, KV cache, and hot experts in RAM/VRAM while streaming only the cold routed experts from a packed `.oxf` file — `io_uring` + `O_DIRECT` on Linux, `F_NOCACHE` + `pread` on macOS. No OS page cache thrash, no dense-model VRAM requirements.
 
+## What's New in v0.9.0
+
+- **Profile-Guided Mixed-Precision `.oxf` v2 (`pack --cold-quant`)** — keep hot experts (selected by cumulative router probability mass via Profile v2) and leading layers at native precision while offline-requantizing cold expert `gate`/`up` matrices (`--cold-quant q2_k|iq2_s|q3_k|iq3_s`, keeping `ffn_down` native by default):
+  - Backward-compatible with `.oxf` v1 (28-byte slots); v2 adds 32-byte slots with per-expert quantization metadata, strict validation, and a detailed packing report.
+  - Per-expert mixed-precision dispatch across both custom CUDA DP4A kernels (single-token and 32-token batched, with union shared-memory table loading and zero-alloc launch scratch) and the AVX2 CPU thread pool (RowParallel + ExpertParallel), preserving the uniform fast path on native layers.
+- **Same-Layer I/O + Compute Overlap** — submits async `io_uring` `O_DIRECT` reads for missing cold experts first, then executes already-resident VRAM/RAM experts concurrently while NVMe DMA is in flight.
+  - Verified on `Qwen3.6-35B-A3B` (`--beta 0`, 160 tok, prewarmed): decode **`9.6 → 10.5 tok/s` (`+9.4%`)**, exposed I/O stall **`7,461 → 4,901 ms` (`-34.3%`)**, I/O overlap **`43.1% → 59.3%`** with zero quality impact.
+- **Teacher-Forced Quality Gate (`oxide-flash eval`) & Deterministic GPU Cache** — measure exact perplexity, top-K KL divergence (`mean`/`median`/`p99`/`max`), top-1 agreement, and per-layer routing Jaccard/exact-set match against a baseline `.oxev` dump (with deterministic `(layer, expert)` prewarm/eviction tie-breaking achieving `0.00000` KL across identical runs).
+- **Verified `Qwen3.6-35B-A3B` A/B (`UD-IQ4_XS`, 40 layers, `--vram-cache-mb 2200 --cache-mb 256`, 160 tok greedy):**
+
+  | Variant | Prefill | Decode | I/O Stall | Disk (`.oxf`) | `eval` (256 tok vs Native) |
+  | --- | --- | --- | --- | --- | --- |
+  | Native v1 (`--beta 0`) | 12.3 tok/s | 9.8 tok/s | 5,893 ms | 14.12 GiB | baseline (`PPL 9.54`) |
+  | Mixed v2 `Q2_K` (`--beta 0`, 80% hot mass) | **15.7 tok/s (+27.6%)** | **10.9 tok/s (+11.2%)** | **3,776 ms (-35.9%)** | **12.64 GiB (-10.5%)** | `PPL 10.71` (`+12.3%`, `KL 0.0458`, `top-1 87.5%`) |
+  | Native v1 (`--beta-rel 0.25 --drop-miss-weight 0.03`) | 14.0 tok/s | 10.8 tok/s | 4,288 ms | 14.12 GiB | — |
+  | Mixed v2 `Q2_K` (`--beta-rel 0.25 --drop-miss-weight 0.03`) | **15.1 tok/s (+7.9%)** | **12.5 tok/s (+15.7%)** | **2,988 ms (-30.3%)** | **12.64 GiB (-10.5%)** | — |
+
+  Note: `Q2_K` cold requantization from an already-quantized 3/4-bit GGUF trades `+12.3%` PPL for `+11–16%` decode speed and `-10.5%` disk; use `--cold-quant iq3_s` / `q3_k` or higher `--hot-mass-frac` (e.g. `0.85–0.90`) for tighter quality preservation.
+
 ## What's New in v0.8.2
 
 - **NVMe KV + Gated DeltaNet Session Checkpointing** — persist and restore full attention KV + recurrent DeltaNet state directly on NVMe so resuming or switching long chats skips re-prefilling:
@@ -87,7 +106,7 @@ oxide-flash supports 11 GGUF MoE expert quant formats:
 - `IQ4_NL`
 - `IQ4_XS`
 
-CUDA DP4A coverage is available for the CUDA-supported subset (including `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ3_S`, `IQ4_XS`, `IQ4_NL`, `Q8_0`); the pure-Rust AVX2 CPU path supports the full list above.
+Both the CUDA DP4A kernels and the pure-Rust AVX2 / ARM NEON CPU paths support all 11 formats above (including mixed per-expert precision in `.oxf` v2).
 
 ## Requirements
 
