@@ -2153,6 +2153,7 @@ pub struct OxfLiveMoeBackend {
     pub dropped_tail_misses: u64,
     pub total_routed_slots: u64,
     pub prefetch_submitted: u64,
+    routing_trace: Option<HashMap<u32, Vec<Vec<u16>>>>,
 }
 
 impl Drop for OxfLiveMoeBackend {
@@ -2263,7 +2264,16 @@ impl OxfLiveMoeBackend {
             dropped_tail_misses: 0,
             total_routed_slots: 0,
             prefetch_submitted: 0,
+            routing_trace: None,
         })
+    }
+
+    pub fn enable_routing_trace(&mut self) {
+        self.routing_trace = Some(HashMap::new());
+    }
+
+    pub fn take_routing_trace(&mut self) -> Option<HashMap<u32, Vec<Vec<u16>>>> {
+        self.routing_trace.take()
     }
 
     /// Initialize (or re-initialize) Tier-1 VRAM expert cache after the base model
@@ -2795,6 +2805,13 @@ impl OxfLiveMoeBackend {
             }
 
             tok_keys.push(active_keys);
+            if let Some(ref mut trace) = self.routing_trace {
+                let ids: Vec<u16> = tok_keys[t]
+                    .iter()
+                    .map(|key| key.expert as u16)
+                    .collect();
+                trace.entry(layer).or_default().push(ids);
+            }
             tok_weights.push(active_weights);
         }
 
@@ -3213,6 +3230,14 @@ impl OxfLiveMoeBackend {
                         *w *= inv;
                     }
                 }
+            }
+
+            if let Some(ref mut trace) = self.routing_trace {
+                let ids: Vec<u16> = active_keys
+                    .iter()
+                    .map(|key| key.expert as u16)
+                    .collect();
+                trace.entry(layer).or_default().push(ids);
             }
 
             let has_misses = !vram_staged.is_empty() || !staged.is_empty();

@@ -1,0 +1,271 @@
+Storage systems are built from layers of simple promises. A block device offers sectors that either return the bytes most recently written or report an error; everything above it tries to turn that narrow interface into something faster, safer, or easier to share. Operating systems add page caches, write-back queues, and schedulers. Filesystems add names, directories, allocation maps, and crash recovery. Networks add another dimension: a write may leave the machine long before it reaches the other end, and the receiver may see packets in a different order or not at all. Good engineers keep these promises separate so that a bug in one layer does not silently corrupt assumptions in another.
+
+An NVMe solid-state drive exposes a queue-based command interface. The host places entries in a submission queue, rings a doorbell register, and the controller writes completions into a completion queue. Each command describes an operation rather than a register sequence, so many commands can be in flight at once. The hardware has no moving head, but it still pays for programming flash cells, reading page metadata, and occasionally relocating valid data before erasing a block. Random reads are cheap compared with spinning disks, while random writes can trigger garbage collection and write amplification. Sequential access helps the controller because it turns many small updates into fewer large erase operations.
+
+The operating system page cache sits between applications and the drive. When a program reads a file, the kernel first checks whether the requested pages are already in memory. If they are, the read completes without touching storage. If they are missing, the kernel submits I/O and usually reads ahead a few pages so that sequential consumers see fewer stalls. Writes normally dirty pages in memory and return quickly. Dirty pages are flushed later by background workers or when memory pressure grows. A crash before the flush loses those writes. Applications that need durability call a flush primitive, which asks the kernel to send the cached data to the device and wait for an acknowledgement that the device has made it persistent.
+
+Direct I/O bypasses the page cache. This can reduce copies and give an application control over caching, but it also imposes alignment rules. Buffers, file offsets, and transfer lengths often must be multiples of the logical block size. If an application issues many small random reads through direct I/O, the drive sees those small requests directly and the kernel cannot help by keeping hot pages in RAM. Database engines and streaming engines often build their own cache because they know which pages are reused and which are streamed once. A custom cache can use a frequency sketch to protect popular entries from one-hit scans, while still letting large sequential reads flow past without evicting everything useful.
+
+A filesystem must decide where blocks live. Extent-based filesystems record long runs as a starting address plus a length instead of listing every block. This keeps metadata compact and makes sequential reads easy to schedule. Copy-on-write filesystems write new data to fresh blocks and then atomically switch a reference in a tree. The old blocks can be freed after the switch, and a crash leaves either the old tree or the new tree intact. The price is more allocation traffic and periodic cleaning of partially used regions. Log-structured designs turn random updates into sequential appends, then compact segments in the background. Journaling designs record intended changes in a log before applying them to their final locations. Each approach trades write amplification, latency spikes, and recovery complexity in a different way.
+
+Durability is not the same as availability. A system can preserve every acknowledged write while refusing new requests, or it can remain reachable while losing recent updates. Replication tries to keep several copies on independent failure domains. If the client waits for every replica before acknowledging a write, a single slow machine blocks progress. If the client waits for only a majority, a partition can leave two groups believing different things unless the protocol uses terms, leases, or quorum intersections to define who may commit. Consensus protocols are careful because clocks drift and messages can be delayed. A timeout is only evidence that no reply arrived, not proof that the remote process stopped.
+
+Networking has its own version of the same problem. TCP presents a reliable ordered byte stream on top of an unreliable packet network. It numbers bytes, waits for acknowledgements, retransmits missing ranges, and adjusts its send rate when loss or delay suggests congestion. The receive window prevents a fast sender from overwhelming a slow reader. Modern congestion control also watches round-trip time and delivery rate. Even with a perfect protocol, the path can change: a route flap may add latency, a middlebox may drop a packet, or a receiver may pause reading while its application performs a long operation. Engineers therefore separate flow control, congestion control, and application progress instead of treating them as one knob.
+
+Remote procedure calls hide message framing behind function calls, which is convenient until the hidden cost matters. A local call either succeeds, returns an error, or never returns because the process crashed. A remote call adds another possibility: the request arrived and the server acted, but the reply was lost. Retrying a non-idempotent operation can duplicate a transfer or create a second account. Idempotency keys, sequence numbers, and deduplication tables make retries safe, but they consume state and need clear expiry rules. Timeouts should be chosen from measurements and budgets rather than habit. A short timeout can amplify load by retrying work that was only slow, while a long timeout holds resources and delays failover.
+
+Observability matters because distributed behavior is rarely obvious from one log line. Counters show how often an event happened, histograms show the distribution of latency, and traces connect work across processes. Averages can hide a small set of very slow requests that dominate user experience, so percentile measurements are more useful. Still, percentiles are not composable: the ninety-ninth percentile of two services is not simply the sum of their ninety-ninth percentiles. When a queue grows, throughput may stay flat while waiting time climbs, and later requests may time out before they are ever started. Little's law relates the average number of items in a system to arrival rate and time spent in the system, which gives a quick sanity check on claims about capacity.
+
+Programming languages also shape how systems fail. Ownership and explicit error values make resource lifetimes visible, while garbage collection removes many use-after-free bugs at the cost of unpredictable pauses and extra memory headroom. Static types cannot prove that a network call succeeded, but they can make it hard to ignore an error or mix up identifiers from different domains. Good APIs use small types with clear invariants, validate at boundaries, and keep internal helpers free of ambient state. Tests should cover both ordinary paths and the awkward cases: empty inputs, duplicate messages, out-of-order completion, partial writes, and cancellation in the middle of an operation.
+
+Consider a compact Rust module for a bounded ring of pending requests. The goal is not to implement a whole runtime, but to show how ownership can keep queue state consistent.
+
+```rust
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RequestId(pub u64);
+
+#[derive(Debug)]
+pub struct Request {
+    pub id: RequestId,
+    pub payload: Vec<u8>,
+    pub deadline: Instant,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PushError {
+    Full,
+    TooLarge { size: usize, limit: usize },
+    Expired,
+}
+
+pub struct PendingQueue {
+    items: VecDeque<Request>,
+    capacity: usize,
+    byte_limit: usize,
+    bytes: usize,
+    next_id: u64,
+}
+
+impl PendingQueue {
+    pub fn new(capacity: usize, byte_limit: usize) -> Self {
+        Self {
+            items: VecDeque::with_capacity(capacity),
+            capacity,
+            byte_limit,
+            bytes: 0,
+            next_id: 1,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn push(
+        &mut self,
+        payload: Vec<u8>,
+        timeout: Duration,
+        now: Instant,
+    ) -> Result<RequestId, PushError> {
+        if payload.len() > self.byte_limit {
+            return Err(PushError::TooLarge {
+                size: payload.len(),
+                limit: self.byte_limit,
+            });
+        }
+        if self.items.len() >= self.capacity || self.bytes + payload.len() > self.byte_limit {
+            return Err(PushError::Full);
+        }
+        if timeout.is_zero() {
+            return Err(PushError::Expired);
+        }
+        let id = RequestId(self.next_id);
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.bytes += payload.len();
+        self.items.push_back(Request { id, payload, deadline: now + timeout });
+        Ok(id)
+    }
+
+    pub fn expire(&mut self, now: Instant) -> usize {
+        let before = self.items.len();
+        self.items.retain(|req| {
+            let keep = req.deadline > now;
+            if !keep {
+                self.bytes -= req.payload.len();
+            }
+            keep
+        });
+        before - self.items.len()
+    }
+}
+```
+
+The queue above keeps its accounting fields private. Every removal path subtracts the payload length, and the identifier generator avoids zero by wrapping to one. That small detail matters when zero is reserved for an unset handle in a binary protocol. A real implementation would probably use a slab or a map so that cancellation by identifier is constant time, but the ring is easier to reason about and makes ordering visible.
+
+A Python worker pool makes a different trade-off. It uses a queue and threads, relies on the interpreter's lock for shared structures, and lets exceptions carry context. The example below limits concurrency, retries temporary errors with backoff, and records modest statistics without hiding failures.
+
+```python
+from __future__ import annotations
+
+import queue
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Callable, Iterable
+
+@dataclass
+class Job:
+    key: str
+    payload: bytes
+    attempts: int = 0
+    created_at: float = field(default_factory=time.monotonic)
+
+@dataclass
+class Stats:
+    done: int = 0
+    failed: int = 0
+    retried: int = 0
+
+class TransientError(RuntimeError):
+    pass
+
+class WorkerPool:
+    def __init__(self, workers: int, handler: Callable[[Job], None], max_attempts: int = 4) -> None:
+        self.tasks: queue.Queue[Job | None] = queue.Queue()
+        self.handler = handler
+        self.max_attempts = max_attempts
+        self.stats = Stats()
+        self.lock = threading.Lock()
+        self.threads = [threading.Thread(target=self._run, daemon=True) for _ in range(max(1, workers))]
+
+    def start(self) -> None:
+        for thread in self.threads:
+            thread.start()
+
+    def submit_many(self, items: Iterable[tuple[str, bytes]]) -> None:
+        for key, payload in items:
+            self.tasks.put(Job(key=key, payload=payload))
+
+    def _record(self, ok: bool, retried: bool) -> None:
+        with self.lock:
+            if ok:
+                self.stats.done += 1
+            else:
+                self.stats.failed += 1
+            if retried:
+                self.stats.retried += 1
+
+    def _run(self) -> None:
+        while True:
+            job = self.tasks.get()
+            if job is None:
+                self.tasks.task_done()
+                return
+            retried = False
+            try:
+                self.handler(job)
+                ok = True
+            except TransientError:
+                job.attempts += 1
+                retried = job.attempts < self.max_attempts
+                if retried:
+                    time.sleep(min(0.05 * (2 ** job.attempts), 1.0))
+                    self.tasks.put(job)
+                ok = False
+            except Exception as exc:
+                print(f"permanent failure for {job.key}: {exc}")
+                ok = False
+            self._record(ok, retried)
+            if not retried:
+                self.tasks.task_done()
+
+    def close(self) -> None:
+        for _ in self.threads:
+            self.tasks.put(None)
+        self.tasks.join()
+        for thread in self.threads:
+            thread.join(timeout=1.0)
+```
+
+The pooling sketch has an important subtlety: work items are marked done exactly once, and a retried item is requeued before the original item is finalized. If the queue were unbounded, a burst of permanent failures could still grow memory because results are buffered until close. A bounded queue with a rejection policy avoids that failure mode. On the worker side, backoff should include jitter so that many workers do not wake at the same instant and repeat a thundering herd.
+
+TypeScript is useful for showing boundary validation in an API client. Types disappear at runtime, so untrusted JSON must still be checked. A small parser can convert unknown data into a domain object or return a list of readable errors.
+
+```typescript
+type Result<T> = { ok: true; value: T } | { ok: false; error: string };
+
+interface Lease {
+  leaseId: string;
+  owner: string;
+  expiresAt: number;
+  renewable: boolean;
+}
+
+function parseLease(raw: unknown): Result<Lease> {
+  if (typeof raw !== "object" || raw === null) {
+    return { ok: false, error: "lease must be an object" };
+  }
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.leaseId !== "string" || obj.leaseId.length === 0)
+    return { ok: false, error: "leaseId must be a non-empty string" };
+  if (typeof obj.owner !== "string")
+    return { ok: false, error: "owner must be a string" };
+  if (typeof obj.expiresAt !== "number" || !Number.isFinite(obj.expiresAt))
+    return { ok: false, error: "expiresAt must be a finite number" };
+  const renewable = obj.renewable === undefined ? false : obj.renewable;
+  if (typeof renewable !== "boolean")
+    return { ok: false, error: "renewable must be a boolean" };
+  return { ok: true, value: { leaseId: obj.leaseId, owner: obj.owner, expiresAt: obj.expiresAt, renewable } };
+}
+
+async function fetchLease(baseUrl: string, id: string): Promise<Lease> {
+  const response = await fetch(`${baseUrl}/leases/${encodeURIComponent(id)}`);
+  if (!response.ok) throw new Error(`lease request failed with status ${response.status}`);
+  const parsed = parseLease(await response.json());
+  if (!parsed.ok) throw new Error(`invalid lease response: ${parsed.error}`);
+  return parsed.value;
+}
+```
+
+A short reasoning passage with numbers helps test arithmetic and comparisons. Suppose three storage nodes hold copies of a log. Node A acknowledges write 10 after 4 milliseconds, node B after 9 milliseconds, and node C after 15 milliseconds. If a client requires two acknowledgements, it can finish after the second fastest reply, which arrives at 9 milliseconds. The slowest reply continues in the background, and the system can still tolerate one node being offline. If the client requires all three, latency is 15 milliseconds and any single failure blocks the write. Now suppose the network delays B's reply by another 7 milliseconds, so the reply order becomes A at 4, C at 15, B at 16. A majority of two is not complete until 15 milliseconds. With five replicas and a majority of three, the third fastest among 3, 6, 8, 12, and 20 milliseconds is 8 milliseconds. The same numbers illustrate why tail latency matters: the median replica may answer in 8 milliseconds, but a failover threshold shorter than 20 milliseconds will falsely suspect the slowest healthy node.
+
+Ratios and rates are equally practical. If a device writes 240 megabytes in 1.6 seconds, its average rate is 150 megabytes per second. At that rate, a 9 gigabyte transfer takes 61.44 seconds ignoring overhead. If checksums and framing add twelve percent, the effective payload rate drops to 132 megabytes per second and the same transfer takes about 69.8 seconds. For a cache holding 256 mebibytes with an average expert size of 7.5 mebibytes, the optimistic slot count is floor(256 / 7.5) = 34 slots. If metadata and alignment waste two mebibytes, the count falls to floor(254 / 7.5) = 33 slots. A hit rate of 93 percent means 7 misses per 100 requests; with 4 milliseconds of memory latency and 180 milliseconds of device latency, average latency is roughly 0.93 * 4 + 0.07 * 180 = 16.32 milliseconds, which is far above the cache-hit number alone. These estimates are not substitutes for measurement, but they reveal whether a proposed optimization can possibly meet a target before anyone writes code.
+
+A short dialogue shows how requirements become concrete through questions.
+
+Operator: The nightly report finished early, but the numbers changed. Why would a cache tweak alter a quality score?
+
+Engineer: It should not alter the model's weights, so any large change suggests a bug in routing, tokenization, or evaluation. Small numerical differences can appear from batch shape or kernel order, but a jump in perplexity is suspicious.
+
+Operator: How do we tell whether the change is acceptable rather than just different?
+
+Engineer: We evaluate the same text with teacher forcing. At each position the model sees the true previous token, and we record the negative log-likelihood of the next token, the top predictions, and which experts were selected at each layer. Then we compare the candidate run against a baseline dump.
+
+Operator: Why store only the top few predictions instead of the whole vocabulary?
+
+Engineer: A full vocabulary row per position is large and mostly uninteresting. The top predictions plus a tail term give a useful approximation of KL divergence. If the candidate disagrees strongly on a tail probability, the tail term and the top-1 agreement usually reveal it. We can always increase the stored top-K for a closer look.
+
+Operator: What about the routing agreement?
+
+Engineer: For each layer and token we have the ordered list of executed experts. We compare sets, because execution order is not what we care about for cache behavior. Jaccard similarity measures overlap, and exact-set match counts pairs that selected exactly the same experts. If experts drop because of a miss threshold, those pairs will diverge immediately.
+
+Operator: So the gate has two separate checks?
+
+Engineer: Yes. A mean KL ceiling catches broad distribution drift, and a minimum top-1 agreement catches ranking mistakes even when average divergence is small. Neither threshold is a proof of safety, but together they make regressions visible before people start judging generated paragraphs by eye.
+
+Operator: What if the baseline came from a different tokenizer or a different corpus revision?
+
+Engineer: The vocabulary size check catches a different model family, and position-by-position target checks catch a different text or tokenizer. We fail loudly instead of computing meaningless numbers. The dump file carries a magic header and version so old or corrupt files are rejected as well.
+
+Operator: And if the numbers pass?
+
+Engineer: We still keep the dump and report. It becomes the reference for the next change, so comparisons are reproducible. A passing gate means this candidate is close to that baseline under the chosen metric, not that every future prompt will behave identically.
+
+Finally, consider cleanup and cancellation. A process that stops waiting for a network reply may still need to release a socket descriptor, remove a temp file, or tell a worker to stop. Rust's drop order helps, but asynchronous cancellation can leave a remote side midway through an operation. Explicit state machines make the possible transitions clear: queued, in flight, committed, aborted. Each transition should be idempotent so that a duplicate completion or a late error does not corrupt accounting. Good tests inject failures at every transition and assert that counters return to zero when all work has drained, that no buffer is freed while a direct read still references it, and that the next request starts from a clean document rather than inheriting a stale cache entry. These habits are less glamorous than new kernels, yet they are what make fast systems trustworthy.

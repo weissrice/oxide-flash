@@ -2,6 +2,7 @@ mod bench;
 mod cache;
 mod cuda_moe;
 mod engine;
+mod eval;
 mod gguf;
 mod io;
 mod moe_compute;
@@ -130,6 +131,77 @@ enum Commands {
         /// Save KV + DeltaNet session state to a file (.oxs) after generating
         #[arg(long, value_name = "PATH")]
         save_session: Option<PathBuf>,
+    },
+    /// Teacher-forced quality gate (KL / PPL / routing agreement) against a baseline dump
+    Eval {
+        /// Path to the GGUF model file
+        model: PathBuf,
+        /// Path to the text file to evaluate
+        #[arg(long, value_name = "PATH")]
+        text_file: PathBuf,
+        /// Maximum number of tokens to evaluate
+        #[arg(long, default_value_t = 512)]
+        max_tokens: i32,
+        /// Decode batch size
+        #[arg(long, default_value_t = 32)]
+        batch: i32,
+        /// Number of top logprobs stored per position
+        #[arg(long, default_value_t = 32)]
+        top_k: u32,
+        /// Write evaluation dump (.oxev) to PATH
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
+        /// Baseline evaluation dump (.oxev) to compare against
+        #[arg(long, value_name = "PATH")]
+        baseline: Option<PathBuf>,
+        /// Fail if mean KL divergence exceeds this threshold
+        #[arg(long)]
+        max_mean_kl: Option<f64>,
+        /// Fail if top-1 agreement falls below this threshold
+        #[arg(long)]
+        min_top1: Option<f64>,
+        /// Print a final line of JSON with comparison metrics
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        /// Number of trailing layers whose experts stay on CPU
+        #[arg(long, default_value_t = 21)]
+        cpu_layers: u32,
+        /// Expert cache size in MiB
+        #[arg(long, default_value_t = 256)]
+        cache_mb: usize,
+        /// Cache-aware router logit nudge
+        #[arg(long, default_value_t = 0.0)]
+        beta: f32,
+        /// Scale-invariant relative router nudge (fraction of k-th expert probability, works across any expert count)
+        #[arg(long, default_value_t = 0.0)]
+        beta_rel: f32,
+        /// Number of CPU threads
+        #[arg(long, default_value_t = 6)]
+        threads: i32,
+        /// Context size (0 = max_tokens + 16)
+        #[arg(long, default_value_t = 0)]
+        n_ctx: i32,
+        /// Stream overflow MoE layers directly from a packed .oxf file using pure-Rust AVX2+FMA compute
+        #[arg(long, value_name = "PATH")]
+        oxf: Option<PathBuf>,
+        /// Automatically pack/detect a .oxf file for MoE models
+        #[arg(long, default_value_t = false)]
+        auto_pack: bool,
+        /// Cache-Aware Elastic Top-K: drop SSD-miss tail experts with normalized weight below this threshold (0 = off)
+        #[arg(long, default_value_t = 0.0)]
+        drop_miss_weight: f32,
+        /// Tier-1 GPU VRAM expert cache budget in MiB or 'auto' (0 = pure-Rust CPU AVX2)
+        #[arg(long, default_value = "0")]
+        vram_cache_mb: engine::VramCacheBudget,
+        /// Pre-warm Tier-1 VRAM and Tier-2 RAM caches at startup using a co-activation profile (.prof)
+        #[arg(long, value_name = "PATH")]
+        prewarm_profile: Option<PathBuf>,
+        /// Path to a GGUF LoRA adapter to apply with scale 1.0
+        #[arg(long, value_name = "PATH")]
+        lora: Option<PathBuf>,
+        /// KV cache quantization type (f16, q8_0, q4_0, q4_1, q5_0, q5_1, iq4_nl)
+        #[arg(long, default_value = "f16")]
+        kv_type: String,
     },
     /// Serve an OpenAI-compatible HTTP API and embedded web chat UI
     Serve {
@@ -489,6 +561,61 @@ fn main() -> Result<()> {
                 save_session,
             };
             engine::run_inference(&model, &params)
+        }
+        Commands::Eval {
+            model,
+            text_file,
+            max_tokens,
+            batch,
+            top_k,
+            out,
+            baseline,
+            max_mean_kl,
+            min_top1,
+            json,
+            cpu_layers,
+            cache_mb,
+            beta,
+            beta_rel,
+            threads,
+            n_ctx,
+            oxf,
+            auto_pack,
+            drop_miss_weight,
+            vram_cache_mb,
+            prewarm_profile,
+            lora,
+            kv_type,
+        } => {
+            let oxf = resolve_or_auto_pack_oxf(&model, oxf, auto_pack)?;
+            let params = eval::EvalParams {
+                text_file,
+                max_tokens,
+                batch,
+                top_k,
+                out,
+                baseline,
+                max_mean_kl,
+                min_top1,
+                json,
+                cpu_layers,
+                cache_mb,
+                beta,
+                beta_rel,
+                threads,
+                n_ctx,
+                oxf,
+                drop_miss_weight,
+                vram_cache_mb,
+                prewarm_profile,
+                lora,
+                kv_type,
+            };
+            let code = eval::run_eval(&model, &params)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
         }
         Commands::Serve {
             model,

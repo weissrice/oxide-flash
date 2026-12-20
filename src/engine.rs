@@ -120,6 +120,24 @@ extern "C" {
         out_tokens: *mut i32,
     ) -> i64;
 
+    fn oxide_engine_tokenize(
+        eng: *mut OxideEngine,
+        text: *const c_char,
+        add_bos: bool,
+        out: *mut i32,
+        cap: i32,
+    ) -> i32;
+
+    fn oxide_engine_eval_logits(
+        eng: *mut OxideEngine,
+        tokens: *const i32,
+        n_tokens: i32,
+        batch: i32,
+        on_logits: Option<extern "C" fn(*mut c_void, i32, *const f32, i32) -> bool>,
+        ud: *mut c_void,
+        out_ms: *mut f64,
+    ) -> i32;
+
     #[cfg(test)]
     fn oxide_prompt_lookup_draft(
         history: *const i32,
@@ -885,6 +903,32 @@ extern "C" fn on_chunk_trampoline<F: FnMut(&str) -> bool>(
     }
 }
 
+struct LogitsState<'a, F: FnMut(usize, &[f32]) -> bool> {
+    on_logits: &'a mut F,
+    failed: bool,
+}
+
+extern "C" fn on_logits_trampoline<F: FnMut(usize, &[f32]) -> bool>(
+    ud: *mut c_void,
+    pos: i32,
+    logits: *const f32,
+    n_vocab: i32,
+) -> bool {
+    if ud.is_null() || logits.is_null() || pos < 0 || n_vocab < 0 {
+        return false;
+    }
+    let state = unsafe { &mut *(ud as *mut LogitsState<'_, F>) };
+    if state.failed {
+        return false;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(logits, n_vocab as usize) };
+    let keep = (state.on_logits)(pos as usize, slice);
+    if !keep {
+        state.failed = true;
+    }
+    keep
+}
+
 /// A persistently loaded model/engine that can serve multiple generations.
 pub struct LoadedEngine {
     engine: *mut OxideEngine,
@@ -1260,6 +1304,79 @@ impl LoadedEngine {
 
     pub(crate) fn raw_engine(&self) -> *mut OxideEngine {
         self.engine
+    }
+
+    /// Tokenize `text` with the model vocabulary, adding BOS when requested.
+    pub fn tokenize(&self, text: &str, add_bos: bool) -> Result<Vec<i32>> {
+        if self.engine.is_null() {
+            bail!("engine is not initialized");
+        }
+        let text_c = CString::new(text.as_bytes()).context("text contains NUL")?;
+        let raw_cap = text.len().saturating_add(8).min(i32::MAX as usize);
+        let mut cap = if raw_cap < 8 { 8 } else { raw_cap as i32 };
+        loop {
+            let mut out = vec![0i32; cap as usize];
+            let n = unsafe {
+                oxide_engine_tokenize(
+                    self.engine,
+                    text_c.as_ptr(),
+                    add_bos,
+                    out.as_mut_ptr(),
+                    cap,
+                )
+            };
+            if n > 0 {
+                out.truncate(n as usize);
+                return Ok(out);
+            }
+            if n < 0 && n != -1 {
+                let needed = match n.checked_neg() {
+                    Some(v) if v > 0 && v as usize > cap as usize => v,
+                    _ => bail!("tokenize failed with bridge error code {n}"),
+                };
+                cap = needed;
+                continue;
+            }
+            bail!("tokenize failed with bridge error code {n}");
+        }
+    }
+
+    /// Teacher-forced evaluation over `tokens`, returning decode-loop time in milliseconds.
+    pub fn eval_logits<F: FnMut(usize, &[f32]) -> bool>(
+        &mut self,
+        tokens: &[i32],
+        batch: i32,
+        mut f: F,
+    ) -> Result<f64> {
+        if self.engine.is_null() {
+            bail!("engine is not initialized");
+        }
+        if tokens.is_empty() {
+            bail!("eval_logits requires at least one token");
+        }
+        if tokens.len() > i32::MAX as usize {
+            bail!("too many tokens for eval_logits");
+        }
+        let mut state = LogitsState {
+            on_logits: &mut f,
+            failed: false,
+        };
+        let mut out_ms = 0.0f64;
+        let rc = unsafe {
+            oxide_engine_eval_logits(
+                self.engine,
+                tokens.as_ptr(),
+                tokens.len() as i32,
+                batch,
+                Some(on_logits_trampoline::<F>),
+                (&mut state as *mut LogitsState<'_, F>).cast::<c_void>(),
+                &mut out_ms,
+            )
+        };
+        if rc != 0 && rc != 1 {
+            bail!("eval_logits failed with bridge error code {rc}");
+        }
+        Ok(out_ms)
     }
 
     fn destroy_engine(&mut self) {

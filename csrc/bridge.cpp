@@ -2512,3 +2512,115 @@ extern "C" int32_t oxide_engine_generate_sampled(OxideEngine * eng,
         return -7;
     }
 }
+
+extern "C" int32_t oxide_engine_tokenize(OxideEngine * eng, const char * text, bool add_bos,
+                                         int32_t * out, int32_t cap) {
+    if (!eng || !eng->model || !text || !out || cap < 0) {
+        return -1;
+    }
+    try {
+        const int32_t len = static_cast<int32_t>(std::strlen(text));
+        const int32_t n = llama_tokenize(eng->model, text, len, out, cap, add_bos, true);
+        if (n == 0) {
+            return -1;
+        }
+        return n;
+    } catch (...) {
+        return -1;
+    }
+}
+
+extern "C" int32_t oxide_engine_eval_logits(OxideEngine * eng, const int32_t * tokens, int32_t n_tokens,
+                                            int32_t batch,
+                                            bool (*on_logits)(void * ud, int32_t pos, const float * logits,
+                                                              int32_t n_vocab),
+                                            void * ud, double * out_ms) {
+    if (!eng || !eng->model || !eng->ctx || !tokens || n_tokens <= 0 || !on_logits) {
+        return -1;
+    }
+    try {
+        const int32_t n_ctx = static_cast<int32_t>(llama_n_ctx(eng->ctx));
+        if (n_tokens > n_ctx) {
+            return -4;
+        }
+        const int32_t chunk_cap = std::clamp<int32_t>(batch, 1, 128);
+        const llama_vocab * vocab = llama_model_get_vocab(eng->model);
+        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+        if (n_vocab <= 0) {
+            return -1;
+        }
+
+        llama_kv_cache_clear(eng->ctx);
+        eng->last_tokens.clear();
+        if (eng->ctx_mtp) {
+            llama_kv_cache_clear(eng->ctx_mtp);
+        }
+        if (eng->draft_ctx) {
+            llama_kv_cache_clear(eng->draft_ctx);
+        }
+
+        llama_batch eval_batch = llama_batch_init(chunk_cap, 0, 1);
+        int32_t rc = 0;
+        const auto t0 = std::chrono::steady_clock::now();
+        int32_t pos = 0;
+        while (pos < n_tokens) {
+            const int32_t chunk = std::min<int32_t>(chunk_cap, n_tokens - pos);
+            eval_batch.n_tokens = chunk;
+            for (int32_t i = 0; i < chunk; ++i) {
+                eval_batch.token[i] = tokens[pos + i];
+                eval_batch.pos[i] = pos + i;
+                eval_batch.n_seq_id[i] = 1;
+                eval_batch.seq_id[i][0] = 0;
+                eval_batch.logits[i] = 1;
+            }
+            if (llama_decode(eng->ctx, eval_batch) != 0) {
+                rc = -3;
+                break;
+            }
+            bool stop = false;
+            for (int32_t i = 0; i < chunk; ++i) {
+                const float * logits = llama_get_logits_ith(eng->ctx, i);
+                if (!logits) {
+                    rc = -5;
+                    stop = true;
+                    break;
+                }
+                if (!on_logits(ud, pos + i, logits, n_vocab)) {
+                    rc = 1;
+                    stop = true;
+                    break;
+                }
+            }
+            if (stop) {
+                break;
+            }
+            pos += chunk;
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        if (out_ms) {
+            *out_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        }
+        llama_batch_free(eval_batch);
+        llama_kv_cache_clear(eng->ctx);
+        eng->last_tokens.clear();
+        if (eng->ctx_mtp) {
+            llama_kv_cache_clear(eng->ctx_mtp);
+        }
+        if (eng->draft_ctx) {
+            llama_kv_cache_clear(eng->draft_ctx);
+        }
+        return rc;
+    } catch (...) {
+        if (eng->ctx) {
+            llama_kv_cache_clear(eng->ctx);
+        }
+        eng->last_tokens.clear();
+        if (eng->ctx_mtp) {
+            llama_kv_cache_clear(eng->ctx_mtp);
+        }
+        if (eng->draft_ctx) {
+            llama_kv_cache_clear(eng->draft_ctx);
+        }
+        return -7;
+    }
+}
