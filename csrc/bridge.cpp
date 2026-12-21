@@ -978,11 +978,11 @@ extern "C" int32_t oxide_engine_generate(OxideEngine * eng,
                 return false;
             }
             int32_t plen = llama_token_to_piece(eng->model, tok, piece.data(),
-                                                static_cast<int32_t>(piece.size()), 0, false);
+                                                static_cast<int32_t>(piece.size()), 0, true);
             if (plen < 0) {
                 piece.resize(static_cast<size_t>(-plen));
                 plen = llama_token_to_piece(eng->model, tok, piece.data(),
-                                            static_cast<int32_t>(piece.size()), 0, false);
+                                            static_cast<int32_t>(piece.size()), 0, true);
             }
             if (plen > 0 && on_piece) {
                 on_piece(ud, piece.data(), plen);
@@ -2037,11 +2037,11 @@ extern "C" int32_t oxide_engine_generate_sampled(OxideEngine * eng,
                 return false;
             }
             int32_t plen = llama_token_to_piece(eng->model, tok, piece.data(),
-                                                static_cast<int32_t>(piece.size()), 0, false);
+                                                static_cast<int32_t>(piece.size()), 0, true);
             if (plen < 0) {
                 piece.resize(static_cast<size_t>(-plen));
                 plen = llama_token_to_piece(eng->model, tok, piece.data(),
-                                            static_cast<int32_t>(piece.size()), 0, false);
+                                            static_cast<int32_t>(piece.size()), 0, true);
             }
             if (plen > 0 && on_piece) {
                 on_piece(ud, piece.data(), plen);
