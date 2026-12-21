@@ -69,8 +69,10 @@ jobs:
             \( -name 'libllama*.so*' -o -name 'libggml*.so*' \
                -o -name 'libllama*.dylib' -o -name 'libggml*.dylib' \) \
             -exec cp -a {} "${stage}/lib/" \;
-          cp serve.sh README.md LICENSE "${stage}/"
+          cp serve.sh README.md LICENSE THIRD_PARTY_NOTICES.md "${stage}/"
+          cp -r LICENSES "${stage}/LICENSES"
           tar -czf "${archive}" -C "${stage}" .
+          ./scripts/verify-release-archive.sh "${archive}"
 
       - name: Attach tarball to GitHub Release
         uses: softprops/action-gh-release@v2
@@ -133,8 +135,10 @@ jobs:
           find third_party/ik_llama.cpp/build \( -type f -o -type l \) \
             \( -name 'libllama*.so*' -o -name 'libggml*.so*' \) \
             -exec cp -a {} "${stage}/lib/" \;
-          cp serve.sh README.md LICENSE "${stage}/"
+          cp serve.sh README.md LICENSE THIRD_PARTY_NOTICES.md "${stage}/"
+          cp -r LICENSES "${stage}/LICENSES"
           tar -czf "${archive}" -C "${stage}" .
+          ./scripts/verify-release-archive.sh "${archive}"
 
       - name: Attach tarball to GitHub Release
         uses: softprops/action-gh-release@v2

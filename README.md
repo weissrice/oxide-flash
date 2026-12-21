@@ -217,6 +217,12 @@ oxide-flash is built on top of a minimal patched `ik_llama.cpp` (an 8-file exter
 
 ## Limitations & Roadmap
 
-- **v0.6 supports Linux (`io_uring`, CUDA/AVX2) and macOS (`F_NOCACHE`, Apple Silicon Metal/CPU) for MoE models.** Windows is not yet supported.
+- **v0.9 supports Linux (`io_uring`, CUDA/AVX2) and macOS (`F_NOCACHE`, Apple Silicon Metal/CPU) for MoE models.** Windows is not yet supported.
 - Dense model offload is not yet supported; the streaming path targets routed MoE experts.
 - Roadmap: additional quantization formats and broader GPU/toolkit coverage.
+
+## License & Third-Party Notices
+
+`oxide-flash` is licensed under the **MIT License** — see [LICENSE](LICENSE).
+
+Distributed binaries and release archives also bundle compiled shared libraries from a pinned, patched checkout of [`ik_llama.cpp`](https://github.com/ikawrakow/ik_llama.cpp) (MIT License; derived from `llama.cpp` and `ggml`, including embedded MIT-licensed `llamafile` SGEMM and YaRN RoPE components) and statically link open-source Rust crates (`MIT`, `MIT OR Apache-2.0`, `Unlicense OR MIT`). Full attribution, copyright notices, patch scope, and verbatim upstream license texts are maintained in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [`LICENSES/`](LICENSES/) and are automatically packaged and verified in every release archive.

@@ -31,6 +31,9 @@ jobs:
           OXIDE_PORTABLE: "1"
         run: ./scripts/setup-ik-llama.sh
 
+      - name: Verify license & attribution notices
+        run: ./scripts/verify-release-archive.sh --repo
+
       - name: Test (CPU-only, no CUDA)
         env:
           OXIDE_DISABLE_CUDA: "1"
