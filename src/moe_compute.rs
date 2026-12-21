@@ -729,6 +729,15 @@ impl MoeThreadPool {
                     seen_gen = cur_gen;
 
                     if let Some(job) = job_opt {
+                        // Even a worker panic marks the generation done so the
+                        // caller's `wait_workers` cannot hang forever.
+                        struct DoneGuard<'a>(&'a AtomicUsize);
+                        impl Drop for DoneGuard<'_> {
+                            fn drop(&mut self) {
+                                self.0.fetch_add(1, Ordering::Release);
+                            }
+                        }
+                        let _done = DoneGuard(&shared_ref.done_count);
                         match job {
                             MoePoolJob::ExpertParallel {
                                 entries_ptr,
@@ -788,7 +797,9 @@ impl MoeThreadPool {
                                     }
                                     {
                                         let mut partials = shared_ref.partials.lock().unwrap();
-                                        partials[worker_idx - 1].copy_from_slice(&acc);
+                                        let slot = &mut partials[worker_idx - 1];
+                                        slot.resize(acc.len(), 0.0);
+                                        slot.copy_from_slice(&acc);
                                     }
                                 }
                             }
@@ -869,7 +880,6 @@ impl MoeThreadPool {
                                 }
                             }
                         }
-                        shared_ref.done_count.fetch_add(1, Ordering::Release);
                     }
                 }
             }));
@@ -907,7 +917,25 @@ impl MoeThreadPool {
 
     fn wait_workers(&self) {
         let worker_count = self.handles.len();
-        while self.shared.done_count.load(Ordering::Acquire) < worker_count {
+        loop {
+            let done = self.shared.done_count.load(Ordering::Acquire);
+            if done >= worker_count {
+                return;
+            }
+            // A panicking worker would otherwise leave `done_count` short and
+            // spin this caller forever; report the dead worker instead.
+            if self
+                .handles
+                .iter()
+                .any(|handle| handle.is_finished() && done < worker_count)
+            {
+                let finished = self
+                    .handles
+                    .iter()
+                    .filter(|handle| handle.is_finished())
+                    .count();
+                panic!("MoE worker thread finished early ({finished}/{worker_count} done)");
+            }
             std::hint::spin_loop();
         }
     }
@@ -1036,33 +1064,44 @@ impl MoeThreadPool {
             });
         }
 
-        // Main thread computes worker 0's chunk directly
-        self.main_acc.fill(0.0);
-        let chunk_size = entries.len().div_ceil(active_workers);
-        let end0 = chunk_size.min(entries.len());
-        for entry in &entries[..end0] {
-            let blob = unsafe { std::slice::from_raw_parts(entry.addr as *const u8, entry.len) };
-            forward_expert_with_buffers_q8_precision(
-                blob,
-                geom,
-                &entry.precision,
-                &self.x_q8,
-                entry.weight,
-                &mut self.main_gate,
-                &mut self.main_up,
-                &mut self.main_act,
-                &mut self.main_act_q8,
-                &mut self.main_down,
-                &mut self.main_acc,
-            )?;
+        // A worker error/panic must never leave dispatched NVMe/expert data in
+        // flight: wait for every worker before propagating any compute error.
+        let main_result = (|| -> Result<()> {
+            // Main thread computes worker 0's chunk directly
+            self.main_acc.fill(0.0);
+            let chunk_size = entries.len().div_ceil(active_workers);
+            let end0 = chunk_size.min(entries.len());
+            for entry in &entries[..end0] {
+                let blob =
+                    unsafe { std::slice::from_raw_parts(entry.addr as *const u8, entry.len) };
+                forward_expert_with_buffers_q8_precision(
+                    blob,
+                    geom,
+                    &entry.precision,
+                    &self.x_q8,
+                    entry.weight,
+                    &mut self.main_gate,
+                    &mut self.main_up,
+                    &mut self.main_act,
+                    &mut self.main_act_q8,
+                    &mut self.main_down,
+                    &mut self.main_acc,
+                )?;
+            }
+            Ok(())
+        })();
+
+        if worker_count > 0 && active_workers > 1 {
+            // Always reaped, even when the main-thread compute failed.
+            self.wait_workers();
         }
+        main_result?;
 
         for i in 0..geom.hidden_dim {
             layer_out[i] += self.main_acc[i];
         }
 
         if worker_count > 0 && active_workers > 1 {
-            self.wait_workers();
             let partials = self.shared.partials.lock().unwrap();
             for w in 1..active_workers {
                 let p = &partials[w - 1];
@@ -3072,11 +3111,14 @@ impl OxfLiveMoeBackend {
             self.io_service_time += io_elapsed;
 
             for (key, buf, payload_len, _, _) in staged {
-                if payload_len <= self.cache_bytes {
+                let handed_back = if payload_len <= self.cache_bytes {
                     self.cache
-                        .insert_aligned_protecting(key, buf, payload_len, &all_protected);
+                        .insert_aligned_protecting(key, buf, payload_len, &all_protected)
                 } else {
-                    uncached_fallback.push((key, buf, payload_len));
+                    Some(buf)
+                };
+                if let Some(handed_back) = handed_back {
+                    uncached_fallback.push((key, handed_back, payload_len));
                 }
             }
         }
@@ -3544,77 +3586,137 @@ impl OxfLiveMoeBackend {
                 }
                 let submitted = self.reader.submit_direct_reads(&targets)?;
 
-                // (b) Phase 1 Compute: resident experts only.
-                let comp1_t0 = Instant::now();
-                let mut out_has_data = false;
-                let mut launched_res_gpu = false;
-                if let Some(ref mut vram) = self.vram {
-                    let (gate_len, up_len, _) = expected_expert_lengths(&geom)?;
-                    let first_layer = self.oxf.header.first_layer;
-                    let expert_count = self.oxf.header.expert_count as usize;
-                    let expert_freq = &self.expert_freq;
-                    let freq_of = |key: ExpertKey| -> u16 {
-                        key.layer
-                            .checked_sub(first_layer)
-                            .and_then(|rl| {
-                                expert_freq.get(rl as usize * expert_count + key.expert as usize)
-                            })
-                            .copied()
-                            .unwrap_or(1)
-                    };
-                    let mut res_gpu_slots: Vec<u32> =
-                        Vec::with_capacity(active_keys.len());
-                    let mut res_gpu_weights: Vec<f32> =
-                        Vec::with_capacity(active_keys.len());
-                    let mut res_gpu_precisions: Vec<SlotPrecision> =
-                        Vec::with_capacity(active_keys.len());
-                    let mut res_cpu_entries: Vec<ExpertInput> =
-                        Vec::with_capacity(active_keys.len());
+                // Every `?` below must reap the submitted reads before it can
+                // return: otherwise NVMe DMA could still target buffers that
+                // unwind drops. The closure keeps all state in `self` so no
+                // borrow of `self` survives the wait.
+                let phase1 = (|| -> Result<(bool, bool)> {
+                    // (b) Phase 1 Compute: resident experts only.
+                    let comp1_t0 = Instant::now();
+                    let mut out_has_data = false;
+                    let mut launched_res_gpu = false;
+                    if let Some(ref mut vram) = self.vram {
+                        let (gate_len, up_len, _) = expected_expert_lengths(&geom)?;
+                        let first_layer = self.oxf.header.first_layer;
+                        let expert_count = self.oxf.header.expert_count as usize;
+                        let expert_freq = &self.expert_freq;
+                        let freq_of = |key: ExpertKey| -> u16 {
+                            key.layer
+                                .checked_sub(first_layer)
+                                .and_then(|rl| {
+                                    expert_freq.get(rl as usize * expert_count + key.expert as usize)
+                                })
+                                .copied()
+                                .unwrap_or(1)
+                        };
+                        let mut res_gpu_slots: Vec<u32> =
+                            Vec::with_capacity(active_keys.len());
+                        let mut res_gpu_weights: Vec<f32> =
+                            Vec::with_capacity(active_keys.len());
+                        let mut res_gpu_precisions: Vec<SlotPrecision> =
+                            Vec::with_capacity(active_keys.len());
+                        let mut res_cpu_entries: Vec<ExpertInput> =
+                            Vec::with_capacity(active_keys.len());
 
-                    for (idx, &key) in active_keys.iter().enumerate() {
-                        if active_is_miss[idx] {
-                            continue;
-                        }
-                        let w = active_weights[idx];
-                        let freq = freq_of(key);
-                        let precision = cached_slot_precision(&self.oxf, &self.slot_precisions, key, &geom)?;
-                        if let Some(slot) = vram.get_slot(&key) {
-                            vram.set_hits(&key, freq);
-                            res_gpu_slots.push(slot);
-                            res_gpu_weights.push(w);
-                            res_gpu_precisions.push(precision);
-                        } else {
-                            let promote = match vram.min_unprotected_hits(&active_keys) {
-                                None => true,
-                                Some(min_vram_hits) => freq > min_vram_hits.saturating_add(1),
-                            };
-                            if let Some(slice) = self.cache.peek_slice(&key) {
-                                // `oxide_cuda_moe_upload_slot` reuses CUDA's
-                                // `h_stage` buffers, so only promote RAM hits
-                                // when no vram_staged transfer is in flight.
-                                if vram_staged.is_empty()
-                                    && promote
-                                    && slice.len() <= vram.slot_bytes()
+                        for (idx, &key) in active_keys.iter().enumerate() {
+                            if active_is_miss[idx] {
+                                continue;
+                            }
+                            let w = active_weights[idx];
+                            let freq = freq_of(key);
+                            let precision = cached_slot_precision(&self.oxf, &self.slot_precisions, key, &geom)?;
+                            if let Some(slot) = vram.get_slot(&key) {
+                                vram.set_hits(&key, freq);
+                                res_gpu_slots.push(slot);
+                                res_gpu_weights.push(w);
+                                res_gpu_precisions.push(precision);
+                            } else {
+                                let promote = match vram.min_unprotected_hits(&active_keys) {
+                                    None => true,
+                                    Some(min_vram_hits) => freq > min_vram_hits.saturating_add(1),
+                                };
+                                if let Some(slice) = self.cache.peek_slice(&key) {
+                                    // `oxide_cuda_moe_upload_slot` reuses CUDA's
+                                    // `h_stage` buffers, so only promote RAM hits
+                                    // when no vram_staged transfer is in flight.
+                                    if vram_staged.is_empty()
+                                        && promote
+                                        && slice.len() <= vram.slot_bytes()
+                                    {
+                                        let slot = vram.upload_expert_with_precision(
+                                            key,
+                                            slice,
+                                            precision,
+                                            &active_keys,
+                                            freq,
+                                        )?;
+                                        self.cache.remove_and_recycle(&key);
+                                        res_gpu_slots.push(slot);
+                                        res_gpu_weights.push(w);
+                                        res_gpu_precisions.push(precision);
+                                    } else {
+                                        res_cpu_entries.push(ExpertInput {
+                                            addr: slice.as_ptr() as usize,
+                                            len: slice.len(),
+                                            weight: w,
+                                            precision,
+                                        });
+                                    }
+                                } else if let Some((_, buf, payload_len)) =
+                                    uncached_fallback.iter().find(|(k, _, _)| *k == key)
                                 {
-                                    let slot = vram.upload_expert_with_precision(
-                                        key,
-                                        slice,
-                                        precision,
-                                        &active_keys,
-                                        freq,
-                                    )?;
-                                    self.cache.remove_and_recycle(&key);
-                                    res_gpu_slots.push(slot);
-                                    res_gpu_weights.push(w);
-                                    res_gpu_precisions.push(precision);
-                                } else {
                                     res_cpu_entries.push(ExpertInput {
-                                        addr: slice.as_ptr() as usize,
-                                        len: slice.len(),
+                                        addr: buf.as_slice().as_ptr() as usize,
+                                        len: *payload_len,
                                         weight: w,
                                         precision,
                                     });
                                 }
+                            }
+                        }
+
+                        if !res_gpu_slots.is_empty() {
+                            if is_uniform_native {
+                                vram.launch_async(
+                                    &res_gpu_slots,
+                                    &res_gpu_weights,
+                                    x_tok,
+                                    &geom,
+                                    gate_len,
+                                    up_len,
+                                )?;
+                            } else {
+                                vram.launch_mixed_async(
+                                    &res_gpu_slots,
+                                    &res_gpu_weights,
+                                    &res_gpu_precisions,
+                                    x_tok,
+                                    &geom,
+                                )?;
+                            }
+                            launched_res_gpu = true;
+                        }
+                        if !res_cpu_entries.is_empty() {
+                            self.pool
+                                .run(&res_cpu_entries, &geom, x_tok, out_tok)?;
+                            out_has_data = true;
+                        }
+                    } else {
+                        let mut res_cpu_entries: Vec<ExpertInput> =
+                            Vec::with_capacity(active_keys.len());
+                        for (idx, &key) in active_keys.iter().enumerate() {
+                            if active_is_miss[idx] {
+                                continue;
+                            }
+                            let w = active_weights[idx];
+                            let precision = cached_slot_precision(&self.oxf, &self.slot_precisions, key, &geom)?;
+                            if let Some(slice) = self.cache.peek_slice(&key) {
+                                res_cpu_entries.push(ExpertInput {
+                                    addr: slice.as_ptr() as usize,
+                                    len: slice.len(),
+                                    weight: w,
+                                    precision,
+                                });
                             } else if let Some((_, buf, payload_len)) =
                                 uncached_fallback.iter().find(|(k, _, _)| *k == key)
                             {
@@ -3626,68 +3728,22 @@ impl OxfLiveMoeBackend {
                                 });
                             }
                         }
-                    }
-
-                    if !res_gpu_slots.is_empty() {
-                        if is_uniform_native {
-                            vram.launch_async(
-                                &res_gpu_slots,
-                                &res_gpu_weights,
-                                x_tok,
-                                &geom,
-                                gate_len,
-                                up_len,
-                            )?;
-                        } else {
-                            vram.launch_mixed_async(
-                                &res_gpu_slots,
-                                &res_gpu_weights,
-                                &res_gpu_precisions,
-                                x_tok,
-                                &geom,
-                            )?;
-                        }
-                        launched_res_gpu = true;
-                    }
-                    if !res_cpu_entries.is_empty() {
-                        self.pool
-                            .run(&res_cpu_entries, &geom, x_tok, out_tok)?;
-                        out_has_data = true;
-                    }
-                } else {
-                    let mut res_cpu_entries: Vec<ExpertInput> =
-                        Vec::with_capacity(active_keys.len());
-                    for (idx, &key) in active_keys.iter().enumerate() {
-                        if active_is_miss[idx] {
-                            continue;
-                        }
-                        let w = active_weights[idx];
-                        let precision = cached_slot_precision(&self.oxf, &self.slot_precisions, key, &geom)?;
-                        if let Some(slice) = self.cache.peek_slice(&key) {
-                            res_cpu_entries.push(ExpertInput {
-                                addr: slice.as_ptr() as usize,
-                                len: slice.len(),
-                                weight: w,
-                                precision,
-                            });
-                        } else if let Some((_, buf, payload_len)) =
-                            uncached_fallback.iter().find(|(k, _, _)| *k == key)
-                        {
-                            res_cpu_entries.push(ExpertInput {
-                                addr: buf.as_slice().as_ptr() as usize,
-                                len: *payload_len,
-                                weight: w,
-                                precision,
-                            });
+                        if !res_cpu_entries.is_empty() {
+                            self.pool
+                                .run(&res_cpu_entries, &geom, x_tok, out_tok)?;
+                            out_has_data = true;
                         }
                     }
-                    if !res_cpu_entries.is_empty() {
-                        self.pool
-                            .run(&res_cpu_entries, &geom, x_tok, out_tok)?;
-                        out_has_data = true;
+                    self.compute_time += comp1_t0.elapsed();
+                    Ok((launched_res_gpu, out_has_data))
+                })();
+                let (launched_res_gpu, mut out_has_data) = match phase1 {
+                    Ok(result) => result,
+                    Err(err) => {
+                        let _ = self.reader.wait_direct_reads(submitted);
+                        return Err(err);
                     }
-                }
-                self.compute_time += comp1_t0.elapsed();
+                };
 
                 // (c) Reap NVMe misses (overlaps with Phase 1 GPU if still running).
                 let wait_t0 = Instant::now();
@@ -3730,25 +3786,31 @@ impl OxfLiveMoeBackend {
                         unsafe {
                             std::ptr::copy_nonoverlapping(*stage_ptr, buf.as_mut_ptr(), *read_len);
                         }
-                        if *payload_len <= self.cache_bytes {
+                        let handed_back = if *payload_len <= self.cache_bytes {
                             self.cache.insert_aligned_protecting(
                                 *key,
                                 buf,
                                 *payload_len,
                                 &active_keys,
-                            );
+                            )
                         } else {
-                            uncached_fallback.push((*key, buf, *payload_len));
+                            Some(buf)
+                        };
+                        if let Some(handed_back) = handed_back {
+                            uncached_fallback.push((*key, handed_back, *payload_len));
                         }
                     }
                 }
 
                 for (key, buf, payload_len, _, _) in staged {
-                    if payload_len <= self.cache_bytes {
+                    let handed_back = if payload_len <= self.cache_bytes {
                         self.cache
-                            .insert_aligned_protecting(key, buf, payload_len, &active_keys);
+                            .insert_aligned_protecting(key, buf, payload_len, &active_keys)
                     } else {
-                        uncached_fallback.push((key, buf, payload_len));
+                        Some(buf)
+                    };
+                    if let Some(handed_back) = handed_back {
+                        uncached_fallback.push((key, handed_back, payload_len));
                     }
                 }
 

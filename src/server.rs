@@ -437,6 +437,8 @@ pub fn serve(
 
 fn handle_connection(mut stream: TcpStream, state: &ServerState) -> io::Result<()> {
     let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
     let Some(req) = read_http_request(&mut stream)? else {
         return Ok(());
     };
@@ -585,10 +587,16 @@ pub fn parse_http_head(head: &str) -> std::result::Result<ParsedHead, String> {
             return Err(format!("malformed header: {line}"));
         };
         if name.trim().eq_ignore_ascii_case("content-length") {
+            const MAX_CONTENT_LENGTH: usize = 32 * 1024 * 1024;
             content_length = value
                 .trim()
                 .parse::<usize>()
                 .map_err(|_| "invalid Content-Length".to_string())?;
+            if content_length > MAX_CONTENT_LENGTH {
+                return Err(format!(
+                    "Content-Length {content_length} exceeds {MAX_CONTENT_LENGTH} byte limit"
+                ));
+            }
         }
     }
     Ok(ParsedHead {
@@ -984,8 +992,35 @@ pub fn parse_tool_calls(text: &str) -> (String, Vec<ParsedToolCall>) {
     let mut cursor = 0usize;
     let open_tag = "<tool_call>";
     let close_tag = "</tool_call>";
+    let think_open = "<think>";
+    let think_close = "</think>";
 
-    while let Some(rel_start) = text[cursor..].find(open_tag) {
+    while cursor < text.len() {
+        let rest = &text[cursor..];
+        let next_tool = rest.find(open_tag);
+        let next_think = rest.find(think_open);
+
+        // Preserve <think>...</think> blocks verbatim without parsing tool calls inside them.
+        if let Some(rel_think) = next_think {
+            if next_tool.map_or(true, |rel_tool| rel_think < rel_tool) {
+                let think_start = cursor + rel_think;
+                let think_body = think_start + think_open.len();
+                if let Some(rel_end) = text[think_body..].find(think_close) {
+                    let think_end = think_body + rel_end + think_close.len();
+                    cleaned.push_str(&text[cursor..think_end]);
+                    cursor = think_end;
+                } else {
+                    cleaned.push_str(&text[cursor..]);
+                    cursor = text.len();
+                }
+                continue;
+            }
+        }
+
+        let Some(rel_start) = next_tool else {
+            cleaned.push_str(rest);
+            break;
+        };
         let start = cursor + rel_start;
         cleaned.push_str(&text[cursor..start]);
         let content_start = start + open_tag.len();
@@ -994,19 +1029,13 @@ pub fn parse_tool_calls(text: &str) -> (String, Vec<ParsedToolCall>) {
             let raw = text[content_start..end].trim();
             if let Some(call) = parse_single_tool_call(raw, calls.len()) {
                 calls.push(call);
-            } else {
-                // If parsing fails, keep the raw block out of content but don't invent a call.
             }
             cursor = end + close_tag.len();
         } else {
             // No closing tag: leave remainder as-is (likely partial / malformed).
             cleaned.push_str(&text[start..]);
-            cursor = text.len();
             break;
         }
-    }
-    if cursor < text.len() {
-        cleaned.push_str(&text[cursor..]);
     }
 
     let cleaned = cleaned.trim().to_string();
@@ -1236,6 +1265,23 @@ fn handle_chat(stream: &mut TcpStream, req: &HttpRequest, state: &ServerState) -
     }
 }
 
+fn chat_stop_sequences(template: ChatTemplateKind, user_stops: &[String]) -> Vec<String> {
+    let defaults: &[&str] = match template {
+        ChatTemplateKind::ChatMl | ChatTemplateKind::ChatMlThinking => &["<|im_start|>", "<|im_end|>"],
+        ChatTemplateKind::Llama3 => &["<|eot_id|>", "<|start_header_id|>"],
+        ChatTemplateKind::Gemma => &["<end_of_turn>", "<start_of_turn>"],
+        ChatTemplateKind::DeepSeek | ChatTemplateKind::DeepSeekThinking => &["<｜User｜>"],
+        ChatTemplateKind::Mistral => &["[INST]"],
+    };
+    let mut stops = user_stops.to_vec();
+    for &seq in defaults {
+        if !stops.iter().any(|s| s == seq) {
+            stops.push(seq.to_string());
+        }
+    }
+    stops
+}
+
 fn handle_chat_complete(
     stream: &mut TcpStream,
     chat: &ChatRequest,
@@ -1247,8 +1293,9 @@ fn handle_chat_complete(
     let id = completion_id();
     let created = unix_now();
     let mut output = String::from(opening_prefix.unwrap_or(""));
-    let mut stop_filter = StopSequenceFilter::new(chat.stop.clone());
+    let mut stop_filter = StopSequenceFilter::new(chat_stop_sequences(state.chat_template, &chat.stop));
     let mut stopped = false;
+    let clamped_max_tokens = chat.max_tokens.clamp(0, 262_144);
     let report = {
         let mut engine = state
             .engine
@@ -1256,7 +1303,7 @@ fn handle_chat_complete(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         engine.generate_stream(
             prompt,
-            chat.max_tokens,
+            clamped_max_tokens,
             chat.temperature,
             chat.top_p,
             chat.top_k,
@@ -1435,12 +1482,12 @@ fn sse_tool_call_chunks(id: &str, created: u64, model: &str, tool_calls: &[Parse
 
 fn safe_content_flush_len(buf: &str) -> usize {
     const TAG: &str = "<tool_call>";
+    if let Some(pos) = buf.find(TAG) {
+        return pos;
+    }
     if let Some(pos) = buf.rfind('<') {
         let suffix = &buf[pos..];
         if !suffix.is_empty() && suffix.len() < TAG.len() && TAG.starts_with(suffix) {
-            return pos;
-        }
-        if suffix == TAG {
             return pos;
         }
     }
@@ -1465,14 +1512,15 @@ fn handle_chat_stream(
 
     if let Some(prefix) = opening_prefix {
         let open_chunk = sse_content_chunk(&id, created, &state.model_name, prefix);
-        let _ = write_sse_chunk(stream, &open_chunk);
+        write_sse_chunk(stream, &open_chunk)?;
     }
 
     let mut write_failed = false;
     let mut full_output = String::from(opening_prefix.unwrap_or(""));
     let mut pending = String::new();
-    let mut stop_filter = StopSequenceFilter::new(chat.stop.clone());
+    let mut stop_filter = StopSequenceFilter::new(chat_stop_sequences(state.chat_template, &chat.stop));
     let mut stopped = false;
+    let clamped_max_tokens = chat.max_tokens.clamp(0, 262_144);
 
     let report = {
         let mut engine = state
@@ -1481,7 +1529,7 @@ fn handle_chat_stream(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         engine.generate_stream(
             prompt,
-            chat.max_tokens,
+            clamped_max_tokens,
             chat.temperature,
             chat.top_p,
             chat.top_k,
@@ -2416,6 +2464,30 @@ mod tests {
         assert_eq!(sanitize_session_name("space name"), None);
         let long = "a".repeat(65);
         assert_eq!(sanitize_session_name(&long), None);
+    }
+
+    #[test]
+    fn safe_content_flush_len_holds_complete_tool_call() {
+        assert_eq!(safe_content_flush_len("hello <tool_call>\n{\"name\":\"x\"}"), 6);
+        assert_eq!(safe_content_flush_len("hello <tool_ca"), 6);
+        assert_eq!(safe_content_flush_len("hello world"), 11);
+    }
+
+    #[test]
+    fn parse_tool_calls_ignores_think_blocks() {
+        let input = "<think>example <tool_call>{\"name\":\"fake\",\"arguments\":{}}</tool_call></think>\n<tool_call>{\"name\":\"real\",\"arguments\":{\"a\":1}}</tool_call>\nDone.";
+        let (clean, calls) = parse_tool_calls(input);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "real");
+        assert!(clean.contains("example <tool_call>"));
+        assert!(clean.ends_with("Done."));
+    }
+
+    #[test]
+    fn parse_http_head_rejects_oversized_content_length() {
+        let head = "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 999999999\r\n";
+        let err = parse_http_head(head).unwrap_err();
+        assert!(err.contains("exceeds"));
     }
 }
 

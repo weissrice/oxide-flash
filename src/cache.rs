@@ -182,6 +182,10 @@ pub struct AlignedCacheEntry {
 /// directly. `O_DIRECT` reads land in the slot via [`AlignedBuf::as_mut_ptr`],
 /// and evicted LRU victims are moved into `free_pool` instead of being freed so
 /// subsequent misses reuse the same allocations without touching the allocator.
+/// Upper bound on retained free buffers: beyond this count, excess aligned
+/// buffers are dropped so their pages return to the OS instead of pinning RAM.
+pub const MAX_FREE_POOL: usize = 32;
+
 pub struct AlignedExpertCache {
     max_bytes: usize,
     used_bytes: usize,
@@ -240,7 +244,7 @@ impl AlignedExpertCache {
     pub fn remove_and_recycle(&mut self, key: &ExpertKey) -> bool {
         if let Some(removed) = self.entries.remove(key) {
             self.used_bytes -= removed.payload_len;
-            self.free_pool.push(removed.buf);
+            self.push_free(removed.buf);
             true
         } else {
             false
@@ -302,7 +306,15 @@ impl AlignedExpertCache {
     /// Return a buffer to the recycle pool (used for buffers that were never
     /// inserted, e.g. over-budget fallbacks).
     pub fn recycle(&mut self, buf: AlignedBuf) {
-        self.free_pool.push(buf);
+        self.push_free(buf);
+    }
+
+    /// Retain a buffer in the recycle pool up to [`MAX_FREE_POOL`]; excess
+    /// buffers are dropped here so `posix_memalign` pages return to the OS.
+    fn push_free(&mut self, buf: AlignedBuf) {
+        if self.free_pool.len() < MAX_FREE_POOL {
+            self.free_pool.push(buf);
+        }
     }
 
     /// Insert an owned, already-populated aligned buffer without copying.
@@ -338,7 +350,7 @@ impl AlignedExpertCache {
 
         if let Some(existing) = self.entries.remove(&key) {
             self.used_bytes -= existing.payload_len;
-            self.free_pool.push(existing.buf);
+            self.push_free(existing.buf);
         }
 
         while self.used_bytes + charged > self.max_bytes {
@@ -356,7 +368,7 @@ impl AlignedExpertCache {
                     if let Some(evicted) = self.entries.remove(&victim_key) {
                         self.used_bytes -= evicted.payload_len;
                         self.evictions += 1;
-                        self.free_pool.push(evicted.buf);
+                        self.push_free(evicted.buf);
                     }
                 }
                 None => return Some(buf),
@@ -578,6 +590,48 @@ mod tests {
         let back = cache.insert_aligned(ExpertKey { layer: 1, expert: 0 }, big, 4 * ALIGN);
         assert!(back.is_some());
         assert_eq!(cache.used_bytes(), 2 * ALIGN);
+        Ok(())
+    }
+
+    #[test]
+    fn protected_inserts_are_handed_back_without_dropping_experts() -> Result<()> {
+        let mut cache = AlignedExpertCache::new(2 * ALIGN);
+        let active = [
+            ExpertKey { layer: 0, expert: 1 },
+            ExpertKey { layer: 0, expert: 2 },
+        ];
+        for (i, key) in active.iter().enumerate() {
+            let mut buf = cache.checkout_slot(ALIGN)?;
+            buf.as_mut_slice()[0] = 0xA0 + i as u8;
+            assert!(cache
+                .insert_aligned_protecting(*key, buf, ALIGN, &active)
+                .is_none());
+        }
+
+        // The cache is full of protected experts: the incoming payload must be
+        // returned to the caller, not silently discarded.
+        let mut incoming = cache.checkout_slot(ALIGN)?;
+        incoming.as_mut_slice()[0] = 0xB0;
+        let extra = ExpertKey { layer: 0, expert: 3 };
+        let handed_back = cache
+            .insert_aligned_protecting(extra, incoming, ALIGN, &active)
+            .expect("cache-full protected insert must hand the buffer back");
+        assert_eq!(handed_back.as_slice()[0], 0xB0);
+        assert_eq!(cache.used_bytes(), 2 * ALIGN);
+        assert_eq!(cache.len(), 2);
+        for key in &active {
+            assert!(cache.contains(key), "protected expert {key:?} was evicted");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn free_pool_is_capped() -> Result<()> {
+        let mut cache = AlignedExpertCache::new(0);
+        for _ in 0..(MAX_FREE_POOL + 5) {
+            cache.recycle(AlignedBuf::new(ALIGN)?);
+        }
+        assert_eq!(cache.free_pool_len(), MAX_FREE_POOL);
         Ok(())
     }
 

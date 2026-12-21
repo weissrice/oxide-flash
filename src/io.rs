@@ -402,6 +402,10 @@ impl DirectUringReader {
 
         let mut total: u64 = 0;
         let mut reaped = 0usize;
+        // The first error is remembered but does not stop reaping: caller-owned
+        // buffers stay alive until every submitted CQE has been consumed, even
+        // if one read failed or returned short.
+        let mut first_error: Option<anyhow::Error> = None;
         while reaped < expected {
             {
                 let mut cq = self.ring.completion();
@@ -409,29 +413,38 @@ impl DirectUringReader {
                     match cq.next() {
                         Some(cqe) => {
                             let res = cqe.result();
-                            if res < 0 {
-                                return Err(std::io::Error::from_raw_os_error(-res))
-                                    .with_context(|| {
-                                        format!("io_uring direct read failed with errno {}", -res)
-                                    });
-                            }
                             let slot = cqe.user_data() as usize;
                             let want = self
                                 .pending_lens
                                 .get_mut(slot)
-                                .and_then(|entry| entry.take())
-                                .ok_or_else(|| {
-                                    anyhow!("unexpected direct-read CQE user_data {slot}")
-                                })?;
-                            if res as usize != want {
-                                bail!(
-                                    "short io_uring direct read: expected {} bytes, got {}",
-                                    want,
-                                    res
-                                );
+                                .and_then(|entry| entry.take());
+                            let result = if res < 0 {
+                                Err(anyhow::Error::new(std::io::Error::from_raw_os_error(-res))
+                                    .context(format!(
+                                        "io_uring direct read failed with errno {}",
+                                        -res
+                                    )))
+                            } else {
+                                match want {
+                                    Some(want) if res as usize == want => Ok(()),
+                                    Some(want) => Err(anyhow!(
+                                        "short io_uring direct read: expected {} bytes, got {}",
+                                        want,
+                                        res
+                                    )),
+                                    None => Err(anyhow!(
+                                        "unexpected direct-read CQE user_data {slot}"
+                                    )),
+                                }
+                            };
+                            if result.is_ok() {
+                                total += res as u64;
+                            } else if first_error.is_none() {
+                                first_error = Some(result.expect_err("error branch"));
                             }
-                            total += res as u64;
-                            self.pending -= 1;
+                            // Every CQE consumes exactly one pending read even
+                            // when its result is an error.
+                            self.pending = self.pending.saturating_sub(1);
                             reaped += 1;
                         }
                         None => break,
@@ -448,7 +461,10 @@ impl DirectUringReader {
         if self.pending == 0 {
             self.pending_lens.clear();
         }
-        Ok(total)
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(total),
+        }
     }
 
     pub fn read_slices(

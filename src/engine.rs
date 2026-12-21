@@ -149,6 +149,33 @@ extern "C" {
     fn oxide_engine_destroy(eng: *mut OxideEngine);
 }
 
+/// Owns the raw C++ engine pointer until `LoadedEngine` is fully constructed.
+/// Any `?` error between `oxide_engine_create` and the final `Ok` destroys the
+/// engine exactly once instead of leaking its VRAM/model allocations.
+struct EngineCreationGuard {
+    ptr: *mut OxideEngine,
+}
+
+impl EngineCreationGuard {
+    fn new(ptr: *mut OxideEngine) -> Self {
+        Self { ptr }
+    }
+
+    fn into_raw(self) -> *mut OxideEngine {
+        let ptr = self.ptr;
+        std::mem::forget(self);
+        ptr
+    }
+}
+
+impl Drop for EngineCreationGuard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { oxide_engine_destroy(self.ptr) };
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MoeStats {
     pub total_routes: u64,
@@ -1099,6 +1126,7 @@ impl LoadedEngine {
         if engine.is_null() {
             bail!("failed to initialize llama engine for {}", path.display());
         }
+        let engine_guard = EngineCreationGuard::new(engine);
         if params.prompt_lookup > 0 {
             unsafe {
                 oxide_engine_set_prompt_lookup(engine, params.prompt_lookup);
@@ -1133,7 +1161,7 @@ impl LoadedEngine {
                 )
             };
             if rc != 0 {
-                unsafe { oxide_engine_destroy(engine); }
+                drop(engine_guard);
                 match rc {
                     -2 => bail!(
                         "draft model vocab size does not match target model ({}): draft and target must share the same tokenizer family",
@@ -1173,24 +1201,40 @@ impl LoadedEngine {
                     let free_mb = free_bytes / (1024 * 1024);
                     let headroom_mb = if params.draft_model.is_some() {
                         let d = params.draft_max.clamp(1, 12) as usize;
-                        320 + 80 * (d + 1)
+                        512 + 80 * (d + 1)
                     } else if params.mtp_drafts > 0 {
                         512
                     } else {
-                        320
+                        512
                     };
-                    let auto_mb = free_mb.saturating_sub(headroom_mb);
-                    auto_mb
+                    free_mb.saturating_sub(headroom_mb)
                 }
             };
             if target_mb > 0 {
-                let slots = backend.init_vram(target_mb)?;
-                if params.vram_cache_mb == VramCacheBudget::Auto {
-                    let free_mb = crate::cuda_moe::cuda_free_vram_bytes() / (1024 * 1024);
-                    println!(
-                        "  auto VRAM cache: {} MiB ({} slots, {} MiB free remaining)",
-                        target_mb, slots, free_mb
-                    );
+                match backend.init_vram(target_mb) {
+                    Ok(slots) if slots >= 8 || params.vram_cache_mb != VramCacheBudget::Auto => {
+                        if params.vram_cache_mb == VramCacheBudget::Auto {
+                            let free_mb = crate::cuda_moe::cuda_free_vram_bytes() / (1024 * 1024);
+                            println!(
+                                "  auto VRAM cache: {} MiB ({} slots, {} MiB free remaining)",
+                                target_mb, slots, free_mb
+                            );
+                        }
+                    }
+                    Ok(_slots) => {
+                        eprintln!(
+                            "warning: auto VRAM budget of {} MiB yielded fewer than 8 slots; disabling VRAM expert cache (RAM + NVMe only)",
+                            target_mb
+                        );
+                        backend.vram = None;
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "warning: failed to initialize auto VRAM cache ({} MiB): {err:#}; disabling VRAM expert cache",
+                            target_mb
+                        );
+                        backend.vram = None;
+                    }
                 }
             }
             if let Some(ref prof_path) = params.prewarm_profile {
@@ -1205,6 +1249,7 @@ impl LoadedEngine {
             }
         }
 
+        let engine = engine_guard.into_raw();
         Ok(Self {
             engine,
             controller,

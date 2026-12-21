@@ -998,7 +998,10 @@ extern "C" int32_t oxide_engine_generate(OxideEngine * eng,
             if (max_tokens > 0 && emit_token(cur)) {
                 int32_t n_past = n_prompt;
                 std::vector<llama_token> decoded_tokens = tokens;
-                decoded_tokens.reserve(static_cast<size_t>(n_prompt + std::max<int32_t>(0, max_tokens)));
+                const size_t safe_reserve = std::min<size_t>(
+                static_cast<size_t>(n_prompt) + static_cast<size_t>(std::max<int32_t>(0, max_tokens)),
+                static_cast<size_t>(llama_n_ctx(eng->ctx)));
+            decoded_tokens.reserve(safe_reserve);
 
                 if (!oxide_draft_sync_prompt(eng, tokens, max_batch)) {
                     llama_batch_free(batch);
@@ -1261,7 +1264,10 @@ extern "C" int32_t oxide_engine_generate(OxideEngine * eng,
             }
         } else if (!use_mtp && eng->prompt_lookup_drafts <= 0) {
             std::vector<llama_token> decoded_tokens = tokens;
-            decoded_tokens.reserve(static_cast<size_t>(n_prompt + max_tokens));
+            const size_t safe_reserve = std::min<size_t>(
+                static_cast<size_t>(n_prompt) + static_cast<size_t>(std::max<int32_t>(0, max_tokens)),
+                static_cast<size_t>(llama_n_ctx(eng->ctx)));
+            decoded_tokens.reserve(safe_reserve);
             for (int32_t i = 0; i < max_tokens; ++i) {
                 if (!emit_token(cur)) {
                     break;
@@ -2055,7 +2061,10 @@ extern "C" int32_t oxide_engine_generate_sampled(OxideEngine * eng,
         };
 
         std::vector<llama_token> decoded_tokens = tokens;
-        decoded_tokens.reserve(static_cast<size_t>(n_prompt + std::max<int32_t>(0, max_tokens)));
+        const size_t safe_reserve = std::min<size_t>(
+            static_cast<size_t>(n_prompt) + static_cast<size_t>(std::max<int32_t>(0, max_tokens)),
+            static_cast<size_t>(llama_n_ctx(eng->ctx)));
+        decoded_tokens.reserve(safe_reserve);
 
         auto tg_start = std::chrono::steady_clock::now();
         const bool use_draft_model = eng->draft_ctx != nullptr && eng->draft_max > 0;
