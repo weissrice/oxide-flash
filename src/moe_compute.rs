@@ -2380,6 +2380,78 @@ pub struct OxfLiveMoeBackend {
     pub total_routed_slots: u64,
     pub prefetch_submitted: u64,
     routing_trace: Option<HashMap<u32, Vec<Vec<u16>>>>,
+    pub cpu_compute_time: Duration,
+    pub gpu_launch_host_time: Duration,
+    pub gpu_finish_wait_time: Duration,
+    pub vram_upload_time: Duration,
+    pub stage_acquire_wait_time: Duration,
+    pub vram_stage_fallbacks: u64,
+    pub prefetch_useful: u64,
+    pub prefetch_wasted: u64,
+    last_prefetch_keys: Option<(u32, Vec<ExpertKey>)>,
+    pub miss_batches: u64,
+    pub miss_requests: u64,
+    pub coalesceable_adjacent: u64,
+    pub coalesceable_within_64k: u64,
+}
+
+fn count_coalesceable_ranges(
+    ranges_iter: impl ExactSizeIterator<Item = (u64, u64)>,
+) -> (u64, u64) {
+    let total = ranges_iter.len();
+    if total < 2 {
+        return (0, 0);
+    }
+    let mut ranges: [(u64, u64); 64] = [(0, 0); 64];
+    let n = total.min(64);
+    for (i, (start, len)) in ranges_iter.take(n).enumerate() {
+        ranges[i] = (start, start.saturating_add(len));
+    }
+    for i in 1..n {
+        let key = ranges[i];
+        let mut j = i;
+        while j > 0 && ranges[j - 1].0 > key.0 {
+            ranges[j] = ranges[j - 1];
+            j -= 1;
+        }
+        ranges[j] = key;
+    }
+    let mut adjacent = 0u64;
+    let mut within_64k = 0u64;
+    for i in 1..n {
+        let prev = ranges[i - 1];
+        let next = ranges[i];
+        if next.0 < prev.1 {
+            continue;
+        }
+        if next.0 == prev.1 {
+            adjacent += 1;
+        } else if next.0 - prev.1 <= 65_536 {
+            within_64k += 1;
+        }
+    }
+    (adjacent, within_64k)
+}
+
+fn evaluate_prefetch_outcome(
+    last_prefetch_keys: &mut Option<(u32, Vec<ExpertKey>)>,
+    layer: u32,
+    active_keys: &[ExpertKey],
+) -> (u64, u64) {
+    let mut useful = 0u64;
+    let mut wasted = 0u64;
+    if let Some((pf_layer, pf_keys)) = last_prefetch_keys.take() {
+        if pf_layer == layer {
+            for key in pf_keys {
+                if active_keys.contains(&key) {
+                    useful += 1;
+                } else {
+                    wasted += 1;
+                }
+            }
+        }
+    }
+    (useful, wasted)
 }
 
 impl Drop for OxfLiveMoeBackend {
@@ -2516,6 +2588,19 @@ impl OxfLiveMoeBackend {
             total_routed_slots: 0,
             prefetch_submitted: 0,
             routing_trace: None,
+            cpu_compute_time: Duration::from_secs(0),
+            gpu_launch_host_time: Duration::from_secs(0),
+            gpu_finish_wait_time: Duration::from_secs(0),
+            vram_upload_time: Duration::from_secs(0),
+            stage_acquire_wait_time: Duration::from_secs(0),
+            vram_stage_fallbacks: 0,
+            prefetch_useful: 0,
+            prefetch_wasted: 0,
+            last_prefetch_keys: None,
+            miss_batches: 0,
+            miss_requests: 0,
+            coalesceable_adjacent: 0,
+            coalesceable_within_64k: 0,
         })
     }
 
@@ -2588,6 +2673,29 @@ impl OxfLiveMoeBackend {
                 vram.decay_hits();
             }
         }
+    }
+
+    fn record_miss_ranges(&mut self, ranges_iter: impl ExactSizeIterator<Item = (u64, u64)>) {
+        let total = ranges_iter.len();
+        if total == 0 {
+            return;
+        }
+        self.miss_batches += 1;
+        self.miss_requests += total as u64;
+        let (adj, within_64k) = count_coalesceable_ranges(ranges_iter);
+        self.coalesceable_adjacent += adj;
+        self.coalesceable_within_64k += within_64k;
+    }
+
+    fn record_miss_coalescing(&mut self, targets: &[DirectReadTarget]) {
+        self.record_miss_ranges(targets.iter().map(|t| (t.file_offset, t.read_len as u64)));
+    }
+
+    fn record_prefetch_outcome(&mut self, layer: u32, active_keys: &[ExpertKey]) {
+        let (useful, wasted) =
+            evaluate_prefetch_outcome(&mut self.last_prefetch_keys, layer, active_keys);
+        self.prefetch_useful += useful;
+        self.prefetch_wasted += wasted;
     }
 
     #[inline]
@@ -2723,6 +2831,7 @@ impl OxfLiveMoeBackend {
                     let precision = self.slot_precision(key, &geom)?;
                     let freq_idx = self.freq_index(key);
                     if let Some(ref mut vram) = self.vram {
+                        let up_t0 = Instant::now();
                         let _ = vram.upload_expert_with_precision(
                             key,
                             &buf.as_slice()[..payload_len],
@@ -2730,6 +2839,7 @@ impl OxfLiveMoeBackend {
                             &[],
                             3,
                         )?;
+                        self.vram_upload_time += up_t0.elapsed();
                         vram_loaded += 1;
                     }
                     if let Some(idx) = freq_idx {
@@ -2814,6 +2924,14 @@ impl OxfLiveMoeBackend {
         self.reader.direct_io
     }
 
+    pub fn read_fixed_sqes(&self) -> u64 {
+        self.reader.read_fixed_sqes()
+    }
+
+    pub fn read_normal_sqes(&self) -> u64 {
+        self.reader.read_normal_sqes()
+    }
+
     fn reap_inflight_prefetch(&mut self, protected: &[ExpertKey]) -> Result<()> {
         if let Some(pf) = self.inflight_prefetch.take() {
             let io_t0 = Instant::now();
@@ -2892,6 +3010,8 @@ impl OxfLiveMoeBackend {
             let submitted_at = Instant::now();
             let submitted = self.reader.submit_direct_reads(&targets)?;
             self.prefetch_submitted += submitted as u64;
+            let pf_keys: Vec<ExpertKey> = staged.iter().take(4).map(|(k, _, _)| *k).collect();
+            self.last_prefetch_keys = Some((next_layer, pf_keys));
             self.inflight_prefetch = Some(InflightPrefetch {
                 staged,
                 submitted,
@@ -3087,6 +3207,11 @@ impl OxfLiveMoeBackend {
 
         // Single batched io_uring O_DIRECT read for all unique NVMe misses across the batch.
         if !staged.is_empty() {
+            self.record_miss_ranges(
+                staged
+                    .iter()
+                    .map(|(_, _, _, file_offset, read_len)| (*file_offset, *read_len as u64)),
+            );
             let io_t0 = Instant::now();
             let mut offset = 0usize;
             while offset < staged.len() {
@@ -3181,6 +3306,7 @@ impl OxfLiveMoeBackend {
                             };
                         if let Some(slice) = self.cache.peek_slice(&key) {
                             if promote && slice.len() <= vram.slot_bytes() {
+                                let up_t0 = Instant::now();
                                 let slot = vram.upload_expert_with_precision(
                                     key,
                                     slice,
@@ -3188,6 +3314,7 @@ impl OxfLiveMoeBackend {
                                     &all_protected,
                                     freq,
                                 )?;
+                                self.vram_upload_time += up_t0.elapsed();
                                 self.cache.remove_and_recycle(&key);
                                 unique_keys.push(key);
                                 unique_slots.push(slot);
@@ -3238,6 +3365,7 @@ impl OxfLiveMoeBackend {
         if gpu_launched {
             let vram = self.vram.as_mut().unwrap();
             if is_uniform_native {
+                let t0 = Instant::now();
                 vram.launch_batched_async(
                     &unique_slots,
                     &unique_tok_masks,
@@ -3250,7 +3378,9 @@ impl OxfLiveMoeBackend {
                     gate_len,
                     up_len,
                 )?;
+                self.gpu_launch_host_time += t0.elapsed();
             } else {
+                let t0 = Instant::now();
                 vram.launch_batched_mixed_async(
                     &unique_slots,
                     &unique_tok_masks,
@@ -3262,6 +3392,7 @@ impl OxfLiveMoeBackend {
                     n_tokens,
                     &geom,
                 )?;
+                self.gpu_launch_host_time += t0.elapsed();
             }
         }
 
@@ -3271,15 +3402,19 @@ impl OxfLiveMoeBackend {
                 any_cpu = true;
                 let x_tok = &x[t * h..(t + 1) * h];
                 let out_tok = &mut out[t * h..(t + 1) * h];
+                let cpu_t0 = Instant::now();
                 self.pool.run(entries, &geom, x_tok, out_tok)?;
+                self.cpu_compute_time += cpu_t0.elapsed();
             }
         }
 
         if gpu_launched {
+            let finish_t0 = Instant::now();
             self.vram
                 .as_mut()
                 .unwrap()
                 .finish_batched(out, n_tokens, h, any_cpu)?;
+            self.gpu_finish_wait_time += finish_t0.elapsed();
         }
         self.compute_time += comp_t0.elapsed();
 
@@ -3315,6 +3450,10 @@ impl OxfLiveMoeBackend {
         let h = geom.hidden_dim;
         self.calls += 1;
         self.tokens_processed += n_tokens as u64;
+
+        if n_tokens != 1 {
+            self.last_prefetch_keys = None;
+        }
 
         if n_tokens > 1 && self.vram.is_some() {
             const MAX_BATCH_T: usize = 32;
@@ -3509,8 +3648,11 @@ impl OxfLiveMoeBackend {
                             None => true,
                             Some(min_vram_hits) => freq > min_vram_hits.saturating_add(1),
                         };
-                        if promote && read_len <= vram.slot_bytes() {
-                            if let Ok((stage_idx, stage_ptr, stage_cap)) = vram.acquire_stage() {
+                        if promote && read_len <= vram.stage_bytes() && payload_len <= vram.slot_bytes() {
+                            let acq_t0 = Instant::now();
+                            let acquired = vram.acquire_stage();
+                            self.stage_acquire_wait_time += acq_t0.elapsed();
+                            if let Ok((stage_idx, stage_ptr, stage_cap)) = acquired {
                                 if read_len <= stage_cap && !used_vram_stages[stage_idx] {
                                     used_vram_stages[stage_idx] = true;
                                     vram_staged.push((
@@ -3523,6 +3665,8 @@ impl OxfLiveMoeBackend {
                                         freq,
                                     ));
                                     continue;
+                                } else {
+                                    vram.release_stage(stage_idx);
                                 }
                             }
                         }
@@ -3541,6 +3685,10 @@ impl OxfLiveMoeBackend {
                         *w *= inv;
                     }
                 }
+            }
+
+            if n_tokens == 1 {
+                self.record_prefetch_outcome(layer, &active_keys);
             }
 
             if let Some(ref mut trace) = self.routing_trace {
@@ -3584,7 +3732,18 @@ impl OxfLiveMoeBackend {
                         fixed_buf_index: None,
                     });
                 }
-                let submitted = self.reader.submit_direct_reads(&targets)?;
+                self.record_miss_coalescing(&targets);
+                let submitted = match self.reader.submit_direct_reads(&targets) {
+                    Ok(n) => n,
+                    Err(err) => {
+                        if let Some(ref mut vram) = self.vram {
+                            for (_, stage_idx, _, _, _, _, _) in &vram_staged {
+                                vram.release_stage(*stage_idx);
+                            }
+                        }
+                        return Err(err);
+                    }
+                };
 
                 // Every `?` below must reap the submitted reads before it can
                 // return: otherwise NVMe DMA could still target buffers that
@@ -3643,6 +3802,7 @@ impl OxfLiveMoeBackend {
                                         && promote
                                         && slice.len() <= vram.slot_bytes()
                                     {
+                                        let up_t0 = Instant::now();
                                         let slot = vram.upload_expert_with_precision(
                                             key,
                                             slice,
@@ -3650,6 +3810,7 @@ impl OxfLiveMoeBackend {
                                             &active_keys,
                                             freq,
                                         )?;
+                                        self.vram_upload_time += up_t0.elapsed();
                                         self.cache.remove_and_recycle(&key);
                                         res_gpu_slots.push(slot);
                                         res_gpu_weights.push(w);
@@ -3677,6 +3838,7 @@ impl OxfLiveMoeBackend {
 
                         if !res_gpu_slots.is_empty() {
                             if is_uniform_native {
+                                let t0 = Instant::now();
                                 vram.launch_async(
                                     &res_gpu_slots,
                                     &res_gpu_weights,
@@ -3685,7 +3847,9 @@ impl OxfLiveMoeBackend {
                                     gate_len,
                                     up_len,
                                 )?;
+                                self.gpu_launch_host_time += t0.elapsed();
                             } else {
+                                let t0 = Instant::now();
                                 vram.launch_mixed_async(
                                     &res_gpu_slots,
                                     &res_gpu_weights,
@@ -3693,12 +3857,15 @@ impl OxfLiveMoeBackend {
                                     x_tok,
                                     &geom,
                                 )?;
+                                self.gpu_launch_host_time += t0.elapsed();
                             }
                             launched_res_gpu = true;
                         }
                         if !res_cpu_entries.is_empty() {
+                            let cpu_t0 = Instant::now();
                             self.pool
                                 .run(&res_cpu_entries, &geom, x_tok, out_tok)?;
+                            self.cpu_compute_time += cpu_t0.elapsed();
                             out_has_data = true;
                         }
                     } else {
@@ -3729,8 +3896,10 @@ impl OxfLiveMoeBackend {
                             }
                         }
                         if !res_cpu_entries.is_empty() {
+                            let cpu_t0 = Instant::now();
                             self.pool
                                 .run(&res_cpu_entries, &geom, x_tok, out_tok)?;
+                            self.cpu_compute_time += cpu_t0.elapsed();
                             out_has_data = true;
                         }
                     }
@@ -3741,13 +3910,28 @@ impl OxfLiveMoeBackend {
                     Ok(result) => result,
                     Err(err) => {
                         let _ = self.reader.wait_direct_reads(submitted);
+                        if let Some(ref mut vram) = self.vram {
+                            for (_, stage_idx, _, _, _, _, _) in &vram_staged {
+                                vram.release_stage(*stage_idx);
+                            }
+                        }
                         return Err(err);
                     }
                 };
 
                 // (c) Reap NVMe misses (overlaps with Phase 1 GPU if still running).
                 let wait_t0 = Instant::now();
-                let bytes = self.reader.wait_direct_reads(submitted)?;
+                let bytes = match self.reader.wait_direct_reads(submitted) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        if let Some(ref mut vram) = self.vram {
+                            for (_, stage_idx, _, _, _, _, _) in &vram_staged {
+                                vram.release_stage(*stage_idx);
+                            }
+                        }
+                        return Err(err);
+                    }
+                };
                 let wait_elapsed = wait_t0.elapsed();
                 let service_elapsed = io_submit_t0.elapsed();
                 self.io_time += wait_elapsed;
@@ -3759,33 +3943,48 @@ impl OxfLiveMoeBackend {
                 // (d) Finish Phase 1 GPU, commit misses, and launch prefetch.
                 let comp2_t0 = Instant::now();
                 if launched_res_gpu {
-                    self.vram.as_mut().unwrap().finish(out_tok, out_has_data)?;
+                    let finish_t0 = Instant::now();
+                    let finish_res = self.vram.as_mut().unwrap().finish(out_tok, out_has_data);
+                    self.gpu_finish_wait_time += finish_t0.elapsed();
+                    if let Err(err) = finish_res {
+                        if let Some(ref mut vram) = self.vram {
+                            for (_, stage_idx, _, _, _, _, _) in &vram_staged {
+                                vram.release_stage(*stage_idx);
+                            }
+                        }
+                        return Err(err);
+                    }
                     out_has_data = true;
                 }
 
                 for (key, stage_idx, stage_ptr, payload_len, _file_offset, read_len, freq) in
                     &vram_staged
                 {
-                    let committed = if let Some(ref mut vram) = self.vram {
+                    let mut committed = false;
+                    if let Some(ref mut vram) = self.vram {
                         let precision = cached_slot_precision(&self.oxf, &self.slot_precisions, *key, &geom)?;
-                        vram.commit_stage_upload_with_precision(
+                        let up_t0 = Instant::now();
+                        let res = vram.commit_stage_upload_with_precision(
                             *key,
                             *stage_idx,
                             *payload_len,
                             precision,
                             &active_keys,
                             *freq,
-                        )
-                        .is_ok()
-                    } else {
-                        false
-                    };
+                        );
+                        self.vram_upload_time += up_t0.elapsed();
+                        committed = res.is_ok();
+                    }
                     if !committed {
                         // Fallback: keep the read bytes in host cache if VRAM commit failed.
                         let mut buf = self.cache.checkout_slot(*read_len)?;
                         unsafe {
                             std::ptr::copy_nonoverlapping(*stage_ptr, buf.as_mut_ptr(), *read_len);
                         }
+                        if let Some(ref mut vram) = self.vram {
+                            vram.release_stage(*stage_idx);
+                        }
+                        self.vram_stage_fallbacks += 1;
                         let handed_back = if *payload_len <= self.cache_bytes {
                             self.cache.insert_aligned_protecting(
                                 *key,
@@ -3874,6 +4073,7 @@ impl OxfLiveMoeBackend {
                             };
                             if let Some(slice) = self.cache.peek_slice(&key) {
                                 if promote && slice.len() <= vram.slot_bytes() {
+                                    let up_t0 = Instant::now();
                                     let slot = vram.upload_expert_with_precision(
                                         key,
                                         slice,
@@ -3881,6 +4081,7 @@ impl OxfLiveMoeBackend {
                                         &active_keys,
                                         freq,
                                     )?;
+                                    self.vram_upload_time += up_t0.elapsed();
                                     self.cache.remove_and_recycle(&key);
                                     miss_gpu_slots.push(slot);
                                     miss_gpu_weights.push(w);
@@ -3909,6 +4110,7 @@ impl OxfLiveMoeBackend {
                     let launched_miss_gpu = !miss_gpu_slots.is_empty();
                     if launched_miss_gpu {
                         if is_uniform_native {
+                            let t0 = Instant::now();
                             vram.launch_async(
                                 &miss_gpu_slots,
                                 &miss_gpu_weights,
@@ -3917,7 +4119,9 @@ impl OxfLiveMoeBackend {
                                 gate_len,
                                 up_len,
                             )?;
+                            self.gpu_launch_host_time += t0.elapsed();
                         } else {
+                            let t0 = Instant::now();
                             vram.launch_mixed_async(
                                 &miss_gpu_slots,
                                 &miss_gpu_weights,
@@ -3925,15 +4129,20 @@ impl OxfLiveMoeBackend {
                                 x_tok,
                                 &geom,
                             )?;
+                            self.gpu_launch_host_time += t0.elapsed();
                         }
                     }
                     if !miss_cpu_entries.is_empty() {
+                        let cpu_t0 = Instant::now();
                         self.pool
                             .run(&miss_cpu_entries, &geom, x_tok, out_tok)?;
+                        self.cpu_compute_time += cpu_t0.elapsed();
                         out_has_data = true;
                     }
                     if launched_miss_gpu {
+                        let t0 = Instant::now();
                         vram.finish(out_tok, out_has_data)?;
+                        self.gpu_finish_wait_time += t0.elapsed();
                     }
                 } else {
                     let mut miss_cpu_entries: Vec<ExpertInput> =
@@ -3963,8 +4172,10 @@ impl OxfLiveMoeBackend {
                         }
                     }
                     if !miss_cpu_entries.is_empty() {
+                        let cpu_t0 = Instant::now();
                         self.pool
                             .run(&miss_cpu_entries, &geom, x_tok, out_tok)?;
+                        self.cpu_compute_time += cpu_t0.elapsed();
                     }
                 }
                 self.compute_time += comp2_t0.elapsed();
@@ -3991,36 +4202,60 @@ impl OxfLiveMoeBackend {
                         });
                     }
 
+                    self.record_miss_coalescing(&targets);
                     let mut offset = 0usize;
+                    let mut io_err: Option<anyhow::Error> = None;
                     while offset < targets.len() {
                         let end = (offset + RING_DEPTH as usize).min(targets.len());
-                        let submitted = self.reader.submit_direct_reads(&targets[offset..end])?;
-                        let bytes = self.reader.wait_direct_reads(submitted)?;
-                        self.bytes_read += bytes;
-                        self.sqes += submitted as u64;
+                        let submitted = match self.reader.submit_direct_reads(&targets[offset..end]) {
+                            Ok(n) => n,
+                            Err(err) => {
+                                io_err = Some(err);
+                                break;
+                            }
+                        };
+                        match self.reader.wait_direct_reads(submitted) {
+                            Ok(bytes) => {
+                                self.bytes_read += bytes;
+                                self.sqes += submitted as u64;
+                            }
+                            Err(err) => {
+                                io_err = Some(err);
+                                break;
+                            }
+                        }
                         offset = end;
                     }
                     let io_elapsed = io_t0.elapsed();
                     self.io_time += io_elapsed;
                     self.io_service_time += io_elapsed;
+                    if let Some(err) = io_err {
+                        if let Some(ref mut vram) = self.vram {
+                            for (_, stage_idx, _, _, _, _, _) in &vram_staged {
+                                vram.release_stage(*stage_idx);
+                            }
+                        }
+                        return Err(err);
+                    }
 
                     for (key, stage_idx, stage_ptr, payload_len, _file_offset, read_len, freq) in
                         &vram_staged
                     {
-                        let committed = if let Some(ref mut vram) = self.vram {
+                        let mut committed = false;
+                        if let Some(ref mut vram) = self.vram {
                             let precision = cached_slot_precision(&self.oxf, &self.slot_precisions, *key, &geom)?;
-                            vram.commit_stage_upload_with_precision(
+                            let up_t0 = Instant::now();
+                            let res = vram.commit_stage_upload_with_precision(
                                 *key,
                                 *stage_idx,
                                 *payload_len,
                                 precision,
                                 &active_keys,
                                 *freq,
-                            )
-                            .is_ok()
-                        } else {
-                            false
-                        };
+                            );
+                            self.vram_upload_time += up_t0.elapsed();
+                            committed = res.is_ok();
+                        }
                         if !committed {
                             // Fallback: keep the read bytes in host cache if VRAM commit failed.
                             let mut buf = self.cache.checkout_slot(*read_len)?;
@@ -4031,6 +4266,10 @@ impl OxfLiveMoeBackend {
                                     *read_len,
                                 );
                             }
+                            if let Some(ref mut vram) = self.vram {
+                                vram.release_stage(*stage_idx);
+                            }
+                            self.vram_stage_fallbacks += 1;
                             if *payload_len <= self.cache_bytes {
                                 self.cache.insert_aligned_protecting(
                                     *key,
@@ -4113,6 +4352,7 @@ impl OxfLiveMoeBackend {
                             };
                             if let Some(slice) = self.cache.peek_slice(&key) {
                                 if promote && slice.len() <= vram.slot_bytes() {
+                                    let up_t0 = Instant::now();
                                     let slot = vram.upload_expert_with_precision(
                                         key,
                                         slice,
@@ -4120,6 +4360,7 @@ impl OxfLiveMoeBackend {
                                         &active_keys,
                                         freq,
                                     )?;
+                                    self.vram_upload_time += up_t0.elapsed();
                                     // Exclusive 2-tier cache: now that `key` lives in Tier-1 VRAM,
                                     // free its duplicate copy from Tier-2 RAM so RAM holds ~400
                                     // additional UNIQUE warm experts (960 MiB effective cache!).
@@ -4152,6 +4393,7 @@ impl OxfLiveMoeBackend {
                     let launched_gpu = !gpu_slots.is_empty();
                     if launched_gpu {
                         if is_uniform_native {
+                            let t0 = Instant::now();
                             vram.launch_async(
                                 &gpu_slots,
                                 &gpu_weights,
@@ -4160,7 +4402,9 @@ impl OxfLiveMoeBackend {
                                 gate_len,
                                 up_len,
                             )?;
+                            self.gpu_launch_host_time += t0.elapsed();
                         } else {
+                            let t0 = Instant::now();
                             vram.launch_mixed_async(
                                 &gpu_slots,
                                 &gpu_weights,
@@ -4168,15 +4412,20 @@ impl OxfLiveMoeBackend {
                                 x_tok,
                                 &geom,
                             )?;
+                            self.gpu_launch_host_time += t0.elapsed();
                         }
                     }
                     // ...while GPU computes VRAM experts, run CPU experts in parallel!
                     if !cpu_entries.is_empty() {
+                        let cpu_t0 = Instant::now();
                         self.pool.run(&cpu_entries, &geom, x_tok, out_tok)?;
+                        self.cpu_compute_time += cpu_t0.elapsed();
                     }
                     // Join GPU stream and accumulate GPU output into out_tok!
                     if launched_gpu {
+                        let t0 = Instant::now();
                         vram.finish(out_tok, !cpu_entries.is_empty())?;
+                        self.gpu_finish_wait_time += t0.elapsed();
                     }
                 } else {
                     let mut entries: Vec<ExpertInput> = Vec::with_capacity(active_keys.len());
@@ -4201,7 +4450,9 @@ impl OxfLiveMoeBackend {
                             });
                         }
                     }
+                    let cpu_t0 = Instant::now();
                     self.pool.run(&entries, &geom, x_tok, out_tok)?;
+                    self.cpu_compute_time += cpu_t0.elapsed();
                 }
                 self.compute_time += comp_t0.elapsed();
             }
@@ -4664,5 +4915,52 @@ mod m15_tests {
             "unsupported gate ttype 99 must be rejected"
         );
         Ok(())
+    }
+
+    #[test]
+    fn coalescing_and_prefetch_telemetry_counters() {
+        // Unsorted miss ranges:
+        // [0..4096], [4096..8192] (exact adjacent),
+        // [16384..20480] (gap 8192 <= 64KiB),
+        // [200000..204096] (distant > 64KiB)
+        let ranges = [
+            (200_000u64, 4096u64),
+            (4096u64, 4096u64),
+            (16_384u64, 4096u64),
+            (0u64, 4096u64),
+        ];
+        let (adj, within_64k) = count_coalesceable_ranges(ranges.into_iter());
+        assert_eq!(adj, 1);
+        assert_eq!(within_64k, 1);
+
+        // Overlapping ranges are ignored (not counted as adjacent or within 64KiB).
+        let overlapping = [(0u64, 8192u64), (4096u64, 4096u64)];
+        assert_eq!(count_coalesceable_ranges(overlapping.into_iter()), (0, 0));
+
+        // Prefetch outcome: matching layer counts useful & wasted.
+        let mut last_pf = Some((
+            0u32,
+            vec![
+                ExpertKey { layer: 0, expert: 1 },
+                ExpertKey { layer: 0, expert: 3 },
+            ],
+        ));
+        let (useful, wasted) = evaluate_prefetch_outcome(
+            &mut last_pf,
+            0,
+            &[
+                ExpertKey { layer: 0, expert: 1 },
+                ExpertKey { layer: 0, expert: 2 },
+            ],
+        );
+        assert_eq!((useful, wasted), (1, 1));
+        assert!(last_pf.is_none());
+
+        // Layer mismatch clears without miscounting.
+        let mut last_pf = Some((1u32, vec![ExpertKey { layer: 1, expert: 0 }]));
+        let (useful2, wasted2) =
+            evaluate_prefetch_outcome(&mut last_pf, 2, &[ExpertKey { layer: 2, expert: 0 }]);
+        assert_eq!((useful2, wasted2), (0, 0));
+        assert!(last_pf.is_none());
     }
 }

@@ -552,6 +552,18 @@ extern "C" fn on_piece_cb(_ud: *mut c_void, ptr: *const c_char, len: i32) {
 
 /// Build a regex matching the routed-expert tensors of the last `cpu_layers`
 /// transformer blocks (`blk.(L1|L2|...).ffn_.*_exps.`).
+fn gather_selected_weights(ids: &[i32], probs_tok: &[f32], out: &mut Vec<f32>) {
+    out.clear();
+    for &id in ids {
+        let w = if id >= 0 {
+            probs_tok.get(id as usize).copied().unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        out.push(w);
+    }
+}
+
 extern "C" fn on_external_moe_cb(
     layer: i32,
     x: *const f32,
@@ -583,18 +595,21 @@ extern "C" fn on_external_moe_cb(
     let k = n_used as usize;
     let nt = n_tokens as usize;
     let n_expert = backend.oxf.header.expert_count as usize;
+    if n_expert == 0 {
+        return;
+    }
     let beta = ctrl.beta;
     let x_slice = unsafe { std::slice::from_raw_parts(x, h * nt) };
     let ids_slice = unsafe { std::slice::from_raw_parts(topk_ids, k * nt) };
     let probs_slice = unsafe { std::slice::from_raw_parts(weights, n_expert * nt) };
     let out_slice = unsafe { std::slice::from_raw_parts_mut(out, h * nt) };
     if ctrl.profile {
+        let mut selected_weights: Vec<f32> = Vec::with_capacity(k);
         for t in 0..nt {
-            ctrl.profiler.record_weighted(
-                layer as u32,
-                &ids_slice[t * k..(t + 1) * k],
-                &probs_slice[t * k..(t + 1) * k],
-            );
+            let ids_tok = &ids_slice[t * k..(t + 1) * k];
+            let probs_tok = &probs_slice[t * n_expert..(t + 1) * n_expert];
+            gather_selected_weights(ids_tok, probs_tok, &mut selected_weights);
+            ctrl.profiler.record_weighted(layer as u32, ids_tok, &selected_weights);
         }
     }
     match backend.forward_layer(
@@ -1729,6 +1744,39 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
             oxf.compute_time.as_secs_f64() * 1000.0,
             oxf.calls
         );
+        let rf_sqes = oxf.read_fixed_sqes();
+        let total_reader_sqes = rf_sqes + oxf.read_normal_sqes();
+        println!(
+            "  .oxf breakdown (host): CPU pool {:.1} ms | GPU launch {:.1} ms | GPU finish wait {:.1} ms | VRAM upload {:.1} ms | stage acquire {:.1} ms | ReadFixed {} / {} SQEs (fallbacks {})",
+            oxf.cpu_compute_time.as_secs_f64() * 1000.0,
+            oxf.gpu_launch_host_time.as_secs_f64() * 1000.0,
+            oxf.gpu_finish_wait_time.as_secs_f64() * 1000.0,
+            oxf.vram_upload_time.as_secs_f64() * 1000.0,
+            oxf.stage_acquire_wait_time.as_secs_f64() * 1000.0,
+            rf_sqes,
+            total_reader_sqes,
+            oxf.vram_stage_fallbacks
+        );
+        let pf_eval = oxf.prefetch_useful + oxf.prefetch_wasted;
+        let pf_pct = if pf_eval > 0 {
+            oxf.prefetch_useful as f64 * 100.0 / pf_eval as f64
+        } else {
+            0.0
+        };
+        let total_wall_ms = gen_stats.pp_ms + gen_stats.tg_ms;
+        let moe_wall_ms = (oxf.io_time + oxf.compute_time).as_secs_f64() * 1000.0;
+        let est_non_moe_ms = (total_wall_ms - moe_wall_ms).max(0.0);
+        println!(
+            "  .oxf prefetch & layout: prefetch {:.1}% useful ({} / {}) | coalescing: {} exact-adj, {} <=64KiB of {} miss reads ({} batches) | est. non-MoE: ~{:.1} ms",
+            pf_pct,
+            oxf.prefetch_useful,
+            pf_eval,
+            oxf.coalesceable_adjacent,
+            oxf.coalesceable_within_64k,
+            oxf.miss_requests,
+            oxf.miss_batches,
+            est_non_moe_ms
+        );
         if let Some(ref vram) = oxf.vram {
             let v_tot = vram.vram_hits + vram.vram_misses;
             let v_hit_pct = if v_tot > 0 {
@@ -1736,8 +1784,14 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
             } else {
                 0.0
             };
+            let (payload_b, cap_b) = vram.payload_utilization();
+            let util_pct = if cap_b > 0 {
+                payload_b as f64 * 100.0 / cap_b as f64
+            } else {
+                0.0
+            };
             println!(
-                "  Tier-1 VRAM cache: {:.1}% hit ({} hits, {} misses), {} uploads ({:.1} MiB PCIe), {} evictions, {} slots ({:.1} MiB)",
+                "  Tier-1 VRAM cache: {:.1}% hit ({} hits, {} misses), {} uploads ({:.1} MiB PCIe), {} evictions, {} slots ({:.1} MiB), payload util {:.1}% ({:.1} / {:.1} MiB)",
                 v_hit_pct,
                 vram.vram_hits,
                 vram.vram_misses,
@@ -1745,7 +1799,10 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
                 vram.vram_bytes_uploaded as f64 / MIB,
                 vram.vram_evictions,
                 vram.num_slots(),
-                vram.allocated_mib()
+                vram.allocated_mib(),
+                util_pct,
+                payload_b as f64 / MIB,
+                cap_b as f64 / MIB
             );
         }
         if oxf.drop_miss_weight > 0.0 {
@@ -1964,5 +2021,49 @@ mod tests {
             )
         };
         assert_eq!(n0, 0);
+    }
+
+    #[test]
+    fn gather_selected_weights_fixes_multitoken_profiler_stride_and_invalid_ids() {
+        let n_expert = 16usize;
+        let k = 3usize;
+        let nt = 2usize;
+
+        // Distinct probabilities for low IDs (0..6) vs high selected IDs (10..15).
+        let mut probs = vec![0.01f32; n_expert * nt];
+        // Token 0: selected [12, 15, -1] with weights [0.6, 0.2, invalid]
+        probs[0 * n_expert + 0] = 0.99; // trap if k-strided
+        probs[0 * n_expert + 1] = 0.01;
+        probs[0 * n_expert + 12] = 0.6;
+        probs[0 * n_expert + 15] = 0.2;
+
+        // Token 1: selected [10, 14, 999] with weights [0.1, 0.3, out-of-range]
+        probs[1 * n_expert + 3] = 0.88; // trap if k-strided
+        probs[1 * n_expert + 10] = 0.1;
+        probs[1 * n_expert + 14] = 0.3;
+
+        let ids: Vec<i32> = vec![12, 15, -1, 10, 14, 999];
+        let mut profiler = crate::profile::CoActivationProfiler::new();
+        let mut selected = Vec::with_capacity(k);
+        for t in 0..nt {
+            let ids_tok = &ids[t * k..(t + 1) * k];
+            let probs_tok = &probs[t * n_expert..(t + 1) * n_expert];
+            gather_selected_weights(ids_tok, probs_tok, &mut selected);
+            profiler.record_weighted(5, ids_tok, &selected);
+        }
+
+        // Token 0 normalized mass: 12 -> 0.6/0.8 = 0.75, 15 -> 0.2/0.8 = 0.25
+        // Token 1 normalized mass: 10 -> 0.1/0.4 = 0.25, 14 -> 0.3/0.4 = 0.75
+        assert!((profiler.expert_router_mass(5, 12) - 0.75).abs() < 1e-6);
+        assert!((profiler.expert_router_mass(5, 15) - 0.25).abs() < 1e-6);
+        assert!((profiler.expert_router_mass(5, 10) - 0.25).abs() < 1e-6);
+        assert!((profiler.expert_router_mass(5, 14) - 0.75).abs() < 1e-6);
+        // Low trap experts must have zero mass, and out-of-range ID 999 must have zero mass.
+        assert_eq!(profiler.expert_router_mass(5, 0), 0.0);
+        assert_eq!(profiler.expert_router_mass(5, 3), 0.0);
+        assert_eq!(profiler.expert_router_mass(5, 999), 0.0);
+        // Hot-expert ranking by router mass puts 12 and 14 ahead of 10 and 15.
+        assert!(profiler.expert_router_mass(5, 12) > profiler.expert_router_mass(5, 15));
+        assert!(profiler.expert_router_mass(5, 14) > profiler.expert_router_mass(5, 10));
     }
 }

@@ -46,6 +46,8 @@ extern "C" {
         out_ptr: *mut *mut u8,
     ) -> bool;
 
+    fn oxide_cuda_moe_release_stage(ctx: *mut c_void, stage_idx: i32);
+
     fn oxide_cuda_moe_commit_stage_upload(
         ctx: *mut c_void,
         slot_idx: usize,
@@ -192,6 +194,7 @@ pub struct VramExpertPool {
     ctx: *mut c_void,
     num_slots: usize,
     slot_bytes: usize,
+    stage_bytes: usize,
     tick: u64,
     entries: HashMap<ExpertKey, VramEntry>,
     free_slots: Vec<u32>,
@@ -220,6 +223,10 @@ impl VramExpertPool {
         max_inter: usize,
     ) -> Result<Self> {
         let aligned_slot = (max_expert_bytes + 255) & !255;
+        let aligned_stage = max_expert_bytes
+            .checked_add(4095)
+            .map(|v| v & !4095)
+            .ok_or_else(|| anyhow!("max_expert_bytes overflow while aligning staging buffer"))?;
         let budget_bytes = vram_budget_mb.saturating_mul(1024 * 1024);
         let num_slots = budget_bytes / aligned_slot.max(1);
         if num_slots < 8 {
@@ -251,6 +258,7 @@ impl VramExpertPool {
             ctx,
             num_slots,
             slot_bytes: aligned_slot,
+            stage_bytes: aligned_stage,
             tick: 0,
             entries: HashMap::with_capacity(num_slots),
             slot_precisions: vec![None; num_slots],
@@ -275,6 +283,36 @@ impl VramExpertPool {
     /// Maximum expert blob size (bytes) that fits in one VRAM slot.
     pub fn slot_bytes(&self) -> usize {
         self.slot_bytes
+    }
+
+    /// Maximum 4 KiB-aligned staging size (bytes) for direct NVMe reads into pinned host memory.
+    pub fn stage_bytes(&self) -> usize {
+        self.stage_bytes
+    }
+
+    pub fn release_stage(&mut self, stage_idx: usize) {
+        if stage_idx > 1 {
+            return;
+        }
+        unsafe { oxide_cuda_moe_release_stage(self.ctx, stage_idx as i32) };
+    }
+
+    /// Returns (payload_bytes_sum, slot_capacity_bytes_sum) for resident entries.
+    pub fn payload_utilization(&self) -> (u64, u64) {
+        let mut payload: u64 = 0;
+        for entry in self.entries.values() {
+            let slot = entry.slot as usize;
+            let p = self
+                .slot_precisions
+                .get(slot)
+                .copied()
+                .flatten()
+                .map(|sp| sp.payload_len() as u64)
+                .unwrap_or(self.slot_bytes as u64);
+            payload += p;
+        }
+        let cap = (self.entries.len() as u64) * (self.slot_bytes as u64);
+        (payload, cap)
     }
 
     pub fn allocated_mib(&self) -> f64 {
@@ -465,15 +503,15 @@ impl VramExpertPool {
 
     /// Acquire the next pinned staging buffer for a direct NVMe read.
     /// Waits for any in-flight DMA that previously used this buffer.
-    /// Returns (stage_idx, ptr, capacity_bytes).
+    /// Returns (stage_idx, ptr, stage_capacity_bytes).
     pub fn acquire_stage(&mut self) -> Result<(usize, *mut u8, usize)> {
         let mut idx: i32 = 0;
         let mut ptr: *mut u8 = std::ptr::null_mut();
         let ok = unsafe { oxide_cuda_moe_acquire_stage(self.ctx, &mut idx, &mut ptr) };
-        if !ok || ptr.is_null() || idx < 0 {
+        if !ok || ptr.is_null() || idx < 0 || idx > 1 {
             bail!("oxide_cuda_moe_acquire_stage failed");
         }
-        Ok((idx as usize, ptr, self.slot_bytes))
+        Ok((idx as usize, ptr, self.stage_bytes))
     }
 
     /// Commit a staging buffer (filled by the caller, e.g. via io_uring read)
@@ -513,6 +551,7 @@ impl VramExpertPool {
         initial_hits: u16,
     ) -> Result<u32> {
         if bytes > self.slot_bytes {
+            self.release_stage(stage_idx);
             bail!("stage upload size {bytes} exceeds slot capacity {}", self.slot_bytes);
         }
 
@@ -521,6 +560,7 @@ impl VramExpertPool {
             entry.last_used = self.tick;
             let slot = entry.slot;
             self.slot_precisions[slot as usize] = precision;
+            self.release_stage(stage_idx);
             return Ok(slot);
         }
 
@@ -532,12 +572,19 @@ impl VramExpertPool {
                 .iter()
                 .filter(|(k, _)| !protected.contains(k))
                 .min_by_key(|(k, e)| (e.hits, e.last_used, k.layer, k.expert))
-                .map(|(k, _)| *k)
-                .ok_or_else(|| anyhow!("no evictable VRAM slot available"))?;
-            let evicted = self.entries.remove(&victim).expect("victim existed");
-            self.slot_precisions[evicted.slot as usize] = None;
-            self.vram_evictions += 1;
-            evicted.slot
+                .map(|(k, _)| *k);
+            match victim {
+                Some(victim) => {
+                    let evicted = self.entries.remove(&victim).expect("victim existed");
+                    self.slot_precisions[evicted.slot as usize] = None;
+                    self.vram_evictions += 1;
+                    evicted.slot
+                }
+                None => {
+                    self.release_stage(stage_idx);
+                    bail!("no evictable VRAM slot available");
+                }
+            }
         };
 
         let ok = unsafe {
@@ -545,6 +592,8 @@ impl VramExpertPool {
         };
         if !ok {
             self.free_slots.push(slot);
+            // C++ commit clears stage_in_use on failure; release is idempotent.
+            self.release_stage(stage_idx);
             bail!("oxide_cuda_moe_commit_stage_upload failed for slot {slot}");
         }
 
@@ -1784,6 +1833,126 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn cuda_staging_ring_4k_alignment_ownership_and_payload_utilization() -> Result<()> {
+        let hidden = 256usize;
+        let inter = 256usize;
+        let geom = MoeGeometry {
+            hidden_dim: hidden,
+            inter_dim: inter,
+            gate_ttype: TTYPE_IQ4_XS,
+            up_ttype: TTYPE_IQ4_XS,
+            down_ttype: TTYPE_IQ4_XS,
+        };
+        // Non-4K-multiple expert size: 3 * 256 * 136 = 104,448 bytes (104448 % 4096 = 2048 != 0)
+        // -> slot_bytes = 104,448 (256-aligned), stage_bytes = 106,496 (4096-aligned).
+        let native_prec = SlotPrecision::from_uniform(&geom)?;
+        let max_len = native_prec.payload_len();
+        assert_ne!(max_len % 4096, 0, "fixture must be non-4K-multiple");
+
+        let mut pool = VramExpertPool::new(16, max_len, hidden, inter)?;
+        assert_eq!(pool.slot_bytes() % 256, 0);
+        assert_eq!(pool.stage_bytes() % 4096, 0);
+        assert!(pool.stage_bytes() > pool.slot_bytes());
+
+        // 1. Two consecutive acquire_stage calls yield distinct 4K-aligned buffers (0 and 1).
+        let (idx0, ptr0, cap0) = pool.acquire_stage()?;
+        let (idx1, ptr1, cap1) = pool.acquire_stage()?;
+        assert_ne!(idx0, idx1);
+        assert_eq!(cap0, pool.stage_bytes());
+        assert_eq!(cap1, pool.stage_bytes());
+        assert_eq!((ptr0 as usize) % 4096, 0);
+        assert_eq!((ptr1 as usize) % 4096, 0);
+
+        // 2. Third acquire_stage and upload_expert both fail cleanly while both stages are in use.
+        assert!(pool.acquire_stage().is_err());
+        let dummy = vec![0u8; max_len];
+        let k_blocked = ExpertKey { layer: 1, expert: 99 };
+        assert!(pool
+            .upload_expert_with_precision(k_blocked, &dummy, native_prec, &[], 1)
+            .is_err());
+
+        // 3. release_stage reclaims idx0 without committing, allowing acquire_stage & upload_expert.
+        pool.release_stage(idx0);
+        let (re_idx, _, _) = pool.acquire_stage()?;
+        assert_eq!(re_idx, idx0);
+        pool.release_stage(re_idx);
+        let _ = pool.upload_expert_with_precision(k_blocked, &dummy, native_prec, &[], 1)?;
+
+        // 4. Over-capacity commit is rejected and releases idx1.
+        let k_over = ExpertKey { layer: 1, expert: 100 };
+        assert!(pool
+            .commit_stage_upload_with_precision(k_over, idx1, pool.slot_bytes() + 1, native_prec, &[], 1)
+            .is_err());
+
+        // 5. Commit two real mixed-precision experts via stages 0 and 1 and verify GPU parity + payload_utilization.
+        let (precisions, blobs) = mixed_test_experts(hidden, inter)?;
+        // precisions[0] is native IQ4_XS; find a smaller compressed precision (e.g. Q2_K / IQ2_S).
+        let small_idx = precisions
+            .iter()
+            .position(|p| p.payload_len() < max_len)
+            .expect("mixed_test_experts must include a compressed precision");
+
+        let (s0, p0, _) = pool.acquire_stage()?;
+        let (s1, p1, _) = pool.acquire_stage()?;
+        assert_ne!(s0, s1);
+        unsafe {
+            std::ptr::copy_nonoverlapping(blobs[0].as_ptr(), p0, blobs[0].len());
+            std::ptr::copy_nonoverlapping(blobs[small_idx].as_ptr(), p1, blobs[small_idx].len());
+        }
+        let k0 = ExpertKey { layer: 2, expert: 0 };
+        let k1 = ExpertKey { layer: 2, expert: 1 };
+        let slot0 = pool.commit_stage_upload_with_precision(k0, s0, blobs[0].len(), precisions[0], &[], 1)?;
+        let slot1 = pool.commit_stage_upload_with_precision(k1, s1, blobs[small_idx].len(), precisions[small_idx], &[], 1)?;
+
+        // Duplicate-key early Ok path must release the stage cleanly.
+        let (s_dup, _, _) = pool.acquire_stage()?;
+        let slot0_dup = pool.commit_stage_upload_with_precision(k0, s_dup, blobs[0].len(), precisions[0], &[], 1)?;
+        assert_eq!(slot0_dup, slot0);
+        // Both stages must be free again now.
+        let (a0, _, _) = pool.acquire_stage()?;
+        let (a1, _, _) = pool.acquire_stage()?;
+        pool.release_stage(a0);
+        pool.release_stage(a1);
+
+        // Verify GPU math matches CPU reference on the committed mixed-precision experts.
+        let x: Vec<f32> = (0..hidden).map(|i| ((i % 13) as f32 - 6.0) * 0.05).collect();
+        let weights = [0.6f32, 0.4f32];
+        let mut cpu_out = vec![0.0f32; hidden];
+        forward_expert_with_precision(&blobs[0], &geom, &precisions[0], &x, weights[0], &mut cpu_out)?;
+        forward_expert_with_precision(&blobs[small_idx], &geom, &precisions[small_idx], &x, weights[1], &mut cpu_out)?;
+
+        let mut gpu_out = vec![0.0f32; hidden];
+        pool.forward_layer_mixed(
+            &[slot0, slot1],
+            &weights,
+            &[precisions[0], precisions[small_idx]],
+            &x,
+            &mut gpu_out,
+            &geom,
+        )?;
+        let max_diff = cpu_out
+            .iter()
+            .zip(gpu_out.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_mag = cpu_out
+            .iter()
+            .map(|v| v.abs())
+            .fold(0.0f32, f32::max)
+            .max(1e-3);
+        assert!(
+            max_diff / max_mag < 4e-2,
+            "staged upload GPU/CPU mismatch: max_diff={max_diff}, max_mag={max_mag}"
+        );
+
+        // Verify payload_utilization reflects mixed-precision Q2_K savings (< 100%).
+        let (payload_b, cap_b) = pool.payload_utilization();
+        assert_eq!(cap_b, 3 * pool.slot_bytes() as u64);
+        assert!(payload_b < cap_b, "expected mixed Q2_K payload {payload_b} < capacity {cap_b}");
+        Ok(())
+    }
 }
 
 #[cfg(not(oxide_cuda))]
@@ -1825,6 +1994,16 @@ impl VramExpertPool {
     /// Maximum expert blob size (bytes) that fits in one VRAM slot.
     pub fn slot_bytes(&self) -> usize {
         0
+    }
+
+    pub fn stage_bytes(&self) -> usize {
+        0
+    }
+
+    pub fn release_stage(&mut self, _stage_idx: usize) {}
+
+    pub fn payload_utilization(&self) -> (u64, u64) {
+        (0, 0)
     }
 
     pub fn allocated_mib(&self) -> f64 {

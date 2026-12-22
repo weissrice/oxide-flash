@@ -134,6 +134,8 @@ pub struct DirectUringReader {
     pub direct_io: bool,
     fixed_buffers_registered: bool,
     fixed_buf_lens: Vec<usize>,
+    read_fixed_sqes: u64,
+    read_normal_sqes: u64,
 }
 
 #[cfg(target_os = "linux")]
@@ -174,6 +176,8 @@ impl DirectUringReader {
             direct_io,
             fixed_buffers_registered: false,
             fixed_buf_lens: Vec::new(),
+            read_fixed_sqes: 0,
+            read_normal_sqes: 0,
         })
     }
 
@@ -193,7 +197,7 @@ impl DirectUringReader {
         let mut iovecs: Vec<libc::iovec> = Vec::with_capacity(bufs.len());
         let mut lens: Vec<usize> = Vec::with_capacity(bufs.len());
         for &(ptr, len) in bufs {
-            if ptr.is_null() || len == 0 {
+            if ptr.is_null() || len == 0 || (ptr as usize) % ALIGN != 0 || len % ALIGN != 0 {
                 return false;
             }
             iovecs.push(libc::iovec {
@@ -215,6 +219,14 @@ impl DirectUringReader {
     #[allow(dead_code)]
     pub fn has_fixed_buffers(&self) -> bool {
         self.fixed_buffers_registered
+    }
+
+    pub fn read_fixed_sqes(&self) -> u64 {
+        self.read_fixed_sqes
+    }
+
+    pub fn read_normal_sqes(&self) -> u64 {
+        self.read_normal_sqes
     }
 
     /// Read `len` bytes at `offset` into a previously registered fixed buffer.
@@ -258,6 +270,7 @@ impl DirectUringReader {
                     .push(&sqe)
                     .map_err(|e| anyhow!("failed to push ReadFixed SQE: {e:?}"))?;
             }
+            self.read_fixed_sqes += 1;
         } else {
             let sqe = opcode::Read::new(types::Fd(self.fd), dst, len as u32)
                 .offset(offset)
@@ -269,6 +282,7 @@ impl DirectUringReader {
                     .push(&sqe)
                     .map_err(|e| anyhow!("failed to push Read SQE: {e:?}"))?;
             }
+            self.read_normal_sqes += 1;
         }
 
         self.ring.submit_and_wait(1).context("io_uring submit_and_wait failed")?;
@@ -304,6 +318,8 @@ impl DirectUringReader {
             return Ok(0);
         }
 
+        let mut fixed_pushed = 0u64;
+        let mut normal_pushed = 0u64;
         for (i, target) in targets[..take].iter().enumerate() {
             if target.read_len == 0 {
                 bail!("direct read target {i} has zero length");
@@ -315,7 +331,7 @@ impl DirectUringReader {
                     target.read_len
                 );
             }
-            let ptr_align = if target.fixed_buf_index.is_some() { 512 } else { ALIGN };
+            let ptr_align = ALIGN;
             if (target.buf_ptr as usize) % ptr_align != 0 {
                 bail!(
                     "direct read target {i} buffer pointer {:p} is not {}-byte aligned",
@@ -361,6 +377,7 @@ impl DirectUringReader {
                         .push(&sqe)
                         .map_err(|e| anyhow!("failed to push direct-read ReadFixed SQE: {e:?}"))?;
                 }
+                fixed_pushed += 1;
             } else {
                 let sqe = opcode::Read::new(
                     types::Fd(self.fd),
@@ -376,12 +393,15 @@ impl DirectUringReader {
                         .push(&sqe)
                         .map_err(|e| anyhow!("failed to push direct-read SQE: {e:?}"))?;
                 }
+                normal_pushed += 1;
             }
             self.pending_lens.push(Some(target.read_len));
             self.pending += 1;
         }
 
         self.ring.submit().context("io_uring submit failed")?;
+        self.read_fixed_sqes += fixed_pushed;
+        self.read_normal_sqes += normal_pushed;
         Ok(take)
     }
 
@@ -529,6 +549,7 @@ impl DirectUringReader {
                         .push(&sqe)
                         .map_err(|e| anyhow!("failed to push SQE: {e:?}"))?;
                 }
+                self.read_normal_sqes += 1;
             }
 
             let batch_len = reads.len();
@@ -604,6 +625,8 @@ pub struct DirectUringReader {
     pub direct_io: bool,
     fixed_buffers_registered: bool,
     fixed_buf_lens: Vec<usize>,
+    read_fixed_sqes: u64,
+    read_normal_sqes: u64,
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -646,6 +669,8 @@ impl DirectUringReader {
             direct_io,
             fixed_buffers_registered: false,
             fixed_buf_lens: Vec::new(),
+            read_fixed_sqes: 0,
+            read_normal_sqes: 0,
         })
     }
 
@@ -665,6 +690,14 @@ impl DirectUringReader {
     #[allow(dead_code)]
     pub fn has_fixed_buffers(&self) -> bool {
         self.fixed_buffers_registered
+    }
+
+    pub fn read_fixed_sqes(&self) -> u64 {
+        self.read_fixed_sqes
+    }
+
+    pub fn read_normal_sqes(&self) -> u64 {
+        self.read_normal_sqes
     }
 
     /// Fallback positioned read (no io_uring ReadFixed on this platform).
@@ -742,7 +775,7 @@ impl DirectUringReader {
                     target.read_len
                 );
             }
-            let ptr_align = if target.fixed_buf_index.is_some() { 512 } else { ALIGN };
+            let ptr_align = ALIGN;
             if (target.buf_ptr as usize) % ptr_align != 0 {
                 bail!(
                     "direct read target {i} buffer pointer {:p} is not {}-byte aligned",
@@ -762,6 +795,7 @@ impl DirectUringReader {
             }
             self.pending
                 .push((target.file_offset, target.read_len, target.buf_ptr));
+            self.read_normal_sqes += 1;
         }
 
         Ok(take)
@@ -1127,7 +1161,58 @@ mod tests {
 
             assert_eq!(&bufs[0].as_slice()[..ALIGN], &data[0..ALIGN]);
             assert_eq!(&bufs[1].as_slice()[..ALIGN], &data[ALIGN..2 * ALIGN]);
+            if reader.has_fixed_buffers() {
+                assert_eq!(reader.read_fixed_sqes(), 1);
+                assert_eq!(reader.read_normal_sqes(), 1);
+            } else {
+                assert_eq!(reader.read_fixed_sqes(), 0);
+                assert_eq!(reader.read_normal_sqes(), 2);
+            }
 
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_file(&path);
+        result
+    }
+
+    #[test]
+    fn fixed_buffers_require_4k_alignment_and_reject_misaligned_targets() -> Result<()> {
+        let data: Vec<u8> = (0..(2 * ALIGN)).map(|v| (v % 251) as u8).collect();
+        let path = std::env::temp_dir().join(format!(
+            "oxide-flash-fixed-align-test-{}.bin",
+            std::process::id()
+        ));
+        {
+            let mut f = std::fs::File::create(&path)?;
+            f.write_all(&data)?;
+            f.sync_all()?;
+        }
+
+        let result = (|| -> Result<()> {
+            let mut reader = DirectUringReader::open(&path)?;
+            let mut buf = AlignedBuf::new(2 * ALIGN)?;
+
+            // Misaligned pointer (offset by 512 bytes) must be rejected by register_fixed_buffers.
+            let misaligned_ptr = unsafe { buf.as_mut_ptr().add(512) };
+            assert!(!reader.register_fixed_buffers(&[(misaligned_ptr, ALIGN)]));
+            assert!(!reader.has_fixed_buffers());
+
+            // Non-4K-multiple length must also be rejected.
+            assert!(!reader.register_fixed_buffers(&[(buf.as_mut_ptr(), ALIGN + 512)]));
+            assert!(!reader.has_fixed_buffers());
+
+            // submit_direct_reads must enforce 4K pointer alignment even for fixed_buf_index.is_some().
+            let bad_target = DirectReadTarget {
+                file_offset: 0,
+                read_len: ALIGN,
+                buf_ptr: misaligned_ptr,
+                fixed_buf_index: Some(0),
+            };
+            let err = reader
+                .submit_direct_reads(&[bad_target])
+                .expect_err("512B-aligned pointer must be rejected for direct reads");
+            assert!(err.to_string().contains("4096-byte aligned"));
             Ok(())
         })();
 
