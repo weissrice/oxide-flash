@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 
 static constexpr int QK_K = 256;
 static constexpr int BLOCK_Q2_K_BYTES = 84;
@@ -2140,7 +2141,10 @@ __global__ void moe_down_reduce_batched_kernel(
 
 struct OxideCudaMoeCtx {
     uint8_t* d_slab = nullptr;
-    size_t slot_stride = 0;
+    size_t* slot_offsets = nullptr;
+    size_t* slot_caps = nullptr;
+    size_t total_slab_bytes = 0;
+    size_t max_slot_cap = 0;
     size_t num_slots = 0;
 
     float* d_x = nullptr;
@@ -2221,27 +2225,63 @@ extern "C" {
 OxideCudaMoeCtx* oxide_cuda_moe_create(
     const uint32_t* iq3s_grid_512,
     size_t num_slots,
+    const size_t* slot_offsets,
+    const size_t* slot_caps,
+    size_t total_slab_bytes,
     size_t max_expert_bytes,
     size_t max_hidden,
     size_t max_inter
 ) {
-    if (!iq3s_grid_512 || num_slots == 0 || max_expert_bytes == 0 || max_hidden == 0 || max_inter == 0) {
+    if (!iq3s_grid_512 || num_slots == 0 || !slot_offsets || !slot_caps ||
+        total_slab_bytes == 0 || max_expert_bytes == 0 || max_hidden == 0 || max_inter == 0) {
+        return nullptr;
+    }
+    if (num_slots > SIZE_MAX / sizeof(size_t)) {
+        return nullptr;
+    }
+    size_t max_cap = 0;
+    size_t prev_end = 0;
+    for (size_t i = 0; i < num_slots; ++i) {
+        const size_t off = slot_offsets[i];
+        const size_t cap = slot_caps[i];
+        if (cap == 0 || (off & 255u) != 0 || (cap & 255u) != 0) {
+            return nullptr;
+        }
+        if (off > total_slab_bytes || cap > total_slab_bytes - off) {
+            return nullptr;
+        }
+        if (i > 0 && off < prev_end) {
+            return nullptr;
+        }
+        prev_end = off + cap;
+        if (cap > max_cap) max_cap = cap;
+    }
+    const size_t stage_bytes = align_up(max_expert_bytes, 4096);
+    if (stage_bytes == 0 || max_cap == 0) {
         return nullptr;
     }
     if (cudaMemcpyToSymbol(d_iq3s_grid, iq3s_grid_512, 512 * sizeof(uint32_t)) != cudaSuccess) {
         return nullptr;
     }
 
-    auto* ctx = new OxideCudaMoeCtx();
-    ctx->slot_stride = align_up(max_expert_bytes, 256);
-    ctx->stage_bytes = align_up(max_expert_bytes, 4096);
+    auto* ctx = new (std::nothrow) OxideCudaMoeCtx();
+    if (!ctx) return nullptr;
+    ctx->total_slab_bytes = total_slab_bytes;
+    ctx->max_slot_cap = max_cap;
+    ctx->stage_bytes = stage_bytes;
     ctx->num_slots = num_slots;
     ctx->max_hidden = max_hidden;
     ctx->max_inter = max_inter;
-    if (ctx->slot_stride == 0 || ctx->stage_bytes == 0) {
+    ctx->slot_offsets = new (std::nothrow) size_t[num_slots];
+    ctx->slot_caps = new (std::nothrow) size_t[num_slots];
+    if (!ctx->slot_offsets || !ctx->slot_caps) {
+        delete[] ctx->slot_offsets;
+        delete[] ctx->slot_caps;
         delete ctx;
         return nullptr;
     }
+    memcpy(ctx->slot_offsets, slot_offsets, num_slots * sizeof(size_t));
+    memcpy(ctx->slot_caps, slot_caps, num_slots * sizeof(size_t));
 
     auto cleanup = [ctx]() {
         if (ctx->upload_done) cudaEventDestroy(ctx->upload_done);
@@ -2263,11 +2303,13 @@ OxideCudaMoeCtx* oxide_cuda_moe_create(
         if (ctx->h_ptrs) cudaFreeHost(ctx->h_ptrs);
         if (ctx->h_weights) cudaFreeHost(ctx->h_weights);
         if (ctx->h_batch_meta) cudaFreeHost(ctx->h_batch_meta);
+        delete[] ctx->slot_offsets;
+        delete[] ctx->slot_caps;
         delete ctx;
     };
 
     if (cudaStreamCreateWithFlags(&ctx->stream, cudaStreamNonBlocking) != cudaSuccess) {
-        delete ctx;
+        cleanup();
         return nullptr;
     }
     if (cudaStreamCreateWithFlags(&ctx->copy_stream, cudaStreamNonBlocking) != cudaSuccess) {
@@ -2276,7 +2318,7 @@ OxideCudaMoeCtx* oxide_cuda_moe_create(
     }
 
     bool ok = true;
-    ok = ok && (cudaMalloc(&ctx->d_slab, ctx->slot_stride * ctx->num_slots) == cudaSuccess);
+    ok = ok && (cudaMalloc(&ctx->d_slab, ctx->total_slab_bytes) == cudaSuccess);
     ok = ok && (cudaMalloc(&ctx->d_x, MAX_BATCH_T * max_hidden * sizeof(float)) == cudaSuccess);
     ok = ok && (cudaMalloc(&ctx->d_act, MAX_BATCH_PAIRS * max_inter * sizeof(float)) == cudaSuccess);
     ok = ok && (cudaMalloc(&ctx->d_out, MAX_BATCH_T * max_hidden * sizeof(float)) == cudaSuccess);
@@ -2358,6 +2400,8 @@ void oxide_cuda_moe_destroy(OxideCudaMoeCtx* ctx) {
     if (ctx->h_ptrs) cudaFreeHost(ctx->h_ptrs);
     if (ctx->h_weights) cudaFreeHost(ctx->h_weights);
     if (ctx->h_batch_meta) cudaFreeHost(ctx->h_batch_meta);
+    delete[] ctx->slot_offsets;
+    delete[] ctx->slot_caps;
     delete ctx;
 }
 
@@ -2367,10 +2411,10 @@ bool oxide_cuda_moe_upload_slot(
     const uint8_t* host_data,
     size_t bytes
 ) {
-    if (!ctx || !host_data || slot_idx >= ctx->num_slots || bytes > ctx->slot_stride) {
+    if (!ctx || !host_data || slot_idx >= ctx->num_slots || bytes > ctx->slot_caps[slot_idx]) {
         return false;
     }
-    uint8_t* dst = ctx->d_slab + slot_idx * ctx->slot_stride;
+    uint8_t* dst = ctx->d_slab + ctx->slot_offsets[slot_idx];
 
     const int cand0 = ctx->stage_idx;
     const int cand1 = cand0 ^ 1;
@@ -2454,11 +2498,11 @@ bool oxide_cuda_moe_commit_stage_upload(
     int stage_idx,
     size_t bytes
 ) {
-    if (!ctx || slot_idx >= ctx->num_slots || bytes > ctx->slot_stride) return false;
+    if (!ctx || slot_idx >= ctx->num_slots || bytes > ctx->slot_caps[slot_idx]) return false;
     if (stage_idx < 0 || stage_idx > 1) return false;
     if (!ctx->h_stage[stage_idx]) return false;
     if (!ctx->stage_in_use[stage_idx]) return false;
-    uint8_t* dst = ctx->d_slab + slot_idx * ctx->slot_stride;
+    uint8_t* dst = ctx->d_slab + ctx->slot_offsets[slot_idx];
     if (cudaMemcpyAsync(dst, ctx->h_stage[stage_idx], bytes, cudaMemcpyHostToDevice,
                         ctx->copy_stream) != cudaSuccess) {
         ctx->stage_in_use[stage_idx] = false;
@@ -2515,7 +2559,10 @@ bool oxide_cuda_moe_launch_mixed_async(
         const size_t urb = row_bytes_for_ttype(ut, hidden_dim);
         const size_t drb = row_bytes_for_ttype(dt, inter_dim);
         if (grb > 0xFFFFFFFFu || urb > 0xFFFFFFFFu || drb > 0xFFFFFFFFu) return false;
-        args.ptrs[e] = ctx->d_slab + (size_t)slot_indices[e] * ctx->slot_stride;
+        const size_t slot_cap = ctx->slot_caps[slot_indices[e]];
+        const size_t down_bytes = (size_t)hidden_dim * drb;
+        if (down_offset > slot_cap || down_bytes > slot_cap - down_offset) return false;
+        args.ptrs[e] = ctx->d_slab + ctx->slot_offsets[slot_indices[e]];
         args.weights[e] = weights[e];
         args.gate_ttype[e] = gt;
         args.up_ttype[e] = ut;
@@ -2714,7 +2761,10 @@ bool oxide_cuda_moe_launch_batched_mixed_async(
         const size_t urb = row_bytes_for_ttype(ut, hidden_dim);
         const size_t drb = row_bytes_for_ttype(dt, inter_dim);
         if (grb > 0xFFFFFFFFu || urb > 0xFFFFFFFFu || drb > 0xFFFFFFFFu) return false;
-        m->u_ptrs[u] = ctx->d_slab + (size_t)unique_slots[u] * ctx->slot_stride;
+        const size_t slot_cap = ctx->slot_caps[unique_slots[u]];
+        const size_t down_bytes = (size_t)hidden_dim * drb;
+        if (down_offset > slot_cap || down_bytes > slot_cap - down_offset) return false;
+        m->u_ptrs[u] = ctx->d_slab + ctx->slot_offsets[unique_slots[u]];
         m->u_tok_mask[u] = unique_tok_masks[u];
         m->u_pair_off[u] = unique_pair_offs[u];
         m->u_gate_ttype[u] = gt;

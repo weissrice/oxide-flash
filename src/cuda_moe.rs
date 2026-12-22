@@ -3,12 +3,181 @@
 
 use crate::cache::ExpertKey;
 use crate::moe_compute::{MoeGeometry, SlotPrecision};
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
+use std::collections::BTreeMap;
+
+/// Maximum number of distinct VRAM slab size classes.
+const MAX_VRAM_SLAB_CLASSES: usize = 4;
+
+fn align_up_256(n: usize) -> Result<usize> {
+    n.checked_add(255)
+        .map(|v| v & !255)
+        .ok_or_else(|| anyhow!("expert size overflow while aligning to 256 bytes"))
+}
+
+/// Deterministic planned layout for a size-class VRAM slab pool.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub(crate) struct SlabLayout {
+    pub class_caps: Vec<usize>,
+    pub class_slot_ranges: Vec<(usize, usize)>,
+    pub slot_offsets: Vec<usize>,
+    pub slot_caps: Vec<usize>,
+    pub slot_class: Vec<u8>,
+    pub total_slab_bytes: usize,
+    pub max_slot_bytes: usize,
+}
+
+/// Plan deterministic, 256-byte-aligned, non-overlapping size-class VRAM slabs
+/// from a `(payload_bytes, expert_count)` histogram and total `budget_bytes`.
+pub(crate) fn plan_vram_slabs(
+    budget_bytes: usize,
+    size_counts: &[(usize, usize)],
+    max_expert_bytes: usize,
+) -> Result<SlabLayout> {
+    if max_expert_bytes == 0 {
+        bail!("max_expert_bytes must be > 0");
+    }
+    let mut max_cap = align_up_256(max_expert_bytes)?;
+    let mut hist: BTreeMap<usize, usize> = BTreeMap::new();
+    for &(raw_size, count) in size_counts {
+        if raw_size == 0 || count == 0 {
+            continue;
+        }
+        let aligned = align_up_256(raw_size)?;
+        if aligned > max_cap {
+            max_cap = aligned;
+        }
+        *hist.entry(aligned).or_insert(0) += count;
+    }
+    hist.entry(max_cap).or_insert(1);
+
+    let mut classes: Vec<(usize, usize)> = hist.into_iter().collect();
+    // Deterministically merge > MAX_VRAM_SLAB_CLASSES by minimizing wasted padding bytes.
+    while classes.len() > MAX_VRAM_SLAB_CLASSES {
+        let mut best_idx = 0usize;
+        let mut best_waste = u128::MAX;
+        for i in 0..(classes.len() - 1) {
+            let waste = (classes[i + 1].0 - classes[i].0) as u128 * (classes[i].1 as u128);
+            if waste < best_waste {
+                best_waste = waste;
+                best_idx = i;
+            }
+        }
+        let merged_cap = classes[best_idx + 1].0;
+        let merged_cnt = classes[best_idx].1.saturating_add(classes[best_idx + 1].1);
+        classes[best_idx] = (merged_cap, merged_cnt);
+        classes.remove(best_idx + 1);
+    }
+
+    let slot_counts: Vec<usize> = if classes.len() == 1 {
+        vec![budget_bytes / classes[0].0.max(1)]
+    } else {
+        // Reserve minimum slots per class: prefer min(8, count), relax to 1 if tight,
+        // or collapse to uniform max_cap if budget cannot fit 1 slot per class.
+        let mut mins: Vec<usize> = classes.iter().map(|&(_, c)| c.min(8).max(1)).collect();
+        let min_bytes = |ms: &[usize]| -> Option<usize> {
+            let mut sum = 0usize;
+            for (i, &m) in ms.iter().enumerate() {
+                sum = sum.checked_add(m.checked_mul(classes[i].0)?)?;
+            }
+            Some(sum)
+        };
+        if min_bytes(&mins).map_or(true, |b| b > budget_bytes) {
+            mins.fill(1);
+        }
+        if min_bytes(&mins).map_or(true, |b| b > budget_bytes) {
+            classes = vec![(max_cap, 1)];
+            vec![budget_bytes / max_cap.max(1)]
+        } else {
+            let reserved = min_bytes(&mins).unwrap_or(0);
+            let rem = budget_bytes.saturating_sub(reserved);
+            let total_weight: u128 = classes
+                .iter()
+                .map(|&(cap, cnt)| (cap as u128) * (cnt as u128))
+                .sum::<u128>()
+                .max(1);
+            let mut counts = mins;
+            let mut used = reserved;
+            for (i, &(cap, cnt)) in classes.iter().enumerate() {
+                let share = (rem as u128) * ((cap as u128) * (cnt as u128)) / total_weight;
+                let extra = (share as usize) / cap.max(1);
+                counts[i] += extra;
+                used += extra * cap;
+            }
+            // Spend leftover bytes greedily on the smallest fitting class (preferring
+            // classes that haven't yet exceeded their model expert count).
+            let mut leftover = budget_bytes.saturating_sub(used);
+            while leftover >= classes[0].0 {
+                let pick = classes
+                    .iter()
+                    .enumerate()
+                    .find(|&(i, &(cap, cnt))| cap <= leftover && counts[i] < cnt)
+                    .or_else(|| {
+                        classes
+                            .iter()
+                            .enumerate()
+                            .find(|&(_, &(cap, _))| cap <= leftover)
+                    })
+                    .map(|(i, _)| i);
+                let Some(i) = pick else { break };
+                counts[i] += 1;
+                leftover -= classes[i].0;
+            }
+            counts
+        }
+    };
+
+    // Drop any zero-slot classes (should not happen except tiny budgets)
+    let mut final_classes: Vec<(usize, usize)> = Vec::with_capacity(classes.len());
+    for (i, &(cap, _)) in classes.iter().enumerate() {
+        if slot_counts[i] > 0 {
+            final_classes.push((cap, slot_counts[i]));
+        }
+    }
+    let num_slots: usize = final_classes.iter().map(|&(_, n)| n).sum();
+    if num_slots < 8 {
+        bail!(
+            "vram-cache-mb ({:.1} MiB) too small: fits only {num_slots} expert slots (need >= 8)",
+            budget_bytes as f64 / (1024.0 * 1024.0)
+        );
+    }
+
+    let mut class_caps = Vec::with_capacity(final_classes.len());
+    let mut class_slot_ranges = Vec::with_capacity(final_classes.len());
+    let mut slot_offsets = Vec::with_capacity(num_slots);
+    let mut slot_caps = Vec::with_capacity(num_slots);
+    let mut slot_class = Vec::with_capacity(num_slots);
+    let mut offset = 0usize;
+    let mut slot_idx = 0usize;
+    for (c_idx, &(cap, count)) in final_classes.iter().enumerate() {
+        class_caps.push(cap);
+        let start = slot_idx;
+        for _ in 0..count {
+            slot_offsets.push(offset);
+            slot_caps.push(cap);
+            slot_class.push(c_idx as u8);
+            offset = offset
+                .checked_add(cap)
+                .ok_or_else(|| anyhow!("VRAM slab offset overflow"))?;
+            slot_idx += 1;
+        }
+        class_slot_ranges.push((start, slot_idx));
+    }
+    let max_slot_bytes = *class_caps.last().unwrap_or(&max_cap);
+    Ok(SlabLayout {
+        class_caps,
+        class_slot_ranges,
+        slot_offsets,
+        slot_caps,
+        slot_class,
+        total_slab_bytes: offset,
+        max_slot_bytes,
+    })
+}
 
 #[cfg(oxide_cuda)]
 use crate::quant::IQ3S_GRID;
-#[cfg(oxide_cuda)]
-use anyhow::anyhow;
 #[cfg(oxide_cuda)]
 use std::collections::HashMap;
 #[cfg(oxide_cuda)]
@@ -19,6 +188,9 @@ extern "C" {
     fn oxide_cuda_moe_create(
         iq3s_grid_512: *const u32,
         num_slots: usize,
+        slot_offsets: *const usize,
+        slot_caps: *const usize,
+        total_slab_bytes: usize,
         max_expert_bytes: usize,
         max_hidden: usize,
         max_inter: usize,
@@ -184,8 +356,15 @@ pub fn cuda_free_vram_bytes() -> usize {
 #[cfg(oxide_cuda)]
 struct VramEntry {
     slot: u32,
+    class_idx: u8,
     last_used: u64,
     hits: u16,
+}
+
+#[cfg(oxide_cuda)]
+struct SlabClass {
+    cap: usize,
+    free_slots: Vec<u32>,
 }
 
 /// Tier-1 GPU VRAM slab cache + fused CUDA SwiGLU MoE executor.
@@ -193,11 +372,13 @@ struct VramEntry {
 pub struct VramExpertPool {
     ctx: *mut c_void,
     num_slots: usize,
-    slot_bytes: usize,
+    max_slot_bytes: usize,
+    total_slab_bytes: usize,
     stage_bytes: usize,
     tick: u64,
     entries: HashMap<ExpertKey, VramEntry>,
-    free_slots: Vec<u32>,
+    classes: Vec<SlabClass>,
+    slot_caps: Vec<usize>,
     pub vram_hits: u64,
     pub vram_misses: u64,
     pub vram_uploads: u64,
@@ -216,58 +397,85 @@ unsafe impl Send for VramExpertPool {}
 
 #[cfg(oxide_cuda)]
 impl VramExpertPool {
+    #[allow(dead_code)]
     pub fn new(
         vram_budget_mb: usize,
         max_expert_bytes: usize,
         max_hidden: usize,
         max_inter: usize,
     ) -> Result<Self> {
-        let aligned_slot = (max_expert_bytes + 255) & !255;
-        let aligned_stage = max_expert_bytes
+        Self::new_with_size_histogram(
+            vram_budget_mb,
+            &[(max_expert_bytes, 1)],
+            max_expert_bytes,
+            max_hidden,
+            max_inter,
+        )
+    }
+
+    pub fn new_with_size_histogram(
+        vram_budget_mb: usize,
+        size_counts: &[(usize, usize)],
+        max_expert_bytes: usize,
+        max_hidden: usize,
+        max_inter: usize,
+    ) -> Result<Self> {
+        let budget_bytes = vram_budget_mb.saturating_mul(1024 * 1024);
+        let layout = plan_vram_slabs(budget_bytes, size_counts, max_expert_bytes)?;
+        let stage_source = max_expert_bytes.max(layout.max_slot_bytes);
+        let aligned_stage = stage_source
             .checked_add(4095)
             .map(|v| v & !4095)
             .ok_or_else(|| anyhow!("max_expert_bytes overflow while aligning staging buffer"))?;
-        let budget_bytes = vram_budget_mb.saturating_mul(1024 * 1024);
-        let num_slots = budget_bytes / aligned_slot.max(1);
-        if num_slots < 8 {
-            bail!(
-                "vram-cache-mb ({vram_budget_mb} MiB) too small: fits only {num_slots} expert slots (need >= 8)"
-            );
-        }
+        let num_slots = layout.slot_offsets.len();
 
         let ctx = unsafe {
             oxide_cuda_moe_create(
                 IQ3S_GRID.as_ptr(),
                 num_slots,
-                max_expert_bytes,
+                layout.slot_offsets.as_ptr(),
+                layout.slot_caps.as_ptr(),
+                layout.total_slab_bytes,
+                stage_source,
                 max_hidden,
                 max_inter,
             )
         };
         if ctx.is_null() {
             bail!(
-                "oxide_cuda_moe_create failed (requested {} slots x {:.2} MiB = {:.1} MiB VRAM)",
+                "oxide_cuda_moe_create failed (requested {} slots across {} classes = {:.1} MiB VRAM)",
                 num_slots,
-                aligned_slot as f64 / (1024.0 * 1024.0),
-                (num_slots * aligned_slot) as f64 / (1024.0 * 1024.0)
+                layout.class_caps.len(),
+                layout.total_slab_bytes as f64 / (1024.0 * 1024.0)
             );
         }
 
-        let free_slots = (0..num_slots as u32).rev().collect();
+        let classes = layout
+            .class_caps
+            .iter()
+            .zip(layout.class_slot_ranges.iter())
+            .map(|(&cap, &(start, end))| SlabClass {
+                cap,
+                free_slots: (start as u32..end as u32).rev().collect(),
+            })
+            .collect();
+
         Ok(Self {
             ctx,
             num_slots,
-            slot_bytes: aligned_slot,
+            max_slot_bytes: layout.max_slot_bytes,
+            total_slab_bytes: layout.total_slab_bytes,
             stage_bytes: aligned_stage,
             tick: 0,
             entries: HashMap::with_capacity(num_slots),
+            classes,
+            slot_caps: layout.slot_caps,
             slot_precisions: vec![None; num_slots],
             scratch_gate_ttypes: Vec::with_capacity(num_slots.max(8)),
             scratch_up_ttypes: Vec::with_capacity(num_slots.max(8)),
             scratch_down_ttypes: Vec::with_capacity(num_slots.max(8)),
             scratch_gate_lens: Vec::with_capacity(num_slots.max(8)),
             scratch_up_lens: Vec::with_capacity(num_slots.max(8)),
-            free_slots,
             vram_hits: 0,
             vram_misses: 0,
             vram_uploads: 0,
@@ -280,9 +488,9 @@ impl VramExpertPool {
         self.num_slots
     }
 
-    /// Maximum expert blob size (bytes) that fits in one VRAM slot.
+    /// Maximum expert blob size (bytes) that fits in the largest VRAM slab class.
     pub fn slot_bytes(&self) -> usize {
-        self.slot_bytes
+        self.max_slot_bytes
     }
 
     /// Maximum 4 KiB-aligned staging size (bytes) for direct NVMe reads into pinned host memory.
@@ -297,26 +505,50 @@ impl VramExpertPool {
         unsafe { oxide_cuda_moe_release_stage(self.ctx, stage_idx as i32) };
     }
 
-    /// Returns (payload_bytes_sum, slot_capacity_bytes_sum) for resident entries.
+    fn min_class_for_size(&self, bytes: usize) -> Option<usize> {
+        self.classes.iter().position(|c| c.cap >= bytes)
+    }
+
+    /// Returns true if at least one free VRAM slot exists that can hold `bytes`.
+    pub fn has_free_slot_for(&self, bytes: usize) -> bool {
+        let Some(min_c) = self.min_class_for_size(bytes) else {
+            return false;
+        };
+        self.classes[min_c..]
+            .iter()
+            .any(|c| !c.free_slots.is_empty())
+    }
+
+    /// Snapshot of `(class_cap_bytes, free_slot_count)` in ascending class order.
+    pub fn free_slot_counts_by_class(&self) -> Vec<(usize, usize)> {
+        self.classes
+            .iter()
+            .map(|c| (c.cap, c.free_slots.len()))
+            .collect()
+    }
+
+    /// Returns `(resident_payload_bytes, resident_slot_capacity_bytes)`.
     pub fn payload_utilization(&self) -> (u64, u64) {
         let mut payload: u64 = 0;
+        let mut cap: u64 = 0;
         for entry in self.entries.values() {
             let slot = entry.slot as usize;
+            let slot_cap = self.slot_caps.get(slot).copied().unwrap_or(self.max_slot_bytes) as u64;
             let p = self
                 .slot_precisions
                 .get(slot)
                 .copied()
                 .flatten()
                 .map(|sp| sp.payload_len() as u64)
-                .unwrap_or(self.slot_bytes as u64);
+                .unwrap_or(slot_cap);
             payload += p;
+            cap += slot_cap;
         }
-        let cap = (self.entries.len() as u64) * (self.slot_bytes as u64);
         (payload, cap)
     }
 
     pub fn allocated_mib(&self) -> f64 {
-        (self.num_slots * self.slot_bytes) as f64 / (1024.0 * 1024.0)
+        self.total_slab_bytes as f64 / (1024.0 * 1024.0)
     }
 
     pub fn contains(&self, key: &ExpertKey) -> bool {
@@ -337,18 +569,98 @@ impl VramExpertPool {
         }
     }
 
-    /// Return the lowest `(hits)` among unprotected VRAM slots (or `None` if a
-    /// free slot is still available). Used for LFU-gated promotion so cold/warm
-    /// RAM experts never ping-pong evict hotter VRAM experts.
-    pub fn min_unprotected_hits(&self, protected: &[ExpertKey]) -> Option<u16> {
-        if !self.free_slots.is_empty() {
+    /// Return the lowest `(hits)` among unprotected VRAM slots eligible for `bytes`
+    /// (or `None` if an eligible free slot is still available; `Some(u16::MAX)` if
+    /// no eligible slot is free or evictable).
+    pub fn min_unprotected_hits_for(&self, bytes: usize, protected: &[ExpertKey]) -> Option<u16> {
+        let Some(min_c) = self.min_class_for_size(bytes) else {
+            return Some(u16::MAX);
+        };
+        if self.classes[min_c..]
+            .iter()
+            .any(|c| !c.free_slots.is_empty())
+        {
             return None;
         }
-        self.entries
+        // Prefer evicting from the exact-fit class first so small experts do not
+        // crowd out larger classes unless every slot in the exact class is protected.
+        let exact_min = self
+            .entries
             .iter()
-            .filter(|(k, _)| !protected.contains(k))
+            .filter(|(k, e)| e.class_idx as usize == min_c && !protected.contains(k))
             .map(|(_, e)| e.hits)
-            .min()
+            .min();
+        if exact_min.is_some() {
+            return exact_min;
+        }
+        let spill_min = self
+            .entries
+            .iter()
+            .filter(|(k, e)| e.class_idx as usize > min_c && !protected.contains(k))
+            .map(|(_, e)| e.hits)
+            .min();
+        Some(spill_min.unwrap_or(u16::MAX))
+    }
+
+    /// Backward-compatible wrapper checking the largest slab class.
+    #[allow(dead_code)]
+    pub fn min_unprotected_hits(&self, protected: &[ExpertKey]) -> Option<u16> {
+        self.min_unprotected_hits_for(self.max_slot_bytes, protected)
+    }
+
+    /// Select a free slot (exact-fit first, then upward spill) or the coldest
+    /// unprotected victim (exact class first, then upward spill) without mutating
+    /// pool state until the CUDA upload succeeds.
+    fn select_slot_for_upload(
+        &self,
+        bytes: usize,
+        protected: &[ExpertKey],
+    ) -> Result<(u32, u8, Option<ExpertKey>)> {
+        let min_c = self.min_class_for_size(bytes).ok_or_else(|| {
+            anyhow!(
+                "upload size {bytes} exceeds max VRAM slot capacity {}",
+                self.max_slot_bytes
+            )
+        })?;
+        for c in min_c..self.classes.len() {
+            if let Some(&slot) = self.classes[c].free_slots.last() {
+                return Ok((slot, c as u8, None));
+            }
+        }
+        // Exact-class eviction first, then upward spill only if exact class is fully protected.
+        let (victim_key, victim_entry) = self
+            .entries
+            .iter()
+            .filter(|(k, e)| e.class_idx as usize == min_c && !protected.contains(k))
+            .min_by_key(|(k, e)| (e.hits, e.last_used, k.layer, k.expert))
+            .or_else(|| {
+                self.entries
+                    .iter()
+                    .filter(|(k, e)| e.class_idx as usize > min_c && !protected.contains(k))
+                    .min_by_key(|(k, e)| (e.hits, e.last_used, k.layer, k.expert))
+            })
+            .ok_or_else(|| anyhow!("no evictable VRAM slot available for {bytes} bytes"))?;
+        Ok((victim_entry.slot, victim_entry.class_idx, Some(*victim_key)))
+    }
+
+    fn commit_selected_slot(
+        &mut self,
+        slot: u32,
+        class_idx: u8,
+        evicted_victim: Option<ExpertKey>,
+    ) {
+        if let Some(victim) = evicted_victim {
+            let evicted = self.entries.remove(&victim).expect("victim existed");
+            debug_assert_eq!(evicted.slot, slot);
+            self.slot_precisions[slot as usize] = None;
+            self.vram_evictions += 1;
+        } else {
+            let popped = self.classes[class_idx as usize]
+                .free_slots
+                .pop()
+                .expect("selected free slot existed");
+            debug_assert_eq!(popped, slot);
+        }
     }
 
     /// Look up an expert in Tier-1 VRAM. Updates recency & frequency on hit.
@@ -397,43 +709,62 @@ impl VramExpertPool {
         protected: &[ExpertKey],
         initial_hits: u16,
     ) -> Result<u32> {
+        if blob.len() > self.max_slot_bytes {
+            bail!(
+                "upload size {} exceeds max VRAM slot capacity {}",
+                blob.len(),
+                self.max_slot_bytes
+            );
+        }
+        if let Some(p) = precision {
+            if p.payload_len() > blob.len() {
+                bail!(
+                    "upload size {} smaller than precision payload {}",
+                    blob.len(),
+                    p.payload_len()
+                );
+            }
+        }
         if let Some(entry) = self.entries.get_mut(&key) {
+            let slot = entry.slot;
+            let cap = self.slot_caps[slot as usize];
+            if blob.len() > cap {
+                bail!(
+                    "existing VRAM slot {slot} capacity {cap} too small for {} bytes",
+                    blob.len()
+                );
+            }
+            if let (Some(recorded), Some(req)) = (self.slot_precisions[slot as usize], precision) {
+                if recorded != req {
+                    bail!(
+                        "existing VRAM slot {slot} precision mismatch: resident {recorded:?} vs requested {req:?}"
+                    );
+                }
+            } else if precision.is_some() {
+                self.slot_precisions[slot as usize] = precision;
+            }
             self.tick = self.tick.wrapping_add(1);
             entry.last_used = self.tick;
-            let slot = entry.slot;
-            self.slot_precisions[slot as usize] = precision;
             return Ok(slot);
         }
 
-        let slot = if let Some(s) = self.free_slots.pop() {
-            s
-        } else {
-            let victim = self
-                .entries
-                .iter()
-                .filter(|(k, _)| !protected.contains(k))
-                .min_by_key(|(k, e)| (e.hits, e.last_used, k.layer, k.expert))
-                .map(|(k, _)| *k)
-                .ok_or_else(|| anyhow!("no evictable VRAM slot available"))?;
-            let evicted = self.entries.remove(&victim).expect("victim existed");
-            self.slot_precisions[evicted.slot as usize] = None;
-            self.vram_evictions += 1;
-            evicted.slot
-        };
+        let (slot, class_idx, evicted_victim) =
+            self.select_slot_for_upload(blob.len(), protected)?;
 
         let ok = unsafe {
             oxide_cuda_moe_upload_slot(self.ctx, slot as usize, blob.as_ptr(), blob.len())
         };
         if !ok {
-            self.free_slots.push(slot);
             bail!("oxide_cuda_moe_upload_slot failed for slot {slot}");
         }
 
+        self.commit_selected_slot(slot, class_idx, evicted_victim);
         self.tick = self.tick.wrapping_add(1);
         self.entries.insert(
             key,
             VramEntry {
                 slot,
+                class_idx,
                 last_used: self.tick,
                 hits: initial_hits,
             },
@@ -450,7 +781,7 @@ impl VramExpertPool {
     }
 
     /// Reject mixed-precision launches whose requested precision disagrees with
-    /// the precision recorded when the slot was uploaded.
+    /// the precision recorded when the slot was uploaded or exceeds slot capacity.
     fn validate_slot_precisions(
         &self,
         slot_indices: &[u32],
@@ -460,7 +791,17 @@ impl VramExpertPool {
             bail!("mixed-precision launch length mismatch");
         }
         for (i, &slot) in slot_indices.iter().enumerate() {
-            if let Some(recorded) = self.slot_precisions.get(slot as usize).copied().flatten() {
+            let slot_idx = slot as usize;
+            let Some(&cap) = self.slot_caps.get(slot_idx) else {
+                bail!("mixed-precision launch slot index {slot} out of range");
+            };
+            if precisions[i].payload_len() > cap {
+                bail!(
+                    "mixed-precision launch payload {} exceeds slot {slot} capacity {cap}",
+                    precisions[i].payload_len()
+                );
+            }
+            if let Some(recorded) = self.slot_precisions.get(slot_idx).copied().flatten() {
                 if recorded != precisions[i] {
                     bail!(
                         "mixed-precision launch precision mismatch for slot {slot}: uploaded expert has {recorded:?}, launch requested {:?}",
@@ -550,40 +891,53 @@ impl VramExpertPool {
         protected: &[ExpertKey],
         initial_hits: u16,
     ) -> Result<u32> {
-        if bytes > self.slot_bytes {
+        if bytes > self.max_slot_bytes {
             self.release_stage(stage_idx);
-            bail!("stage upload size {bytes} exceeds slot capacity {}", self.slot_bytes);
+            bail!(
+                "stage upload size {bytes} exceeds slot capacity {}",
+                self.max_slot_bytes
+            );
+        }
+        if let Some(p) = precision {
+            if p.payload_len() > bytes {
+                self.release_stage(stage_idx);
+                bail!(
+                    "stage upload size {bytes} smaller than precision payload {}",
+                    p.payload_len()
+                );
+            }
         }
 
         if let Some(entry) = self.entries.get_mut(&key) {
+            let slot = entry.slot;
+            let cap = self.slot_caps[slot as usize];
+            if bytes > cap {
+                self.release_stage(stage_idx);
+                bail!(
+                    "existing VRAM slot {slot} capacity {cap} too small for staged {bytes} bytes"
+                );
+            }
+            if let (Some(recorded), Some(req)) = (self.slot_precisions[slot as usize], precision) {
+                if recorded != req {
+                    self.release_stage(stage_idx);
+                    bail!(
+                        "existing VRAM slot {slot} precision mismatch: resident {recorded:?} vs staged {req:?}"
+                    );
+                }
+            } else if precision.is_some() {
+                self.slot_precisions[slot as usize] = precision;
+            }
             self.tick = self.tick.wrapping_add(1);
             entry.last_used = self.tick;
-            let slot = entry.slot;
-            self.slot_precisions[slot as usize] = precision;
             self.release_stage(stage_idx);
             return Ok(slot);
         }
 
-        let slot = if let Some(s) = self.free_slots.pop() {
-            s
-        } else {
-            let victim = self
-                .entries
-                .iter()
-                .filter(|(k, _)| !protected.contains(k))
-                .min_by_key(|(k, e)| (e.hits, e.last_used, k.layer, k.expert))
-                .map(|(k, _)| *k);
-            match victim {
-                Some(victim) => {
-                    let evicted = self.entries.remove(&victim).expect("victim existed");
-                    self.slot_precisions[evicted.slot as usize] = None;
-                    self.vram_evictions += 1;
-                    evicted.slot
-                }
-                None => {
-                    self.release_stage(stage_idx);
-                    bail!("no evictable VRAM slot available");
-                }
+        let (slot, class_idx, evicted_victim) = match self.select_slot_for_upload(bytes, protected) {
+            Ok(triple) => triple,
+            Err(e) => {
+                self.release_stage(stage_idx);
+                return Err(e);
             }
         };
 
@@ -591,17 +945,18 @@ impl VramExpertPool {
             oxide_cuda_moe_commit_stage_upload(self.ctx, slot as usize, stage_idx as i32, bytes)
         };
         if !ok {
-            self.free_slots.push(slot);
             // C++ commit clears stage_in_use on failure; release is idempotent.
             self.release_stage(stage_idx);
             bail!("oxide_cuda_moe_commit_stage_upload failed for slot {slot}");
         }
 
+        self.commit_selected_slot(slot, class_idx, evicted_victim);
         self.tick = self.tick.wrapping_add(1);
         self.entries.insert(
             key,
             VramEntry {
                 slot,
+                class_idx,
                 last_used: self.tick,
                 hits: initial_hits,
             },
@@ -1953,6 +2308,150 @@ mod tests {
         assert!(payload_b < cap_b, "expected mixed Q2_K payload {payload_b} < capacity {cap_b}");
         Ok(())
     }
+
+    #[test]
+    fn cuda_size_class_slabs_pack_spill_evict_and_compute_parity() -> Result<()> {
+        let hidden = 256usize;
+        let inter = 256usize;
+        let geom = MoeGeometry {
+            hidden_dim: hidden,
+            inter_dim: inter,
+            gate_ttype: TTYPE_Q4_K,
+            up_ttype: TTYPE_Q4_K,
+            down_ttype: TTYPE_Q4_K,
+        };
+        let native_gu_len = inter * 144; // Q4_K: 144 B per 256 weights
+        let q2k_gu_len = inter * 84; // Q2_K: 84 B per 256 weights
+        let native_down_len = hidden * 144;
+        let native_total = native_gu_len + native_gu_len + native_down_len;
+        let cold_total = q2k_gu_len + q2k_gu_len + native_down_len;
+        assert!(cold_total < native_total);
+
+        let native_prec = SlotPrecision {
+            gate_ttype: TTYPE_Q4_K,
+            up_ttype: TTYPE_Q4_K,
+            down_ttype: TTYPE_Q4_K,
+            gate_len: native_gu_len,
+            up_len: native_gu_len,
+            down_len: native_down_len,
+        };
+        let cold_prec = SlotPrecision {
+            gate_ttype: TTYPE_Q2_K,
+            up_ttype: TTYPE_Q2_K,
+            down_ttype: TTYPE_Q4_K,
+            gate_len: q2k_gu_len,
+            up_len: q2k_gu_len,
+            down_len: native_down_len,
+        };
+
+        // 2 MiB budget with 35% native / 65% cold histogram -> fits strictly more slots than uniform.
+        let uniform_pool = VramExpertPool::new(2, native_total, hidden, inter)?;
+        let mut pool = VramExpertPool::new_with_size_histogram(
+            2,
+            &[(cold_total, 65), (native_total, 35)],
+            native_total,
+            hidden,
+            inter,
+        )?;
+        assert!(
+            pool.num_slots() > uniform_pool.num_slots(),
+            "size-class pool ({} slots) should hold more experts than uniform ({} slots)",
+            pool.num_slots(),
+            uniform_pool.num_slots()
+        );
+        let counts = pool.free_slot_counts_by_class();
+        assert_eq!(counts.len(), 2);
+        let (small_cap, small_free) = counts[0];
+        let (large_cap, large_free) = counts[1];
+        assert!(small_cap >= cold_total && small_cap < large_cap);
+        assert!(large_cap >= native_total);
+        assert!(small_free >= 8 && large_free >= 8);
+
+        // Build deterministic Q4_K + Q2_K expert payloads.
+        let native_blob = vec![0u8; native_total];
+        let cold_blob = vec![0u8; cold_total];
+
+        // Fill all small slots + 1 large slot, then verify a small expert spills upward only when small is full.
+        let mut small_keys = Vec::new();
+        for i in 0..small_free {
+            let k = ExpertKey { layer: 0, expert: i as u32 };
+            let slot = pool.upload_expert_with_precision(k, &cold_blob, cold_prec, &[], 5)?;
+            assert_eq!(pool.slot_caps[slot as usize], small_cap);
+            small_keys.push(k);
+        }
+        assert_eq!(pool.free_slot_counts_by_class()[0].1, 0);
+
+        // Next small upload spills into a free large slot (not evicting small_keys).
+        let spill_k = ExpertKey { layer: 0, expert: 999 };
+        let spill_slot = pool.upload_expert_with_precision(spill_k, &cold_blob, cold_prec, &[], 2)?;
+        assert_eq!(pool.slot_caps[spill_slot as usize], large_cap);
+        assert_eq!(pool.vram_evictions, 0);
+
+        // Repeated-key upload with mismatched precision must fail cleanly.
+        assert!(pool
+            .upload_expert_with_precision(small_keys[0], &cold_blob, native_prec, &[], 5)
+            .is_err());
+
+        // Fill remaining large slots with native experts (hits = 10).
+        for i in 0..(large_free - 1) {
+            let k = ExpertKey { layer: 1, expert: i as u32 };
+            let slot = pool.upload_expert_with_precision(k, &native_blob, native_prec, &[], 10)?;
+            assert_eq!(pool.slot_caps[slot as usize], large_cap);
+        }
+        assert!(!pool.has_free_slot_for(cold_total));
+        assert!(!pool.has_free_slot_for(native_total));
+
+        // Evicting for a new small expert must evict from the small class (not the large class),
+        // even though spill_k in the large class has lower hits (2 < 5)!
+        let evict_small_k = ExpertKey { layer: 2, expert: 0 };
+        let evict_small_slot =
+            pool.upload_expert_with_precision(evict_small_k, &cold_blob, cold_prec, &[], 8)?;
+        assert_eq!(pool.slot_caps[evict_small_slot as usize], small_cap);
+        assert!(pool.contains(&spill_k), "large-class resident must not be evicted when exact small class is unprotected");
+
+        // Evicting for a new native expert must reclaim spill_k (coldest in large class, hits=2).
+        let new_native_k = ExpertKey { layer: 2, expert: 1 };
+        let new_native_slot =
+            pool.upload_expert_with_precision(new_native_k, &native_blob, native_prec, &[], 10)?;
+        assert_eq!(new_native_slot, spill_slot);
+        assert!(!pool.contains(&spill_k));
+
+        // Staged upload into mixed-slab pool + mixed forward launch succeeds with zero output on zero weights.
+        let (st_idx, st_ptr, st_cap) = pool.acquire_stage()?;
+        assert!(st_cap >= cold_total);
+        unsafe { std::ptr::write_bytes(st_ptr, 0, cold_total) };
+        let staged_k = ExpertKey { layer: 3, expert: 0 };
+        let staged_slot = pool.commit_stage_upload_with_precision(
+            staged_k,
+            st_idx,
+            cold_total,
+            cold_prec,
+            &[evict_small_k, new_native_k],
+            9,
+        )?;
+        assert_eq!(pool.slot_caps[staged_slot as usize], small_cap);
+
+        let x = vec![1.0f32; hidden];
+        let mut out = vec![1.0f32; hidden];
+        pool.forward_layer_mixed(
+            &[new_native_slot, staged_slot],
+            &[0.6, 0.4],
+            &[native_prec, cold_prec],
+            &x,
+            &mut out,
+            &geom,
+        )?;
+        assert!(out.iter().all(|&v| v.abs() < 1e-5));
+
+        // Payload utilization on matched slab entries should be near 100% (>= 98%).
+        let (payload_b, cap_b) = pool.payload_utilization();
+        assert!(
+            (payload_b as f64 / cap_b as f64) >= 0.98,
+            "expected >= 98% slab utilization, got {:.2}% ({payload_b}/{cap_b})",
+            100.0 * payload_b as f64 / cap_b as f64
+        );
+        Ok(())
+    }
 }
 
 #[cfg(not(oxide_cuda))]
@@ -1975,8 +2474,22 @@ pub struct VramExpertPool {
 
 #[cfg(not(oxide_cuda))]
 impl VramExpertPool {
+    #[allow(dead_code)]
     pub fn new(
         _vram_budget_mb: usize,
+        _max_expert_bytes: usize,
+        _max_hidden: usize,
+        _max_inter: usize,
+    ) -> Result<Self> {
+        bail!(
+            "oxide-flash was built without CUDA support (nvcc not found or OXIDE_DISABLE_CUDA=1); \
+             rebuild with CUDA available or omit --vram-cache-mb / set it to 0"
+        )
+    }
+
+    pub fn new_with_size_histogram(
+        _vram_budget_mb: usize,
+        _size_counts: &[(usize, usize)],
         _max_expert_bytes: usize,
         _max_hidden: usize,
         _max_inter: usize,
@@ -2002,6 +2515,14 @@ impl VramExpertPool {
 
     pub fn release_stage(&mut self, _stage_idx: usize) {}
 
+    pub fn has_free_slot_for(&self, _bytes: usize) -> bool {
+        false
+    }
+
+    pub fn free_slot_counts_by_class(&self) -> Vec<(usize, usize)> {
+        Vec::new()
+    }
+
     pub fn payload_utilization(&self) -> (u64, u64) {
         (0, 0)
     }
@@ -2020,9 +2541,14 @@ impl VramExpertPool {
     /// Synchronize a resident VRAM entry's hit count with persistent TinyLFU frequency.
     pub fn set_hits(&mut self, _key: &ExpertKey, _hits: u16) {}
 
+    pub fn min_unprotected_hits_for(&self, _bytes: usize, _protected: &[ExpertKey]) -> Option<u16> {
+        Some(u16::MAX)
+    }
+
     /// Return the lowest `(hits)` among unprotected VRAM slots (or `None` if a
     /// free slot is still available). Used for LFU-gated promotion so cold/warm
     /// RAM experts never ping-pong evict hotter VRAM experts.
+    #[allow(dead_code)]
     pub fn min_unprotected_hits(&self, _protected: &[ExpertKey]) -> Option<u16> {
         None
     }
@@ -2191,5 +2717,57 @@ impl VramExpertPool {
         _up_len: usize,
     ) -> Result<()> {
         bail!("oxide-flash was built without CUDA support; VRAM cache is unavailable")
+    }
+}
+
+#[cfg(test)]
+mod slab_planner_tests {
+    use super::*;
+
+    #[test]
+    fn plan_vram_slabs_uniform_mixed_merge_and_bounds() -> Result<()> {
+        // 1. Uniform single-class (native v1) matches exact floor(budget / align_up(max, 256)).
+        let u = plan_vram_slabs(16 * 1024 * 1024, &[(1_759_000, 100)], 1_759_000)?;
+        assert_eq!(u.class_caps.len(), 1);
+        assert_eq!(u.class_caps[0] % 256, 0);
+        assert_eq!(u.slot_offsets.len(), (16 * 1024 * 1024) / u.class_caps[0]);
+
+        // 2. Two-class mixed (Qwen3.6-35B-A3B realistic sizes at 2200 MiB) reclaims ~200-300+ slots.
+        let budget = 2200 * 1024 * 1024;
+        let native = 1_759_232;
+        let cold = 1_310_720;
+        let mixed = plan_vram_slabs(budget, &[(cold, 6500), (native, 3500)], native)?;
+        let uniform_slots = budget / native;
+        assert_eq!(mixed.class_caps, vec![cold, native]);
+        assert!(mixed.slot_offsets.len() > uniform_slots + 200);
+        assert!(mixed.total_slab_bytes <= budget);
+        // Verify strict 256B alignment and non-overlap.
+        for i in 0..mixed.slot_offsets.len() {
+            assert_eq!(mixed.slot_offsets[i] % 256, 0);
+            assert_eq!(mixed.slot_caps[i] % 256, 0);
+            if i > 0 {
+                assert!(mixed.slot_offsets[i] >= mixed.slot_offsets[i - 1] + mixed.slot_caps[i - 1]);
+            }
+        }
+
+        // 3. >4 distinct sizes deterministically merge to <= 4 classes with top class == max_cap.
+        let many = plan_vram_slabs(
+            64 * 1024 * 1024,
+            &[
+                (100_000, 10),
+                (102_400, 10),
+                (200_000, 20),
+                (300_000, 30),
+                (400_000, 40),
+                (500_000, 50),
+            ],
+            500_000,
+        )?;
+        assert_eq!(many.class_caps.len(), MAX_VRAM_SLAB_CLASSES);
+        assert_eq!(*many.class_caps.last().unwrap(), align_up_256(500_000)?);
+
+        // 4. Budget too small (<8 slots) returns hard error.
+        assert!(plan_vram_slabs(4 * 1024 * 1024, &[(1_000_000, 10)], 1_000_000).is_err());
+        Ok(())
     }
 }

@@ -2344,6 +2344,9 @@ pub struct OxfLiveMoeBackend {
     pub vram: Option<VramExpertPool>,
     cache_bytes: usize,
     max_expert_bytes: usize,
+    /// Deterministic `(256B_aligned_payload_bytes, expert_count)` histogram over main layers,
+    /// used to partition Tier-1 VRAM into size-class slabs.
+    vram_size_histogram: Vec<(usize, usize)>,
     max_hidden: usize,
     max_inter: usize,
     geoms: HashMap<u32, MoeGeometry>,
@@ -2489,6 +2492,10 @@ impl OxfLiveMoeBackend {
         let mut max_inter = 0usize;
         let mut max_expert_bytes = 0usize;
         let mut max_expert_bytes_all = 0usize;
+        let mut vram_hist_main: std::collections::BTreeMap<usize, usize> =
+            std::collections::BTreeMap::new();
+        let mut vram_hist_all: std::collections::BTreeMap<usize, usize> =
+            std::collections::BTreeMap::new();
         let mut slot_precisions = vec![None; num_layers.saturating_mul(expert_count)];
         // Exclude trailing MTP/NextN layers from VRAM slot sizing: a larger-quant
         // MTP expert (e.g. Q8_0 blk.40) must not inflate the slot size for every
@@ -2513,8 +2520,11 @@ impl OxfLiveMoeBackend {
                         if let Some(entry) = slot_precisions.get_mut(idx) {
                             *entry = Some(prec);
                         }
+                        let aligned_bytes = (bytes + 255) & !255;
+                        *vram_hist_all.entry(aligned_bytes).or_insert(0) += 1;
                         max_expert_bytes_all = max_expert_bytes_all.max(bytes);
                         if layer < main_end {
+                            *vram_hist_main.entry(aligned_bytes).or_insert(0) += 1;
                             max_expert_bytes = max_expert_bytes.max(bytes);
                         }
                     }
@@ -2528,14 +2538,18 @@ impl OxfLiveMoeBackend {
             max_inter = max_inter.max(g.inter_dim);
             geoms.insert(layer, g);
         }
-        if max_expert_bytes == 0 {
+        let vram_size_histogram: Vec<(usize, usize)> = if max_expert_bytes == 0 {
             max_expert_bytes = max_expert_bytes_all;
-        }
+            vram_hist_all.into_iter().collect()
+        } else {
+            vram_hist_main.into_iter().collect()
+        };
         let cache_bytes = cache_mb.saturating_mul(1024 * 1024);
         let pool = MoeThreadPool::new(threads.max(1), max_hidden, max_inter);
         let vram = if vram_cache_mb > 0 {
-            Some(VramExpertPool::new(
+            Some(VramExpertPool::new_with_size_histogram(
                 vram_cache_mb,
+                &vram_size_histogram,
                 max_expert_bytes,
                 max_hidden,
                 max_inter,
@@ -2560,6 +2574,7 @@ impl OxfLiveMoeBackend {
             vram,
             cache_bytes,
             max_expert_bytes,
+            vram_size_histogram,
             max_hidden,
             max_inter,
             geoms,
@@ -2619,8 +2634,9 @@ impl OxfLiveMoeBackend {
             self.vram = None;
             return Ok(0);
         }
-        let pool = VramExpertPool::new(
+        let pool = VramExpertPool::new_with_size_histogram(
             vram_cache_mb,
+            &self.vram_size_histogram,
             self.max_expert_bytes,
             self.max_hidden,
             self.max_inter,
@@ -2766,14 +2782,18 @@ impl OxfLiveMoeBackend {
                 .then_with(|| a.0.expert.cmp(&b.0.expert))
         });
 
-        let vram_target = self.vram.as_ref().map_or(0, |v| v.num_slots());
         let mut vram_loaded = 0usize;
         let mut ram_loaded = 0usize;
 
         // Read in bursts of 32 SQEs via io_uring O_DIRECT.
         let mut idx = 0usize;
         while idx < ranked.len() {
-            let need_vram = vram_loaded < vram_target;
+            let mut rem_vram_classes = self
+                .vram
+                .as_ref()
+                .map(|v| v.free_slot_counts_by_class())
+                .unwrap_or_default();
+            let need_vram = rem_vram_classes.iter().any(|&(_, free)| free > 0);
             let need_ram = self.cache.used_bytes() + 2 * 1024 * 1024 <= self.cache_bytes;
             if !need_vram && !need_ram {
                 break;
@@ -2792,7 +2812,16 @@ impl OxfLiveMoeBackend {
                 let payload_len =
                     (slot.gate_len as usize) + (slot.up_len as usize) + (slot.down_len as usize);
                 let read_len = slot.padded_len as usize;
-                let to_vram = vram_loaded + batch.iter().filter(|x| x.5).count() < vram_target;
+                // Reserve a free slot in the smallest eligible VRAM slab class for this batch
+                // so preloading never evicts hotter already-preloaded experts.
+                let mut to_vram = false;
+                for (cap, free) in &mut rem_vram_classes {
+                    if *cap >= payload_len && *free > 0 {
+                        *free -= 1;
+                        to_vram = true;
+                        break;
+                    }
+                }
                 if !to_vram {
                     let pending_ram_bytes: usize =
                         batch.iter().filter(|x| !x.5).map(|x| x.2).sum();
@@ -2821,9 +2850,14 @@ impl OxfLiveMoeBackend {
             let _ = self.reader.wait_direct_reads(submitted)?;
 
             for (key, buf, payload_len, _, _, to_vram) in batch {
-                // Outlier experts larger than a VRAM slot fall back to the RAM tier.
-                let fits_vram = payload_len <= self.vram.as_ref().map_or(0, |v| v.slot_bytes());
-                if to_vram && fits_vram {
+                // Only upload to VRAM if a free slot still exists for this payload size;
+                // otherwise fall back cleanly to Tier-2 RAM without evicting preloaded experts.
+                let can_vram = to_vram
+                    && self
+                        .vram
+                        .as_ref()
+                        .map_or(false, |v| v.has_free_slot_for(payload_len));
+                if can_vram {
                     let geom = *self
                         .geoms
                         .get(&key.layer)
@@ -3299,12 +3333,12 @@ impl OxfLiveMoeBackend {
                         unique_tok_weights.push(tw);
                     } else {
                         // Prefill TinyLFU admission: avoid flooding VRAM with 1-hit wonders.
-                        let promote = freq >= 2
-                            && match vram.min_unprotected_hits(&all_protected) {
-                                None => true,
-                                Some(min_vram_hits) => freq > min_vram_hits.saturating_add(1),
-                            };
                         if let Some(slice) = self.cache.peek_slice(&key) {
+                            let promote = freq >= 2
+                                && match vram.min_unprotected_hits_for(slice.len(), &all_protected) {
+                                    None => true,
+                                    Some(min_vram_hits) => freq > min_vram_hits.saturating_add(1),
+                                };
                             if promote && slice.len() <= vram.slot_bytes() {
                                 let up_t0 = Instant::now();
                                 let slot = vram.upload_expert_with_precision(
@@ -3644,7 +3678,7 @@ impl OxfLiveMoeBackend {
                         .map(|idx| self.expert_freq[idx])
                         .unwrap_or(1);
                     if let Some(ref mut vram) = self.vram {
-                        let promote = match vram.min_unprotected_hits(&active_keys) {
+                        let promote = match vram.min_unprotected_hits_for(payload_len, &active_keys) {
                             None => true,
                             Some(min_vram_hits) => freq > min_vram_hits.saturating_add(1),
                         };
@@ -3790,11 +3824,14 @@ impl OxfLiveMoeBackend {
                                 res_gpu_weights.push(w);
                                 res_gpu_precisions.push(precision);
                             } else {
-                                let promote = match vram.min_unprotected_hits(&active_keys) {
-                                    None => true,
-                                    Some(min_vram_hits) => freq > min_vram_hits.saturating_add(1),
-                                };
                                 if let Some(slice) = self.cache.peek_slice(&key) {
+                                    let promote =
+                                        match vram.min_unprotected_hits_for(slice.len(), &active_keys) {
+                                            None => true,
+                                            Some(min_vram_hits) => {
+                                                freq > min_vram_hits.saturating_add(1)
+                                            }
+                                        };
                                     // `oxide_cuda_moe_upload_slot` reuses CUDA's
                                     // `h_stage` buffers, so only promote RAM hits
                                     // when no vram_staged transfer is in flight.
@@ -4067,11 +4104,14 @@ impl OxfLiveMoeBackend {
                             miss_gpu_weights.push(w);
                             miss_gpu_precisions.push(precision);
                         } else {
-                            let promote = match vram.min_unprotected_hits(&active_keys) {
-                                None => true,
-                                Some(min_vram_hits) => freq > min_vram_hits.saturating_add(1),
-                            };
                             if let Some(slice) = self.cache.peek_slice(&key) {
+                                let promote =
+                                    match vram.min_unprotected_hits_for(slice.len(), &active_keys) {
+                                        None => true,
+                                        Some(min_vram_hits) => {
+                                            freq > min_vram_hits.saturating_add(1)
+                                        }
+                                    };
                                 if promote && slice.len() <= vram.slot_bytes() {
                                     let up_t0 = Instant::now();
                                     let slot = vram.upload_expert_with_precision(
@@ -4346,11 +4386,14 @@ impl OxfLiveMoeBackend {
                             gpu_weights.push(w);
                             gpu_precisions.push(precision);
                         } else {
-                            let promote = match vram.min_unprotected_hits(&active_keys) {
-                                None => true, // Free VRAM slot available -> warm-fill immediately
-                                Some(min_vram_hits) => freq > min_vram_hits.saturating_add(1),
-                            };
                             if let Some(slice) = self.cache.peek_slice(&key) {
+                                let promote =
+                                    match vram.min_unprotected_hits_for(slice.len(), &active_keys) {
+                                        None => true, // Free VRAM slot available -> warm-fill immediately
+                                        Some(min_vram_hits) => {
+                                            freq > min_vram_hits.saturating_add(1)
+                                        }
+                                    };
                                 if promote && slice.len() <= vram.slot_bytes() {
                                     let up_t0 = Instant::now();
                                     let slot = vram.upload_expert_with_precision(
