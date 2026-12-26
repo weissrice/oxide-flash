@@ -365,6 +365,7 @@ struct VramEntry {
 struct SlabClass {
     cap: usize,
     free_slots: Vec<u32>,
+    hit_counts: std::collections::BTreeMap<u16, u32>,
 }
 
 /// Tier-1 GPU VRAM slab cache + fused CUDA SwiGLU MoE executor.
@@ -457,6 +458,7 @@ impl VramExpertPool {
             .map(|(&cap, &(start, end))| SlabClass {
                 cap,
                 free_slots: (start as u32..end as u32).rev().collect(),
+                hit_counts: std::collections::BTreeMap::new(),
             })
             .collect();
 
@@ -555,18 +557,93 @@ impl VramExpertPool {
         self.entries.contains_key(key)
     }
 
+    fn inc_class_hit(&mut self, class_idx: u8, hits: u16) {
+        let class = &mut self.classes[class_idx as usize];
+        *class.hit_counts.entry(hits).or_insert(0) += 1;
+    }
+
+    fn dec_class_hit(&mut self, class_idx: u8, hits: u16) {
+        let class = &mut self.classes[class_idx as usize];
+        if let Some(cnt) = class.hit_counts.get_mut(&hits) {
+            debug_assert!(*cnt > 0, "hit_counts underflow for class {class_idx} hits {hits}");
+            *cnt -= 1;
+            if *cnt == 0 {
+                class.hit_counts.remove(&hits);
+            }
+        } else {
+            debug_assert!(false, "hit_counts missing for class {class_idx} hits {hits}");
+        }
+    }
+
     /// Halve all tracked VRAM hit counts to match TinyLFU periodic aging.
     pub fn decay_hits(&mut self) {
         for entry in self.entries.values_mut() {
             entry.hits >>= 1;
         }
+        for class in &mut self.classes {
+            class.hit_counts.clear();
+        }
+        for entry in self.entries.values() {
+            *self.classes[entry.class_idx as usize]
+                .hit_counts
+                .entry(entry.hits)
+                .or_insert(0) += 1;
+        }
     }
 
     /// Synchronize a resident VRAM entry's hit count with persistent TinyLFU frequency.
     pub fn set_hits(&mut self, key: &ExpertKey, hits: u16) {
-        if let Some(entry) = self.entries.get_mut(key) {
-            entry.hits = hits;
+        let change = if let Some(entry) = self.entries.get_mut(key) {
+            let old_hits = entry.hits;
+            if old_hits != hits {
+                let class_idx = entry.class_idx;
+                entry.hits = hits;
+                Some((class_idx, old_hits))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((class_idx, old_hits)) = change {
+            self.dec_class_hit(class_idx, old_hits);
+            self.inc_class_hit(class_idx, hits);
         }
+    }
+
+    fn protected_count_in_bucket(
+        &self,
+        protected: &[ExpertKey],
+        class_idx: u8,
+        hits: u16,
+    ) -> u32 {
+        let mut count = 0u32;
+        for (i, k) in protected.iter().enumerate() {
+            if protected[..i].iter().any(|p| p == k) {
+                continue;
+            }
+            if let Some(entry) = self.entries.get(k) {
+                if entry.class_idx == class_idx && entry.hits == hits {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    fn min_unprotected_hits_in_class(
+        &self,
+        class_idx: usize,
+        protected: &[ExpertKey],
+    ) -> Option<u16> {
+        let class = &self.classes[class_idx];
+        for (&h, &cnt) in &class.hit_counts {
+            let prot_cnt = self.protected_count_in_bucket(protected, class_idx as u8, h);
+            if cnt > prot_cnt {
+                return Some(h);
+            }
+        }
+        None
     }
 
     /// Return the lowest `(hits)` among unprotected VRAM slots eligible for `bytes`
@@ -584,21 +661,18 @@ impl VramExpertPool {
         }
         // Prefer evicting from the exact-fit class first so small experts do not
         // crowd out larger classes unless every slot in the exact class is protected.
-        let exact_min = self
-            .entries
-            .iter()
-            .filter(|(k, e)| e.class_idx as usize == min_c && !protected.contains(k))
-            .map(|(_, e)| e.hits)
-            .min();
-        if exact_min.is_some() {
-            return exact_min;
+        if let Some(exact_min) = self.min_unprotected_hits_in_class(min_c, protected) {
+            return Some(exact_min);
         }
-        let spill_min = self
-            .entries
-            .iter()
-            .filter(|(k, e)| e.class_idx as usize > min_c && !protected.contains(k))
-            .map(|(_, e)| e.hits)
-            .min();
+        let mut spill_min: Option<u16> = None;
+        for c in (min_c + 1)..self.classes.len() {
+            if let Some(h) = self.min_unprotected_hits_in_class(c, protected) {
+                spill_min = Some(match spill_min {
+                    Some(m) => m.min(h),
+                    None => h,
+                });
+            }
+        }
         Some(spill_min.unwrap_or(u16::MAX))
     }
 
@@ -652,6 +726,8 @@ impl VramExpertPool {
         if let Some(victim) = evicted_victim {
             let evicted = self.entries.remove(&victim).expect("victim existed");
             debug_assert_eq!(evicted.slot, slot);
+            debug_assert_eq!(evicted.class_idx, class_idx);
+            self.dec_class_hit(evicted.class_idx, evicted.hits);
             self.slot_precisions[slot as usize] = None;
             self.vram_evictions += 1;
         } else {
@@ -665,15 +741,35 @@ impl VramExpertPool {
 
     /// Look up an expert in Tier-1 VRAM. Updates recency & frequency on hit.
     pub fn get_slot(&mut self, key: &ExpertKey) -> Option<u32> {
-        if let Some(entry) = self.entries.get_mut(key) {
+        let hit_change = if let Some(entry) = self.entries.get_mut(key) {
             self.tick = self.tick.wrapping_add(1);
             entry.last_used = self.tick;
-            entry.hits = entry.hits.saturating_add(1);
-            self.vram_hits += 1;
-            Some(entry.slot)
+            let old_hits = entry.hits;
+            let new_hits = entry.hits.saturating_add(1);
+            let slot = entry.slot;
+            let class_idx = entry.class_idx;
+            if new_hits != old_hits {
+                entry.hits = new_hits;
+                Some((slot, Some((class_idx, old_hits, new_hits))))
+            } else {
+                Some((slot, None))
+            }
         } else {
-            self.vram_misses += 1;
             None
+        };
+        match hit_change {
+            Some((slot, change)) => {
+                if let Some((class_idx, old_hits, new_hits)) = change {
+                    self.dec_class_hit(class_idx, old_hits);
+                    self.inc_class_hit(class_idx, new_hits);
+                }
+                self.vram_hits += 1;
+                Some(slot)
+            }
+            None => {
+                self.vram_misses += 1;
+                None
+            }
         }
     }
 
@@ -769,6 +865,7 @@ impl VramExpertPool {
                 hits: initial_hits,
             },
         );
+        self.inc_class_hit(class_idx, initial_hits);
         self.slot_precisions[slot as usize] = precision;
         self.vram_uploads += 1;
         self.vram_bytes_uploaded += blob.len() as u64;
@@ -961,6 +1058,7 @@ impl VramExpertPool {
                 hits: initial_hits,
             },
         );
+        self.inc_class_hit(class_idx, initial_hits);
         self.slot_precisions[slot as usize] = precision;
         self.vram_uploads += 1;
         self.vram_bytes_uploaded += bytes as u64;
@@ -2451,6 +2549,239 @@ mod tests {
             100.0 * payload_b as f64 / cap_b as f64
         );
         Ok(())
+    }
+
+    #[cfg(oxide_cuda)]
+    #[test]
+    fn min_unprotected_hits_for_matches_bruteforce() {
+        fn brute_force(
+            pool: &VramExpertPool,
+            bytes: usize,
+            protected: &[ExpertKey],
+        ) -> Option<u16> {
+            let min_c = pool.classes.iter().position(|c| c.cap >= bytes)?;
+            if pool.classes[min_c..].iter().any(|c| !c.free_slots.is_empty()) {
+                return None;
+            }
+            let exact_min = pool
+                .entries
+                .iter()
+                .filter(|(k, e)| e.class_idx as usize == min_c && !protected.contains(k))
+                .map(|(_, e)| e.hits)
+                .min();
+            if exact_min.is_some() {
+                return exact_min;
+            }
+            let spill_min = pool
+                .entries
+                .iter()
+                .filter(|(k, e)| e.class_idx as usize > min_c && !protected.contains(k))
+                .map(|(_, e)| e.hits)
+                .min();
+            Some(spill_min.unwrap_or(u16::MAX))
+        }
+
+        fn assert_eq_bf(pool: &VramExpertPool, bytes: usize, protected: &[ExpertKey]) {
+            let got = pool.min_unprotected_hits_for(bytes, protected);
+            let expected = brute_force(pool, bytes, protected);
+            assert_eq!(got, expected, "bytes={bytes} protected={protected:?}");
+        }
+
+        // Two classes: class 0 has 2 slots (cap 128), class 1 has 2 slots (cap 256).
+        let mut pool = VramExpertPool {
+            ctx: std::ptr::null_mut(),
+            num_slots: 4,
+            max_slot_bytes: 256,
+            total_slab_bytes: 768,
+            stage_bytes: 256,
+            tick: 0,
+            entries: std::collections::HashMap::new(),
+            classes: vec![
+                SlabClass {
+                    cap: 128,
+                    free_slots: vec![1, 0], // pop() gives 0 then 1
+                    hit_counts: std::collections::BTreeMap::new(),
+                },
+                SlabClass {
+                    cap: 256,
+                    free_slots: vec![3, 2],
+                    hit_counts: std::collections::BTreeMap::new(),
+                },
+            ],
+            slot_caps: vec![128, 128, 256, 256],
+            vram_hits: 0,
+            vram_misses: 0,
+            vram_uploads: 0,
+            vram_evictions: 0,
+            vram_bytes_uploaded: 0,
+            slot_precisions: vec![None; 4],
+            scratch_gate_ttypes: Vec::new(),
+            scratch_up_ttypes: Vec::new(),
+            scratch_down_ttypes: Vec::new(),
+            scratch_gate_lens: Vec::new(),
+            scratch_up_lens: Vec::new(),
+        };
+
+        let k = |layer: u32, expert: u32| ExpertKey { layer, expert };
+
+        // Empty pool: free slots available.
+        assert_eq_bf(&pool, 64, &[]);
+        assert_eq_bf(&pool, 128, &[]);
+        assert_eq_bf(&pool, 200, &[]);
+        assert_eq!(pool.min_unprotected_hits_for(512, &[]), Some(u16::MAX));
+
+        // Insert into class 0 (simulate upload insert path).
+        let slot0 = pool.classes[0].free_slots.pop().unwrap();
+        pool.entries.insert(
+            k(0, 0),
+            VramEntry {
+                slot: slot0,
+                class_idx: 0,
+                last_used: 1,
+                hits: 5,
+            },
+        );
+        pool.inc_class_hit(0, 5);
+        assert_eq_bf(&pool, 64, &[]);
+
+        // Insert second class 0 entry.
+        let slot1 = pool.classes[0].free_slots.pop().unwrap();
+        pool.entries.insert(
+            k(0, 1),
+            VramEntry {
+                slot: slot1,
+                class_idx: 0,
+                last_used: 2,
+                hits: 2,
+            },
+        );
+        pool.inc_class_hit(0, 2);
+        // class 0 full, class 1 still has free slots => eligible free slot exists.
+        assert_eq_bf(&pool, 64, &[]);
+        assert_eq_bf(&pool, 200, &[]); // exact class 1 has free slots
+
+        // Fill class 1.
+        let slot2 = pool.classes[1].free_slots.pop().unwrap();
+        pool.entries.insert(
+            k(1, 0),
+            VramEntry {
+                slot: slot2,
+                class_idx: 1,
+                last_used: 3,
+                hits: 10,
+            },
+        );
+        pool.inc_class_hit(1, 10);
+        let slot3 = pool.classes[1].free_slots.pop().unwrap();
+        pool.entries.insert(
+            k(1, 1),
+            VramEntry {
+                slot: slot3,
+                class_idx: 1,
+                last_used: 4,
+                hits: 1,
+            },
+        );
+        pool.inc_class_hit(1, 1);
+        // All full now.
+        assert_eq_bf(&pool, 64, &[]);
+        assert_eq_bf(&pool, 200, &[]);
+
+        // Protected set including duplicates and a missing key.
+        let prot = vec![k(0, 1), k(0, 1), k(9, 9)];
+        assert_eq_bf(&pool, 64, &prot);
+        assert_eq_bf(&pool, 200, &prot);
+
+        // Protect all exact-class entries => spill min.
+        let prot_all_exact = vec![k(0, 0), k(0, 1)];
+        assert_eq_bf(&pool, 64, &prot_all_exact);
+
+        // Protect everything.
+        let prot_all = vec![k(0, 0), k(0, 1), k(1, 0), k(1, 1)];
+        assert_eq!(pool.min_unprotected_hits_for(64, &prot_all), Some(u16::MAX));
+        assert_eq!(pool.min_unprotected_hits_for(200, &prot_all), Some(u16::MAX));
+
+        // get_slot increments hits (saturating) and should keep histogram in sync.
+        let _ = pool.get_slot(&k(0, 1)); // hits 2 -> 3
+        assert_eq!(pool.entries.get(&k(0, 1)).unwrap().hits, 3);
+        assert_eq_bf(&pool, 64, &[]);
+        let _ = pool.get_slot(&k(0, 1)); // 3 -> 4
+        let _ = pool.get_slot(&k(0, 1)); // 4 -> 5
+        let _ = pool.get_slot(&k(0, 1)); // 5 -> 6
+        assert_eq!(pool.entries.get(&k(0, 1)).unwrap().hits, 6);
+        assert_eq_bf(&pool, 64, &[]);
+
+        // set_hits updates histogram.
+        pool.set_hits(&k(1, 0), 0);
+        assert_eq!(pool.entries.get(&k(1, 0)).unwrap().hits, 0);
+        assert_eq_bf(&pool, 200, &[]);
+        // protected with duplicate should still see unprotected min correctly.
+        assert_eq_bf(&pool, 200, &[k(1, 1), k(1, 1)]);
+
+        // decay_hits halves all and rebuilds histogram.
+        pool.decay_hits();
+        assert_eq!(pool.entries.get(&k(0, 0)).unwrap().hits, 2); // 5>>1
+        assert_eq!(pool.entries.get(&k(0, 1)).unwrap().hits, 3); // 6>>1
+        assert_eq!(pool.entries.get(&k(1, 0)).unwrap().hits, 0); // 0>>1
+        assert_eq!(pool.entries.get(&k(1, 1)).unwrap().hits, 0); // 1>>1
+        assert_eq_bf(&pool, 64, &[]);
+        assert_eq_bf(&pool, 200, &[]);
+
+        // Eviction from exact class via commit_selected_slot.
+        // Simulate selecting victim k(0,0) (hits 2) vs k(0,1) (hits 3) - k(0,0) is colder.
+        pool.commit_selected_slot(0, 0, Some(k(0, 0)));
+        assert!(!pool.entries.contains_key(&k(0, 0)));
+        // slot 0 is now logically free for reuse; mirror real insert path.
+        pool.entries.insert(
+            k(2, 0),
+            VramEntry {
+                slot: 0,
+                class_idx: 0,
+                last_used: 10,
+                hits: 7,
+            },
+        );
+        pool.inc_class_hit(0, 7);
+        assert_eq_bf(&pool, 64, &[]);
+
+        // Eviction from spill class: free class 0 slot by evicting k(0,1), then force spill scenario.
+        pool.commit_selected_slot(1, 0, Some(k(0, 1)));
+        pool.entries.insert(
+            k(2, 1),
+            VramEntry {
+                slot: 1,
+                class_idx: 0,
+                last_used: 11,
+                hits: 1,
+            },
+        );
+        pool.inc_class_hit(0, 1);
+        // Now class 0 has hits 7 and 1; class 1 has hits 0 and 0.
+        assert_eq_bf(&pool, 64, &[]);
+        // Protect exact class so answer must come from spill.
+        assert_eq_bf(&pool, 64, &[k(2, 0), k(2, 1)]);
+        // Duplicate protected keys should not change result.
+        assert_eq_bf(
+            &pool,
+            64,
+            &[k(2, 0), k(2, 0), k(2, 1), k(2, 1)],
+        );
+
+        // Upward spill eviction case: evict from class 1.
+        pool.commit_selected_slot(2, 1, Some(k(1, 0)));
+        assert!(!pool.entries.contains_key(&k(1, 0)));
+        pool.entries.insert(
+            k(3, 0),
+            VramEntry {
+                slot: 2,
+                class_idx: 1,
+                last_used: 12,
+                hits: 4,
+            },
+        );
+        pool.inc_class_hit(1, 4);
+        assert_eq_bf(&pool, 200, &[]);
+        assert_eq_bf(&pool, 64, &[k(2, 0), k(2, 1), k(1, 1), k(1, 1)]);
     }
 }
 

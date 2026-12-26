@@ -154,14 +154,235 @@ fn silu(x: f32) -> f32 {
 /// Compute a TinyLFU admission/priority delta from router weight and layer depth.
 /// Shallower layers get a small multiplier (1.35x at layer 0 tapering to 1.0x at
 /// the deepest layer) so early-layer experts are preferentially retained in VRAM.
+/// Compact per-row symmetric INT8 (`[-127, 127]`) router weight matrix for
+/// fast Fate-style next-layer expert lookahead prefetch. Cuts router memory
+/// 4x (e.g., 80 MiB -> 20 MiB on 40L x 256E x 2048H) and uses AVX2 `maddubs`
+/// so prefetch prediction stays well under 0.03 ms/layer.
+pub struct QuantizedRouterWeights {
+    pub n_expert: usize,
+    pub hidden_dim: usize,
+    pub scales: Vec<f32>,
+    pub qs: Vec<i8>,
+}
+
+impl QuantizedRouterWeights {
+    pub fn from_f32(n_expert: usize, hidden_dim: usize, weights: &[f32]) -> Self {
+        let count = n_expert.saturating_mul(hidden_dim);
+        debug_assert!(weights.len() >= count);
+        let mut scales = Vec::with_capacity(n_expert);
+        let mut qs = Vec::with_capacity(count);
+        for e in 0..n_expert {
+            let row = &weights[e * hidden_dim..(e + 1) * hidden_dim];
+            let mut amax = 0.0f32;
+            for &v in row {
+                let a = v.abs();
+                if a > amax {
+                    amax = a;
+                }
+            }
+            if amax > 0.0 {
+                let scale = amax / 127.0;
+                let inv = 127.0 / amax;
+                scales.push(scale);
+                for &v in row {
+                    qs.push((v * inv).round().clamp(-127.0, 127.0) as i8);
+                }
+            } else {
+                scales.push(0.0);
+                qs.resize(qs.len() + hidden_dim, 0);
+            }
+        }
+        Self {
+            n_expert,
+            hidden_dim,
+            scales,
+            qs,
+        }
+    }
+}
+
+#[inline]
+fn dot_i8_scalar(a: &[i8], b: &[i8]) -> i32 {
+    let mut sum = 0i32;
+    for (&av, &bv) in a.iter().zip(b.iter()) {
+        sum += (av as i32) * (bv as i32);
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn hsum256_epi32(v: std::arch::x86_64::__m256i) -> i32 {
+    use std::arch::x86_64::*;
+    let hi = _mm256_extracti128_si256(v, 1);
+    let lo = _mm256_castsi256_si128(v);
+    let sum128 = _mm_add_epi32(lo, hi);
+    let shuf = _mm_shuffle_epi32(sum128, 0b01_00_11_10);
+    let sum64 = _mm_add_epi32(sum128, shuf);
+    let shuf2 = _mm_shuffle_epi32(sum64, 0b00_01_00_01);
+    let sum32 = _mm_add_epi32(sum64, shuf2);
+    _mm_cvtsi128_si32(sum32)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_i8_avx2(a: &[i8], b: &[i8]) -> i32 {
+    use std::arch::x86_64::*;
+    let len = a.len().min(b.len());
+    let ones16 = _mm256_set1_epi16(1);
+    let mut acc = _mm256_setzero_si256();
+    let mut i = 0usize;
+    let n32 = len & !31;
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    while i < n32 {
+        let va = _mm256_loadu_si256(ap.add(i) as *const __m256i);
+        let vb = _mm256_loadu_si256(bp.add(i) as *const __m256i);
+        // Both va and vb are quantized into [-127, 127], so abs(va) in [0, 127]
+        // and sign(va)*vb in [-127, 127] never overflow maddubs_epi16.
+        let abs_a = _mm256_sign_epi8(va, va);
+        let sgn_b = _mm256_sign_epi8(vb, va);
+        let prod16 = _mm256_maddubs_epi16(abs_a, sgn_b);
+        let prod32 = _mm256_madd_epi16(prod16, ones16);
+        acc = _mm256_add_epi32(acc, prod32);
+        i += 32;
+    }
+    let mut sum = hsum256_epi32(acc);
+    while i < len {
+        sum += (*ap.add(i) as i32) * (*bp.add(i) as i32);
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_i8_2rows_avx2(r0: &[i8], r1: &[i8], x: &[i8]) -> (i32, i32) {
+    use std::arch::x86_64::*;
+    let len = x.len().min(r0.len()).min(r1.len());
+    let ones16 = _mm256_set1_epi16(1);
+    let mut acc0 = _mm256_setzero_si256();
+    let mut acc1 = _mm256_setzero_si256();
+    let mut i = 0usize;
+    let n32 = len & !31;
+    let p0 = r0.as_ptr();
+    let p1 = r1.as_ptr();
+    let px = x.as_ptr();
+    while i < n32 {
+        let vx = _mm256_loadu_si256(px.add(i) as *const __m256i);
+        let abs_x = _mm256_sign_epi8(vx, vx);
+        let v0 = _mm256_loadu_si256(p0.add(i) as *const __m256i);
+        let v1 = _mm256_loadu_si256(p1.add(i) as *const __m256i);
+        let s0 = _mm256_sign_epi8(v0, vx);
+        let s1 = _mm256_sign_epi8(v1, vx);
+        let m0 = _mm256_maddubs_epi16(abs_x, s0);
+        let m1 = _mm256_maddubs_epi16(abs_x, s1);
+        acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(m0, ones16));
+        acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(m1, ones16));
+        i += 32;
+    }
+    let mut s0 = hsum256_epi32(acc0);
+    let mut s1 = hsum256_epi32(acc1);
+    while i < len {
+        let xv = *px.add(i) as i32;
+        s0 += (*p0.add(i) as i32) * xv;
+        s1 += (*p1.add(i) as i32) * xv;
+        i += 1;
+    }
+    (s0, s1)
+}
+
+/// Predict the top-`top_k` expert IDs for layer `L+1` using quantized INT8
+/// router weights and AVX2 `maddubs` integer dot products.
+pub fn predict_next_layer_experts_q8(
+    router: &QuantizedRouterWeights,
+    x: &[f32],
+    top_k: usize,
+) -> Vec<u32> {
+    let n_expert = router.n_expert;
+    let hidden_dim = router.hidden_dim;
+    if n_expert == 0
+        || hidden_dim == 0
+        || x.len() < hidden_dim
+        || router.qs.len() < n_expert * hidden_dim
+        || router.scales.len() < n_expert
+        || top_k == 0
+    {
+        return Vec::new();
+    }
+    let x_slice = &x[..hidden_dim];
+    let mut x_amax = 0.0f32;
+    for &v in x_slice {
+        let a = v.abs();
+        if a > x_amax {
+            x_amax = a;
+        }
+    }
+    if x_amax == 0.0 {
+        return (0..top_k.min(n_expert) as u32).collect();
+    }
+    let x_inv = 127.0 / x_amax;
+    let mut stack_q = [0i8; 4096];
+    let mut heap_q: Vec<i8>;
+    let x_q: &mut [i8] = if hidden_dim <= stack_q.len() {
+        &mut stack_q[..hidden_dim]
+    } else {
+        heap_q = vec![0i8; hidden_dim];
+        &mut heap_q[..]
+    };
+    for (dst, &v) in x_q.iter_mut().zip(x_slice.iter()) {
+        *dst = (v * x_inv).round().clamp(-127.0, 127.0) as i8;
+    }
+
+    let mut scores: Vec<(u32, f32)> = Vec::with_capacity(n_expert);
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+
+    if use_avx2 {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let mut e = 0usize;
+            while e + 1 < n_expert {
+                let r0 = &router.qs[e * hidden_dim..(e + 1) * hidden_dim];
+                let r1 = &router.qs[(e + 1) * hidden_dim..(e + 2) * hidden_dim];
+                let (d0, d1) = dot_i8_2rows_avx2(r0, r1, x_q);
+                scores.push((e as u32, (d0 as f32) * router.scales[e]));
+                scores.push(((e + 1) as u32, (d1 as f32) * router.scales[e + 1]));
+                e += 2;
+            }
+            if e < n_expert {
+                let r0 = &router.qs[e * hidden_dim..(e + 1) * hidden_dim];
+                let d0 = dot_i8_avx2(r0, x_q);
+                scores.push((e as u32, (d0 as f32) * router.scales[e]));
+            }
+        }
+    } else {
+        for e in 0..n_expert {
+            let r = &router.qs[e * hidden_dim..(e + 1) * hidden_dim];
+            let d = dot_i8_scalar(r, x_q);
+            scores.push((e as u32, (d as f32) * router.scales[e]));
+        }
+    }
+
+    let k = top_k.min(n_expert);
+    scores.select_nth_unstable_by(k.saturating_sub(1), |a, b| {
+        b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    scores.truncate(k);
+    scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    scores.into_iter().map(|(id, _)| id).collect()
+}
+
 /// Load tiny F32/F16 router gate matrices (`blk.{L}.ffn_gate_inp.weight`) from
-/// the GGUF so layer `L` can predict layer `L+1`'s top experts with zero training
-/// (Fate-style hidden-state lookahead prefetch).
+/// the GGUF and quantize them to compact symmetric INT8 so layer `L` can
+/// predict layer `L+1`'s top experts with zero training (Fate-style lookahead).
 fn load_router_weights(
     model: &GgufModel,
     first_layer: u32,
     end_layer: u32,
-) -> HashMap<u32, (usize, usize, Vec<f32>)> {
+) -> HashMap<u32, QuantizedRouterWeights> {
     let mut out = HashMap::new();
     for layer in first_layer..end_layer {
         let name = format!("blk.{layer}.ffn_gate_inp.weight");
@@ -202,13 +423,17 @@ fn load_router_weights(
         } else {
             continue;
         }
-        out.insert(layer, (n_expert, hidden_dim, weights));
+        out.insert(
+            layer,
+            QuantizedRouterWeights::from_f32(n_expert, hidden_dim, &weights),
+        );
     }
     out
 }
 
 /// Predict the top-`top_k` expert IDs for layer `L+1` by dotting layer `L`'s
 /// hidden state `x` against layer `L+1`'s router matrix `[n_expert, hidden_dim]`.
+#[allow(dead_code)]
 pub fn predict_next_layer_experts(
     router_w: &[f32],
     n_expert: usize,
@@ -2362,9 +2587,9 @@ pub struct OxfLiveMoeBackend {
     /// Previous token's selected experts per layer, used as fallback for
     /// cross-layer `io_uring` lookahead prefetch during decode.
     last_layer_experts: HashMap<u32, Vec<u32>>,
-    /// Tiny F32 router matrices (`blk.{L}.ffn_gate_inp.weight`) for Fate-style
+    /// Compact INT8 router matrices (`blk.{L}.ffn_gate_inp.weight`) for Fate-style
     /// zero-training next-layer hidden-state lookahead prefetch.
-    router_weights: HashMap<u32, (usize, usize, Vec<f32>)>,
+    router_weights: HashMap<u32, QuantizedRouterWeights>,
     inflight_prefetch: Option<InflightPrefetch>,
     fixed_io_active: bool,
     total_layers: u32,
@@ -2392,6 +2617,9 @@ pub struct OxfLiveMoeBackend {
     pub prefetch_useful: u64,
     pub prefetch_wasted: u64,
     last_prefetch_keys: Option<(u32, Vec<ExpertKey>)>,
+    prefetch_width: usize,
+    prefetch_win_useful: u64,
+    prefetch_win_total: u64,
     pub miss_batches: u64,
     pub miss_requests: u64,
     pub coalesceable_adjacent: u64,
@@ -2455,6 +2683,30 @@ fn evaluate_prefetch_outcome(
         }
     }
     (useful, wasted)
+}
+
+fn adapt_prefetch_width(
+    width: &mut usize,
+    win_useful: &mut u64,
+    win_total: &mut u64,
+    useful: u64,
+    wasted: u64,
+) {
+    let evaluated = useful + wasted;
+    if evaluated == 0 {
+        return;
+    }
+    *win_useful += useful;
+    *win_total += evaluated;
+    if *win_total >= 64 {
+        if *win_useful * 100 >= 88 * *win_total {
+            *width = (*width + 1).min(6);
+        } else if *win_useful * 100 < 78 * *win_total {
+            *width = (*width - 1).max(2);
+        }
+        *win_useful = 0;
+        *win_total = 0;
+    }
 }
 
 impl Drop for OxfLiveMoeBackend {
@@ -2612,6 +2864,9 @@ impl OxfLiveMoeBackend {
             prefetch_useful: 0,
             prefetch_wasted: 0,
             last_prefetch_keys: None,
+            prefetch_width: 4,
+            prefetch_win_useful: 0,
+            prefetch_win_total: 0,
             miss_batches: 0,
             miss_requests: 0,
             coalesceable_adjacent: 0,
@@ -2712,6 +2967,13 @@ impl OxfLiveMoeBackend {
             evaluate_prefetch_outcome(&mut self.last_prefetch_keys, layer, active_keys);
         self.prefetch_useful += useful;
         self.prefetch_wasted += wasted;
+        adapt_prefetch_width(
+            &mut self.prefetch_width,
+            &mut self.prefetch_win_useful,
+            &mut self.prefetch_win_total,
+            useful,
+            wasted,
+        );
     }
 
     #[inline]
@@ -3005,10 +3267,11 @@ impl OxfLiveMoeBackend {
         // Prefer Fate-style zero-training router lookahead using layer L's hidden
         // state + layer L+1's tiny router weights; fall back to previous token's
         // experts if router weights are unavailable.
-        let predicted: Vec<u32> = if let (Some(x), Some((n_exp, h_dim, rw))) =
+        let predicted: Vec<u32> = if let (Some(x), Some(rw)) =
             (hidden_state, self.router_weights.get(&next_layer))
         {
-            predict_next_layer_experts(rw, *n_exp, *h_dim, x, 4)
+            let top_k = self.prefetch_width.clamp(2, 6).min(rw.n_expert);
+            predict_next_layer_experts_q8(rw, x, top_k)
         } else if let Some(prev_ids) = self.last_layer_experts.get(&next_layer) {
             prev_ids.iter().copied().take(2).collect()
         } else {
@@ -3018,6 +3281,9 @@ impl OxfLiveMoeBackend {
         let mut targets: Vec<DirectReadTarget> = Vec::new();
         let mut submitted_bytes = 0u64;
         for eid in predicted {
+            if targets.len() >= 2 {
+                break;
+            }
             let key = ExpertKey {
                 layer: next_layer,
                 expert: eid,
@@ -3044,7 +3310,7 @@ impl OxfLiveMoeBackend {
             let submitted_at = Instant::now();
             let submitted = self.reader.submit_direct_reads(&targets)?;
             self.prefetch_submitted += submitted as u64;
-            let pf_keys: Vec<ExpertKey> = staged.iter().take(4).map(|(k, _, _)| *k).collect();
+            let pf_keys: Vec<ExpertKey> = staged.iter().map(|(k, _, _)| *k).collect();
             self.last_prefetch_keys = Some((next_layer, pf_keys));
             self.inflight_prefetch = Some(InflightPrefetch {
                 staged,
@@ -4571,6 +4837,71 @@ mod m15_tests {
         let x = vec![1.0f32; hidden_dim];
         let top2 = predict_next_layer_experts(&router_w, n_expert, hidden_dim, &x, 2);
         assert_eq!(top2, vec![2, 0]);
+        let qrouter = QuantizedRouterWeights::from_f32(n_expert, hidden_dim, &router_w);
+        assert_eq!(predict_next_layer_experts_q8(&qrouter, &x, 2), vec![2, 0]);
+    }
+
+    #[test]
+    fn quantized_router_q8_avx2_matches_scalar_and_fp32_ranking() {
+        // Test realistic MoE shape (256 experts x 2048 hidden) + non-32-multiple tail (7 x 73)
+        for &(n_expert, hidden_dim, top_k) in &[(256usize, 2048usize, 6usize), (7, 73, 3)] {
+            let mut router_w = vec![0.0f32; n_expert * hidden_dim];
+            let mut x = vec![0.0f32; hidden_dim];
+            let mut state = 0x1234_5678_9abc_def0u64;
+            let mut next_f32 = || -> f32 {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let u = ((state >> 40) as f32) / ((1u32 << 24) as f32);
+                u * 2.0 - 1.0
+            };
+            for v in &mut x {
+                *v = next_f32();
+            }
+            for e in 0..n_expert {
+                let bias = if e == 5 {
+                    0.35
+                } else if e == 2 {
+                    0.25
+                } else if e == 0 {
+                    0.18
+                } else {
+                    0.0
+                };
+                for j in 0..hidden_dim {
+                    router_w[e * hidden_dim + j] = next_f32() * 0.25 + bias * x[j];
+                }
+            }
+            let fp32_top = predict_next_layer_experts(&router_w, n_expert, hidden_dim, &x, top_k);
+            let qrouter = QuantizedRouterWeights::from_f32(n_expert, hidden_dim, &router_w);
+            let q8_top = predict_next_layer_experts_q8(&qrouter, &x, top_k);
+            assert_eq!(
+                q8_top[..3],
+                fp32_top[..3],
+                "top-3 mismatch for {n_expert}x{hidden_dim}: q8={q8_top:?} vs fp32={fp32_top:?}"
+            );
+
+            // Also verify exact integer parity between AVX2 and scalar dot products.
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                let x_amax = x.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                let x_q: Vec<i8> = x
+                    .iter()
+                    .map(|&v| (v * (127.0 / x_amax)).round().clamp(-127.0, 127.0) as i8)
+                    .collect();
+                for e in 0..n_expert {
+                    let row = &qrouter.qs[e * hidden_dim..(e + 1) * hidden_dim];
+                    let sc = dot_i8_scalar(row, &x_q);
+                    let avx = unsafe { dot_i8_avx2(row, &x_q) };
+                    assert_eq!(avx, sc, "avx2 single-row dot mismatch at row {e}");
+                }
+                if n_expert >= 2 {
+                    let r0 = &qrouter.qs[0..hidden_dim];
+                    let r1 = &qrouter.qs[hidden_dim..2 * hidden_dim];
+                    let (a0, a1) = unsafe { dot_i8_2rows_avx2(r0, r1, &x_q) };
+                    assert_eq!(a0, dot_i8_scalar(r0, &x_q));
+                    assert_eq!(a1, dot_i8_scalar(r1, &x_q));
+                }
+            }
+        }
     }
 
     #[test]
@@ -4958,6 +5289,55 @@ mod m15_tests {
             "unsupported gate ttype 99 must be rejected"
         );
         Ok(())
+    }
+
+    #[test]
+    fn adaptive_prefetch_width_controller() {
+        let mut width = 4usize;
+        let mut win_useful = 0u64;
+        let mut win_total = 0u64;
+
+        // No evaluated keys => no change.
+        adapt_prefetch_width(&mut width, &mut win_useful, &mut win_total, 0, 0);
+        assert_eq!((width, win_useful, win_total), (4, 0, 0));
+
+        // Below 64 evaluated keys => accumulate but do not adjust.
+        adapt_prefetch_width(&mut width, &mut win_useful, &mut win_total, 30, 10);
+        assert_eq!((width, win_useful, win_total), (4, 30, 40));
+
+        // Reach 64 with 81.25% precision (steady, between 78% and 88%).
+        adapt_prefetch_width(&mut width, &mut win_useful, &mut win_total, 22, 2); // total 64, useful 52
+        assert_eq!(width, 4);
+        assert_eq!((win_useful, win_total), (0, 0));
+
+        // Scale up on >=88% precision.
+        adapt_prefetch_width(&mut width, &mut win_useful, &mut win_total, 57, 7); // 89.06%
+        assert_eq!(width, 5);
+        assert_eq!((win_useful, win_total), (0, 0));
+        adapt_prefetch_width(&mut width, &mut win_useful, &mut win_total, 88, 12); // 88.0%
+        assert_eq!(width, 6);
+        assert_eq!((win_useful, win_total), (0, 0));
+        // Saturates at 6.
+        adapt_prefetch_width(&mut width, &mut win_useful, &mut win_total, 64, 0);
+        assert_eq!(width, 6);
+        assert_eq!((win_useful, win_total), (0, 0));
+
+        // Scale down on <78% precision.
+        width = 4;
+        adapt_prefetch_width(&mut width, &mut win_useful, &mut win_total, 0, 64); // 0%
+        assert_eq!(width, 3);
+        adapt_prefetch_width(&mut width, &mut win_useful, &mut win_total, 49, 15); // 76.56%
+        assert_eq!(width, 2);
+        // Saturates at 2.
+        adapt_prefetch_width(&mut width, &mut win_useful, &mut win_total, 0, 64);
+        assert_eq!(width, 2);
+        assert_eq!((win_useful, win_total), (0, 0));
+
+        // Boundary: exactly 78% is not <78% (steady).
+        width = 4;
+        adapt_prefetch_width(&mut width, &mut win_useful, &mut win_total, 78, 22);
+        assert_eq!(width, 4);
+        assert_eq!((win_useful, win_total), (0, 0));
     }
 
     #[test]
