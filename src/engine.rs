@@ -36,6 +36,21 @@ pub struct OxideMoeCallbacks {
             *mut c_void,
         ),
     >,
+    pub on_external_moe_cuda: Option<
+        extern "C" fn(
+            i32,
+            *const f32,
+            *const i32,
+            *const f32,
+            *mut f32,
+            *mut c_void,
+            i32,
+            i32,
+            i32,
+            i32,
+            *mut c_void,
+        ) -> i32,
+    >,
 }
 
 #[repr(C)]
@@ -634,6 +649,72 @@ extern "C" fn on_external_moe_cb(
     }
 }
 
+extern "C" fn on_external_moe_cuda_cb(
+    layer: i32,
+    x_dev: *const f32,
+    topk_ids_dev: *const i32,
+    probs_dev: *const f32,
+    out_dev: *mut f32,
+    cuda_stream: *mut c_void,
+    n_embd: i32,
+    n_used: i32,
+    n_expert: i32,
+    n_tokens: i32,
+    ud: *mut c_void,
+) -> i32 {
+    if ud.is_null()
+        || x_dev.is_null()
+        || topk_ids_dev.is_null()
+        || probs_dev.is_null()
+        || out_dev.is_null()
+        || layer < 0
+        || n_embd <= 0
+        || n_used <= 0
+        || n_expert <= 0
+        || n_tokens <= 0
+    {
+        return -1;
+    }
+    let ctrl = unsafe { &mut *(ud as *mut LiveMoeController) };
+    let Some(ref mut backend) = ctrl.oxf_backend else {
+        return -1;
+    };
+    let expected_expert = backend.oxf.header.expert_count as usize;
+    let out_elems = (n_embd as usize).saturating_mul(n_tokens as usize);
+    if expected_expert == 0 || n_expert as usize != expected_expert {
+        eprintln!(
+            "oxide-flash CUDA external MoE expert_count mismatch at layer {layer}: got {n_expert}, expected {expected_expert}"
+        );
+        let _ = crate::cuda_moe::cuda_zero_dev(cuda_stream, out_dev, out_elems);
+        return -1;
+    }
+    let beta = ctrl.beta;
+    match backend.forward_layer_cuda_direct(
+        layer as u32,
+        x_dev,
+        topk_ids_dev,
+        probs_dev,
+        out_dev,
+        cuda_stream,
+        n_used as usize,
+        expected_expert,
+        n_tokens as usize,
+        beta,
+    ) {
+        Ok((changed, total)) => {
+            ctrl.stats.experts_changed_by_nudge += changed;
+            ctrl.stats.total_expert_slots += total;
+            ctrl.stats.total_routes += 1;
+            0
+        }
+        Err(err) => {
+            eprintln!("oxide-flash CUDA external MoE error at layer {layer}: {err:#}");
+            let _ = crate::cuda_moe::cuda_zero_dev(cuda_stream, out_dev, out_elems);
+            -1
+        }
+    }
+}
+
 pub fn build_cpu_layer_regex(total_layers: u32, cpu_layers: u32) -> String {
     let cpu_layers = cpu_layers.min(total_layers) as usize;
     if cpu_layers == 0 || total_layers == 0 {
@@ -1096,6 +1177,11 @@ impl LoadedEngine {
         controller.oxf_backend = oxf_backend.take();
         controller.profiler.set_total_experts(total_experts);
         let has_oxf = controller.oxf_backend.is_some();
+        let use_cuda_direct = has_oxf
+            && !profile
+            && params.vram_cache_mb != VramCacheBudget::Disabled
+            && crate::cuda_moe::cuda_free_vram_bytes() > 0
+            && std::env::var_os("OXIDE_DISABLE_CUDA_DIRECT").is_none();
         let user_data = (&mut *controller as *mut LiveMoeController).cast::<c_void>();
         let cbs = OxideMoeCallbacks {
             user_data,
@@ -1111,6 +1197,11 @@ impl LoadedEngine {
             } else {
                 None
             },
+            on_external_moe_cuda: if use_cuda_direct {
+                Some(on_external_moe_cuda_cb)
+            } else {
+                None
+            },
         };
 
         let regex_ptr = if cpu_regex.is_empty() {
@@ -1122,13 +1213,27 @@ impl LoadedEngine {
         let kv_type_c =
             CString::new(params.kv_type.as_str()).context("kv_type contains NUL")?;
         let load_telemetry = KernelTelemetry::read();
+        // When all MoE layers use the external pure-Rust backend (with its own
+        // `MoeThreadPool` on `params.threads` cores) and CUDA handles all dense
+        // attention/DeltaNet layers, GGML CPU only executes `token_embd` lookup
+        // and single-threaded `ggml_map_custom3` callbacks. Running GGML CPU with
+        // 1 thread avoids 40x/token OpenMP fork/join + barrier spin contention.
+        let ggml_threads = if has_oxf
+            && external_moe_first_layer == 0
+            && cpu_regex.is_empty()
+            && crate::cuda_moe::cuda_free_vram_bytes() > 0
+        {
+            1
+        } else {
+            params.threads
+        };
         let engine = unsafe {
             oxide_engine_create(
                 path_c.as_ptr(),
                 regex_ptr,
                 99,
                 params.n_ctx,
-                params.threads,
+                ggml_threads,
                 ssd_stream,
                 ssd_stream,
                 external_moe_first_layer,
@@ -1733,9 +1838,13 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
         } else {
             "pure-Rust AVX2 compute"
         };
+        let pf_wait_ms = oxf.io_prefetch_wait_time.as_secs_f64() * 1000.0;
+        let miss_wait_ms = (oxf.io_time.saturating_sub(oxf.io_prefetch_wait_time)).as_secs_f64() * 1000.0;
         println!(
-            "  .oxf timing: I/O stall {:.1} ms (service {:.1} ms, overlap {:.1} ms, {:.2} MiB, {} SQEs) | {} {:.1} ms ({} layer calls)",
+            "  .oxf timing: I/O stall {:.1} ms (pf_wait {:.1} ms, miss_wait {:.1} ms, service {:.1} ms, overlap {:.1} ms, {:.2} MiB, {} SQEs) | {} {:.1} ms ({} layer calls)",
             oxf.io_time.as_secs_f64() * 1000.0,
+            pf_wait_ms,
+            miss_wait_ms,
             oxf.io_service_time.as_secs_f64() * 1000.0,
             oxf.io_overlap_time.as_secs_f64() * 1000.0,
             oxf.bytes_read as f64 / MIB,
@@ -1746,11 +1855,14 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
         );
         let rf_sqes = oxf.read_fixed_sqes();
         let total_reader_sqes = rf_sqes + oxf.read_normal_sqes();
+        let d2h_wait_ms = oxf.d2h_wait_time.as_secs_f64() * 1000.0;
         println!(
-            "  .oxf breakdown (host): CPU pool {:.1} ms | GPU launch {:.1} ms | GPU finish wait {:.1} ms | VRAM upload {:.1} ms | stage acquire {:.1} ms | ReadFixed {} / {} SQEs (fallbacks {})",
+            "  .oxf breakdown (host): CPU pool {:.1} ms | GPU launch {:.1} ms | GPU finish wait {:.1} ms | d2h_wait {:.1} ms | pf_launch {:.1} ms | VRAM upload {:.1} ms | stage acquire {:.1} ms | ReadFixed {} / {} SQEs (fallbacks {})",
             oxf.cpu_compute_time.as_secs_f64() * 1000.0,
             oxf.gpu_launch_host_time.as_secs_f64() * 1000.0,
             oxf.gpu_finish_wait_time.as_secs_f64() * 1000.0,
+            d2h_wait_ms,
+            oxf.prefetch_launch_time.as_secs_f64() * 1000.0,
             oxf.vram_upload_time.as_secs_f64() * 1000.0,
             oxf.stage_acquire_wait_time.as_secs_f64() * 1000.0,
             rf_sqes,
@@ -1765,9 +1877,11 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
         };
         let total_wall_ms = gen_stats.pp_ms + gen_stats.tg_ms;
         let moe_wall_ms = (oxf.io_time + oxf.compute_time).as_secs_f64() * 1000.0;
-        let est_non_moe_ms = (total_wall_ms - moe_wall_ms).max(0.0);
+        let forward_layer_ms = oxf.forward_layer_time.as_secs_f64() * 1000.0;
+        let rust_overhead_ms = (forward_layer_ms - moe_wall_ms - d2h_wait_ms).max(0.0);
+        let true_non_moe_ms = (total_wall_ms - (forward_layer_ms - d2h_wait_ms)).max(0.0);
         println!(
-            "  .oxf prefetch & layout: prefetch {:.1}% useful ({} / {}) | coalescing: {} exact-adj, {} <=64KiB of {} miss reads ({} batches) | est. non-MoE: ~{:.1} ms",
+            "  .oxf prefetch & layout: prefetch {:.1}% useful ({} / {}) | coalescing: {} exact-adj, {} <=64KiB of {} miss reads ({} batches) | rust host {:.1} ms | true non-MoE: ~{:.1} ms",
             pf_pct,
             oxf.prefetch_useful,
             pf_eval,
@@ -1775,7 +1889,8 @@ pub fn run_inference(path: &Path, params: &InferenceParams) -> Result<()> {
             oxf.coalesceable_within_64k,
             oxf.miss_requests,
             oxf.miss_batches,
-            est_non_moe_ms
+            rust_overhead_ms,
+            true_non_moe_ms
         );
         if let Some(ref vram) = oxf.vram {
             let v_tot = vram.vram_hits + vram.vram_misses;

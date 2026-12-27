@@ -27,6 +27,7 @@ typedef struct OxideMoeCallbacks {
     void (*on_expert_tensor)(void * user_data, int32_t layer, int32_t kind, void * base_ptr,
                              uint64_t stride_bytes, uint64_t total_bytes);
     llama_external_moe_fn on_external_moe;
+    llama_external_moe_cuda_fn on_external_moe_cuda;
 } OxideMoeCallbacks;
 
 typedef struct OxideGenStats {
@@ -323,6 +324,16 @@ extern "C" OxideEngine * oxide_engine_create(const char * model_path,
     }
 
     try {
+#if !defined(_WIN32)
+        // With external MoE streaming, keep large CPU-side weights (e.g. token_embd)
+        // safely mmapped/unpinned while preserving small (~2 MiB) CUDA_Host pinned
+        // staging buffers for fast async D2H/H2D graph split transfers.
+        if (external_moe_first_layer >= 0 &&
+            std::getenv("GGML_CUDA_NO_PINNED") == nullptr &&
+            std::getenv("GGML_CUDA_NO_PINNED_WEIGHTS") == nullptr) {
+            setenv("GGML_CUDA_NO_PINNED_WEIGHTS", "1", 0);
+        }
+#endif
         llama_backend_init();
 
         OxideEngine * eng = new OxideEngine();
@@ -383,6 +394,7 @@ extern "C" OxideEngine * oxide_engine_create(const char * model_path,
             cparams.cb_eval_user_data = nullptr;
         }
         cparams.external_moe_fn = cbs.on_external_moe;
+        cparams.external_moe_cuda_fn = cbs.on_external_moe_cuda;
         cparams.external_moe_user_data = cbs.user_data;
         const bool enable_mtp = eng->mtp_drafts > 0 && llama_model_n_nextn_layer(eng->model) > 0;
         cparams.mtp = enable_mtp;

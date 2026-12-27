@@ -2,6 +2,8 @@
 //! fused CUDA `IQ3_S`/`Q4_K` SwiGLU MoE kernel (`csrc/cuda_moe.cu`).
 
 use crate::cache::ExpertKey;
+#[cfg(oxide_cuda)]
+use crate::cache::LayerBitset;
 use crate::moe_compute::{MoeGeometry, SlotPrecision};
 use anyhow::{anyhow, bail, Result};
 use std::collections::BTreeMap;
@@ -345,6 +347,126 @@ extern "C" {
     ) -> bool;
 
     fn oxide_cuda_free_vram_bytes() -> usize;
+
+    fn oxide_cuda_moe_begin_d2h(
+        ctx: *mut c_void,
+        stream_ptr: *mut c_void,
+        x_dev: *const f32,
+        ids_dev: *const i32,
+        probs_dev: *const f32,
+        hidden_dim: i32,
+        n_used: i32,
+        n_expert: i32,
+        out_h_x: *mut *const f32,
+        out_h_ids: *mut *const i32,
+        out_h_probs: *mut *const f32,
+    ) -> bool;
+
+    fn oxide_cuda_moe_wait_d2h(ctx: *mut c_void) -> bool;
+
+    fn oxide_cuda_moe_launch_direct_mixed_async(
+        ctx: *mut c_void,
+        stream_ptr: *mut c_void,
+        x_dev: *const f32,
+        dst_dev: *mut f32,
+        accumulate: bool,
+        slot_indices: *const u32,
+        weights: *const f32,
+        k: i32,
+        hidden_dim: i32,
+        inter_dim: i32,
+        gate_ttypes: *const u32,
+        up_ttypes: *const u32,
+        down_ttypes: *const u32,
+        gate_lens: *const usize,
+        up_lens: *const usize,
+    ) -> bool;
+
+    fn oxide_cuda_moe_acquire_cpu_out(ctx: *mut c_void, hidden_dim: i32) -> *mut f32;
+
+    fn oxide_cuda_moe_commit_cpu_out(
+        ctx: *mut c_void,
+        stream_ptr: *mut c_void,
+        dst_dev: *mut f32,
+        hidden_dim: i32,
+        accumulate: bool,
+    ) -> bool;
+
+    fn oxide_cuda_moe_zero_dev(stream_ptr: *mut c_void, dst_dev: *mut f32, n_floats: i32) -> bool;
+
+    fn oxide_cuda_moe_d2h_sync(
+        stream_ptr: *mut c_void,
+        dev_src: *const c_void,
+        host_dst: *mut c_void,
+        bytes: usize,
+    ) -> bool;
+
+    fn oxide_cuda_moe_h2d_sync(
+        stream_ptr: *mut c_void,
+        host_src: *const c_void,
+        dev_dst: *mut c_void,
+        bytes: usize,
+    ) -> bool;
+}
+
+#[cfg(oxide_cuda)]
+pub fn cuda_zero_dev(stream: *mut std::ffi::c_void, dst_dev: *mut f32, n_floats: usize) -> Result<()> {
+    if n_floats == 0 {
+        return Ok(());
+    }
+    let ok = unsafe { oxide_cuda_moe_zero_dev(stream, dst_dev, n_floats as i32) };
+    if !ok {
+        bail!("oxide_cuda_moe_zero_dev failed");
+    }
+    Ok(())
+}
+
+#[cfg(oxide_cuda)]
+pub fn cuda_d2h_sync<T>(
+    stream: *mut std::ffi::c_void,
+    dev_src: *const T,
+    host_dst: &mut [T],
+) -> Result<()> {
+    let bytes = std::mem::size_of_val(host_dst);
+    if bytes == 0 {
+        return Ok(());
+    }
+    let ok = unsafe {
+        oxide_cuda_moe_d2h_sync(
+            stream,
+            dev_src as *const c_void,
+            host_dst.as_mut_ptr() as *mut c_void,
+            bytes,
+        )
+    };
+    if !ok {
+        bail!("oxide_cuda_moe_d2h_sync failed");
+    }
+    Ok(())
+}
+
+#[cfg(oxide_cuda)]
+pub fn cuda_h2d_sync<T>(
+    stream: *mut std::ffi::c_void,
+    host_src: &[T],
+    dev_dst: *mut T,
+) -> Result<()> {
+    let bytes = std::mem::size_of_val(host_src);
+    if bytes == 0 {
+        return Ok(());
+    }
+    let ok = unsafe {
+        oxide_cuda_moe_h2d_sync(
+            stream,
+            host_src.as_ptr() as *const c_void,
+            dev_dst as *mut c_void,
+            bytes,
+        )
+    };
+    if !ok {
+        bail!("oxide_cuda_moe_h2d_sync failed");
+    }
+    Ok(())
 }
 
 /// Query currently free GPU VRAM in bytes (0 if CUDA is unavailable).
@@ -364,6 +486,7 @@ struct VramEntry {
 #[cfg(oxide_cuda)]
 struct SlabClass {
     cap: usize,
+    slot_range: (usize, usize),
     free_slots: Vec<u32>,
     hit_counts: std::collections::BTreeMap<u16, u32>,
 }
@@ -378,8 +501,13 @@ pub struct VramExpertPool {
     stage_bytes: usize,
     tick: u64,
     entries: HashMap<ExpertKey, VramEntry>,
+    resident: LayerBitset,
     classes: Vec<SlabClass>,
     slot_caps: Vec<usize>,
+    /// Contiguous L1-resident slot metadata mirroring `entries` for fast exact eviction scans.
+    slot_keys: Vec<Option<ExpertKey>>,
+    slot_hits: Vec<u16>,
+    slot_last_used: Vec<u64>,
     pub vram_hits: u64,
     pub vram_misses: u64,
     pub vram_uploads: u64,
@@ -457,6 +585,7 @@ impl VramExpertPool {
             .zip(layout.class_slot_ranges.iter())
             .map(|(&cap, &(start, end))| SlabClass {
                 cap,
+                slot_range: (start, end),
                 free_slots: (start as u32..end as u32).rev().collect(),
                 hit_counts: std::collections::BTreeMap::new(),
             })
@@ -470,8 +599,12 @@ impl VramExpertPool {
             stage_bytes: aligned_stage,
             tick: 0,
             entries: HashMap::with_capacity(num_slots),
+            resident: LayerBitset::new(),
             classes,
             slot_caps: layout.slot_caps,
+            slot_keys: vec![None; num_slots],
+            slot_hits: vec![u16::MAX; num_slots],
+            slot_last_used: vec![0; num_slots],
             slot_precisions: vec![None; num_slots],
             scratch_gate_ttypes: Vec::with_capacity(num_slots.max(8)),
             scratch_up_ttypes: Vec::with_capacity(num_slots.max(8)),
@@ -553,8 +686,16 @@ impl VramExpertPool {
         self.total_slab_bytes as f64 / (1024.0 * 1024.0)
     }
 
+    #[inline]
     pub fn contains(&self, key: &ExpertKey) -> bool {
-        self.entries.contains_key(key)
+        let hit = self.resident.contains(*key);
+        debug_assert_eq!(hit, self.entries.contains_key(key));
+        hit
+    }
+
+    #[inline]
+    pub fn resident_layer_words(&self, layer: u32) -> &[u64] {
+        self.resident.layer_words(layer)
     }
 
     fn inc_class_hit(&mut self, class_idx: u8, hits: u16) {
@@ -579,6 +720,7 @@ impl VramExpertPool {
     pub fn decay_hits(&mut self) {
         for entry in self.entries.values_mut() {
             entry.hits >>= 1;
+            self.slot_hits[entry.slot as usize] = entry.hits;
         }
         for class in &mut self.classes {
             class.hit_counts.clear();
@@ -598,6 +740,7 @@ impl VramExpertPool {
             if old_hits != hits {
                 let class_idx = entry.class_idx;
                 entry.hits = hits;
+                self.slot_hits[entry.slot as usize] = hits;
                 Some((class_idx, old_hits))
             } else {
                 None
@@ -702,19 +845,72 @@ impl VramExpertPool {
             }
         }
         // Exact-class eviction first, then upward spill only if exact class is fully protected.
-        let (victim_key, victim_entry) = self
-            .entries
-            .iter()
-            .filter(|(k, e)| e.class_idx as usize == min_c && !protected.contains(k))
-            .min_by_key(|(k, e)| (e.hits, e.last_used, k.layer, k.expert))
-            .or_else(|| {
-                self.entries
-                    .iter()
-                    .filter(|(k, e)| e.class_idx as usize > min_c && !protected.contains(k))
-                    .min_by_key(|(k, e)| (e.hits, e.last_used, k.layer, k.expert))
-            })
-            .ok_or_else(|| anyhow!("no evictable VRAM slot available for {bytes} bytes"))?;
-        Ok((victim_entry.slot, victim_entry.class_idx, Some(*victim_key)))
+        // Use the class hit-count BTreeMap to find the exact minimum unprotected hit count
+        // in O(1), then scan only the contiguous L1-resident `slot_hits[start..end]` slice.
+        if let Some(target_hits) = self.min_unprotected_hits_in_class(min_c, protected) {
+            let (start, end) = self.classes[min_c].slot_range;
+            let mut best: Option<(u32, ExpertKey, u64)> = None;
+            for s in start..end {
+                if self.slot_hits[s] != target_hits {
+                    continue;
+                }
+                let Some(k) = self.slot_keys[s] else {
+                    continue;
+                };
+                if protected.contains(&k) {
+                    continue;
+                }
+                let lu = self.slot_last_used[s];
+                let replace = match best {
+                    None => true,
+                    Some((_, bk, blu)) => (lu, k.layer, k.expert) < (blu, bk.layer, bk.expert),
+                };
+                if replace {
+                    best = Some((s as u32, k, lu));
+                }
+            }
+            if let Some((slot, k, _)) = best {
+                return Ok((slot, min_c as u8, Some(k)));
+            }
+        }
+        // Upward spill: find the minimum hit count across all larger classes.
+        let mut spill_best: Option<(u32, u8, ExpertKey, u16, u64)> = None;
+        for c in (min_c + 1)..self.classes.len() {
+            let Some(target_hits) = self.min_unprotected_hits_in_class(c, protected) else {
+                continue;
+            };
+            if let Some((_, _, _, bh, _)) = spill_best {
+                if target_hits > bh {
+                    continue;
+                }
+            }
+            let (start, end) = self.classes[c].slot_range;
+            for s in start..end {
+                if self.slot_hits[s] != target_hits {
+                    continue;
+                }
+                let Some(k) = self.slot_keys[s] else {
+                    continue;
+                };
+                if protected.contains(&k) {
+                    continue;
+                }
+                let lu = self.slot_last_used[s];
+                let replace = match spill_best {
+                    None => true,
+                    Some((_, _, bk, bh, blu)) => {
+                        (target_hits, lu, k.layer, k.expert) < (bh, blu, bk.layer, bk.expert)
+                    }
+                };
+                if replace {
+                    spill_best = Some((s as u32, c as u8, k, target_hits, lu));
+                }
+            }
+        }
+        if let Some((slot, c_idx, k, _, _)) = spill_best {
+            return Ok((slot, c_idx, Some(k)));
+        }
+        bail!("no evictable VRAM slot available for {bytes} bytes")
     }
 
     fn commit_selected_slot(
@@ -725,9 +921,13 @@ impl VramExpertPool {
     ) {
         if let Some(victim) = evicted_victim {
             let evicted = self.entries.remove(&victim).expect("victim existed");
+            self.resident.clear(victim);
             debug_assert_eq!(evicted.slot, slot);
             debug_assert_eq!(evicted.class_idx, class_idx);
             self.dec_class_hit(evicted.class_idx, evicted.hits);
+            self.slot_keys[slot as usize] = None;
+            self.slot_hits[slot as usize] = u16::MAX;
+            self.slot_last_used[slot as usize] = 0;
             self.slot_precisions[slot as usize] = None;
             self.vram_evictions += 1;
         } else {
@@ -748,8 +948,10 @@ impl VramExpertPool {
             let new_hits = entry.hits.saturating_add(1);
             let slot = entry.slot;
             let class_idx = entry.class_idx;
+            self.slot_last_used[slot as usize] = self.tick;
             if new_hits != old_hits {
                 entry.hits = new_hits;
+                self.slot_hits[slot as usize] = new_hits;
                 Some((slot, Some((class_idx, old_hits, new_hits))))
             } else {
                 Some((slot, None))
@@ -841,6 +1043,7 @@ impl VramExpertPool {
             }
             self.tick = self.tick.wrapping_add(1);
             entry.last_used = self.tick;
+            self.slot_last_used[slot as usize] = self.tick;
             return Ok(slot);
         }
 
@@ -865,6 +1068,10 @@ impl VramExpertPool {
                 hits: initial_hits,
             },
         );
+        self.slot_keys[slot as usize] = Some(key);
+        self.slot_hits[slot as usize] = initial_hits;
+        self.slot_last_used[slot as usize] = self.tick;
+        self.resident.set(key);
         self.inc_class_hit(class_idx, initial_hits);
         self.slot_precisions[slot as usize] = precision;
         self.vram_uploads += 1;
@@ -1026,6 +1233,7 @@ impl VramExpertPool {
             }
             self.tick = self.tick.wrapping_add(1);
             entry.last_used = self.tick;
+            self.slot_last_used[slot as usize] = self.tick;
             self.release_stage(stage_idx);
             return Ok(slot);
         }
@@ -1058,6 +1266,10 @@ impl VramExpertPool {
                 hits: initial_hits,
             },
         );
+        self.slot_keys[slot as usize] = Some(key);
+        self.slot_hits[slot as usize] = initial_hits;
+        self.slot_last_used[slot as usize] = self.tick;
+        self.resident.set(key);
         self.inc_class_hit(class_idx, initial_hits);
         self.slot_precisions[slot as usize] = precision;
         self.vram_uploads += 1;
@@ -1344,6 +1556,124 @@ impl VramExpertPool {
         };
         if !ok {
             bail!("oxide_cuda_moe_forward failed");
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_d2h_inputs(
+        &mut self,
+        stream: *mut std::ffi::c_void,
+        x_dev: *const f32,
+        ids_dev: *const i32,
+        probs_dev: *const f32,
+        hidden_dim: usize,
+        n_used: usize,
+        n_expert: usize,
+    ) -> Result<(*const f32, *const i32, *const f32)> {
+        let mut h_x: *const f32 = std::ptr::null();
+        let mut h_ids: *const i32 = std::ptr::null();
+        let mut h_probs: *const f32 = std::ptr::null();
+        let ok = unsafe {
+            oxide_cuda_moe_begin_d2h(
+                self.ctx,
+                stream,
+                x_dev,
+                ids_dev,
+                probs_dev,
+                hidden_dim as i32,
+                n_used as i32,
+                n_expert as i32,
+                &mut h_x,
+                &mut h_ids,
+                &mut h_probs,
+            )
+        };
+        if !ok || h_x.is_null() || h_ids.is_null() || h_probs.is_null() {
+            bail!("oxide_cuda_moe_begin_d2h failed");
+        }
+        Ok((h_x, h_ids, h_probs))
+    }
+
+    pub fn wait_d2h_inputs(&mut self) -> Result<()> {
+        let ok = unsafe { oxide_cuda_moe_wait_d2h(self.ctx) };
+        if !ok {
+            bail!("oxide_cuda_moe_wait_d2h failed");
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_direct_mixed_async(
+        &mut self,
+        stream: *mut std::ffi::c_void,
+        x_dev: *const f32,
+        dst_dev: *mut f32,
+        accumulate: bool,
+        slot_indices: &[u32],
+        weights: &[f32],
+        precisions: &[SlotPrecision],
+        geom: &MoeGeometry,
+    ) -> Result<()> {
+        if slot_indices.is_empty() {
+            return Ok(());
+        }
+        if slot_indices.len() != weights.len() || slot_indices.len() != precisions.len() {
+            bail!("mixed-precision direct launch length mismatch");
+        }
+        self.validate_slot_precisions(slot_indices, precisions)?;
+        self.fill_mixed_scratch(precisions);
+        let ok = unsafe {
+            oxide_cuda_moe_launch_direct_mixed_async(
+                self.ctx,
+                stream,
+                x_dev,
+                dst_dev,
+                accumulate,
+                slot_indices.as_ptr(),
+                weights.as_ptr(),
+                slot_indices.len() as i32,
+                geom.hidden_dim as i32,
+                geom.inter_dim as i32,
+                self.scratch_gate_ttypes.as_ptr(),
+                self.scratch_up_ttypes.as_ptr(),
+                self.scratch_down_ttypes.as_ptr(),
+                self.scratch_gate_lens.as_ptr(),
+                self.scratch_up_lens.as_ptr(),
+            )
+        };
+        if !ok {
+            bail!("oxide_cuda_moe_launch_direct_mixed_async failed");
+        }
+        Ok(())
+    }
+
+    pub fn acquire_cpu_out(&mut self, hidden_dim: usize) -> Result<*mut f32> {
+        let ptr = unsafe { oxide_cuda_moe_acquire_cpu_out(self.ctx, hidden_dim as i32) };
+        if ptr.is_null() {
+            bail!("oxide_cuda_moe_acquire_cpu_out failed");
+        }
+        Ok(ptr)
+    }
+
+    pub fn commit_cpu_out(
+        &mut self,
+        stream: *mut std::ffi::c_void,
+        dst_dev: *mut f32,
+        hidden_dim: usize,
+        accumulate: bool,
+    ) -> Result<()> {
+        let ok = unsafe {
+            oxide_cuda_moe_commit_cpu_out(
+                self.ctx,
+                stream,
+                dst_dev,
+                hidden_dim as i32,
+                accumulate,
+            )
+        };
+        if !ok {
+            bail!("oxide_cuda_moe_commit_cpu_out failed");
         }
         Ok(())
     }
@@ -2581,10 +2911,67 @@ mod tests {
             Some(spill_min.unwrap_or(u16::MAX))
         }
 
+        fn brute_force_select(
+            pool: &VramExpertPool,
+            bytes: usize,
+            protected: &[ExpertKey],
+        ) -> Option<(u32, u8, Option<ExpertKey>)> {
+            let min_c = pool.classes.iter().position(|c| c.cap >= bytes)?;
+            for c in min_c..pool.classes.len() {
+                if let Some(&slot) = pool.classes[c].free_slots.last() {
+                    return Some((slot, c as u8, None));
+                }
+            }
+            let exact = pool
+                .entries
+                .iter()
+                .filter(|(k, e)| e.class_idx as usize == min_c && !protected.contains(k))
+                .min_by_key(|(k, e)| (e.hits, e.last_used, k.layer, k.expert))
+                .map(|(k, e)| (e.slot, e.class_idx, Some(*k)));
+            if exact.is_some() {
+                return exact;
+            }
+            pool.entries
+                .iter()
+                .filter(|(k, e)| e.class_idx as usize > min_c && !protected.contains(k))
+                .min_by_key(|(k, e)| (e.hits, e.last_used, k.layer, k.expert))
+                .map(|(k, e)| (e.slot, e.class_idx, Some(*k)))
+        }
+
         fn assert_eq_bf(pool: &VramExpertPool, bytes: usize, protected: &[ExpertKey]) {
             let got = pool.min_unprotected_hits_for(bytes, protected);
             let expected = brute_force(pool, bytes, protected);
             assert_eq!(got, expected, "bytes={bytes} protected={protected:?}");
+            let got_sel = pool.select_slot_for_upload(bytes, protected).ok();
+            let exp_sel = brute_force_select(pool, bytes, protected);
+            assert_eq!(
+                got_sel, exp_sel,
+                "select_slot_for_upload mismatch bytes={bytes} protected={protected:?}"
+            );
+        }
+
+        fn insert_test_entry(
+            pool: &mut VramExpertPool,
+            key: ExpertKey,
+            slot: u32,
+            class_idx: u8,
+            last_used: u64,
+            hits: u16,
+        ) {
+            pool.entries.insert(
+                key,
+                VramEntry {
+                    slot,
+                    class_idx,
+                    last_used,
+                    hits,
+                },
+            );
+            pool.resident.set(key);
+            pool.inc_class_hit(class_idx, hits);
+            pool.slot_keys[slot as usize] = Some(key);
+            pool.slot_hits[slot as usize] = hits;
+            pool.slot_last_used[slot as usize] = last_used;
         }
 
         // Two classes: class 0 has 2 slots (cap 128), class 1 has 2 slots (cap 256).
@@ -2596,19 +2983,25 @@ mod tests {
             stage_bytes: 256,
             tick: 0,
             entries: std::collections::HashMap::new(),
+            resident: LayerBitset::new(),
             classes: vec![
                 SlabClass {
                     cap: 128,
+                    slot_range: (0, 2),
                     free_slots: vec![1, 0], // pop() gives 0 then 1
                     hit_counts: std::collections::BTreeMap::new(),
                 },
                 SlabClass {
                     cap: 256,
+                    slot_range: (2, 4),
                     free_slots: vec![3, 2],
                     hit_counts: std::collections::BTreeMap::new(),
                 },
             ],
             slot_caps: vec![128, 128, 256, 256],
+            slot_keys: vec![None; 4],
+            slot_hits: vec![u16::MAX; 4],
+            slot_last_used: vec![0; 4],
             vram_hits: 0,
             vram_misses: 0,
             vram_uploads: 0,
@@ -2632,57 +3025,21 @@ mod tests {
 
         // Insert into class 0 (simulate upload insert path).
         let slot0 = pool.classes[0].free_slots.pop().unwrap();
-        pool.entries.insert(
-            k(0, 0),
-            VramEntry {
-                slot: slot0,
-                class_idx: 0,
-                last_used: 1,
-                hits: 5,
-            },
-        );
-        pool.inc_class_hit(0, 5);
+        insert_test_entry(&mut pool, k(0, 0), slot0, 0, 1, 5);
         assert_eq_bf(&pool, 64, &[]);
 
         // Insert second class 0 entry.
         let slot1 = pool.classes[0].free_slots.pop().unwrap();
-        pool.entries.insert(
-            k(0, 1),
-            VramEntry {
-                slot: slot1,
-                class_idx: 0,
-                last_used: 2,
-                hits: 2,
-            },
-        );
-        pool.inc_class_hit(0, 2);
+        insert_test_entry(&mut pool, k(0, 1), slot1, 0, 2, 2);
         // class 0 full, class 1 still has free slots => eligible free slot exists.
         assert_eq_bf(&pool, 64, &[]);
         assert_eq_bf(&pool, 200, &[]); // exact class 1 has free slots
 
         // Fill class 1.
         let slot2 = pool.classes[1].free_slots.pop().unwrap();
-        pool.entries.insert(
-            k(1, 0),
-            VramEntry {
-                slot: slot2,
-                class_idx: 1,
-                last_used: 3,
-                hits: 10,
-            },
-        );
-        pool.inc_class_hit(1, 10);
+        insert_test_entry(&mut pool, k(1, 0), slot2, 1, 3, 10);
         let slot3 = pool.classes[1].free_slots.pop().unwrap();
-        pool.entries.insert(
-            k(1, 1),
-            VramEntry {
-                slot: slot3,
-                class_idx: 1,
-                last_used: 4,
-                hits: 1,
-            },
-        );
-        pool.inc_class_hit(1, 1);
+        insert_test_entry(&mut pool, k(1, 1), slot3, 1, 4, 1);
         // All full now.
         assert_eq_bf(&pool, 64, &[]);
         assert_eq_bf(&pool, 200, &[]);
@@ -2732,30 +3089,12 @@ mod tests {
         pool.commit_selected_slot(0, 0, Some(k(0, 0)));
         assert!(!pool.entries.contains_key(&k(0, 0)));
         // slot 0 is now logically free for reuse; mirror real insert path.
-        pool.entries.insert(
-            k(2, 0),
-            VramEntry {
-                slot: 0,
-                class_idx: 0,
-                last_used: 10,
-                hits: 7,
-            },
-        );
-        pool.inc_class_hit(0, 7);
+        insert_test_entry(&mut pool, k(2, 0), 0, 0, 10, 7);
         assert_eq_bf(&pool, 64, &[]);
 
         // Eviction from spill class: free class 0 slot by evicting k(0,1), then force spill scenario.
         pool.commit_selected_slot(1, 0, Some(k(0, 1)));
-        pool.entries.insert(
-            k(2, 1),
-            VramEntry {
-                slot: 1,
-                class_idx: 0,
-                last_used: 11,
-                hits: 1,
-            },
-        );
-        pool.inc_class_hit(0, 1);
+        insert_test_entry(&mut pool, k(2, 1), 1, 0, 11, 1);
         // Now class 0 has hits 7 and 1; class 1 has hits 0 and 0.
         assert_eq_bf(&pool, 64, &[]);
         // Protect exact class so answer must come from spill.
@@ -2770,16 +3109,7 @@ mod tests {
         // Upward spill eviction case: evict from class 1.
         pool.commit_selected_slot(2, 1, Some(k(1, 0)));
         assert!(!pool.entries.contains_key(&k(1, 0)));
-        pool.entries.insert(
-            k(3, 0),
-            VramEntry {
-                slot: 2,
-                class_idx: 1,
-                last_used: 12,
-                hits: 4,
-            },
-        );
-        pool.inc_class_hit(1, 4);
+        insert_test_entry(&mut pool, k(3, 0), 2, 1, 12, 4);
         assert_eq_bf(&pool, 200, &[]);
         assert_eq_bf(&pool, 64, &[k(2, 0), k(2, 1), k(1, 1), k(1, 1)]);
     }
@@ -2788,6 +3118,33 @@ mod tests {
 #[cfg(not(oxide_cuda))]
 pub fn cuda_free_vram_bytes() -> usize {
     0
+}
+
+#[cfg(not(oxide_cuda))]
+pub fn cuda_zero_dev(
+    _stream: *mut std::ffi::c_void,
+    _dst_dev: *mut f32,
+    _n_floats: usize,
+) -> Result<()> {
+    bail!("oxide-flash was built without CUDA support")
+}
+
+#[cfg(not(oxide_cuda))]
+pub fn cuda_d2h_sync<T>(
+    _stream: *mut std::ffi::c_void,
+    _dev_src: *const T,
+    _host_dst: &mut [T],
+) -> Result<()> {
+    bail!("oxide-flash was built without CUDA support")
+}
+
+#[cfg(not(oxide_cuda))]
+pub fn cuda_h2d_sync<T>(
+    _stream: *mut std::ffi::c_void,
+    _host_src: &[T],
+    _dev_dst: *mut T,
+) -> Result<()> {
+    bail!("oxide-flash was built without CUDA support")
 }
 
 /// Tier-1 GPU VRAM slab cache + fused CUDA SwiGLU MoE executor.
@@ -2864,6 +3221,10 @@ impl VramExpertPool {
 
     pub fn contains(&self, _key: &ExpertKey) -> bool {
         false
+    }
+
+    pub fn resident_layer_words(&self, _layer: u32) -> &[u64] {
+        &[]
     }
 
     /// Halve all tracked VRAM hit counts to match TinyLFU periodic aging.
@@ -3046,6 +3407,53 @@ impl VramExpertPool {
         _geom: &MoeGeometry,
         _gate_len: usize,
         _up_len: usize,
+    ) -> Result<()> {
+        bail!("oxide-flash was built without CUDA support; VRAM cache is unavailable")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_d2h_inputs(
+        &mut self,
+        _stream: *mut std::ffi::c_void,
+        _x_dev: *const f32,
+        _ids_dev: *const i32,
+        _probs_dev: *const f32,
+        _hidden_dim: usize,
+        _n_used: usize,
+        _n_expert: usize,
+    ) -> Result<(*const f32, *const i32, *const f32)> {
+        bail!("oxide-flash was built without CUDA support; VRAM cache is unavailable")
+    }
+
+    pub fn wait_d2h_inputs(&mut self) -> Result<()> {
+        bail!("oxide-flash was built without CUDA support; VRAM cache is unavailable")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_direct_mixed_async(
+        &mut self,
+        _stream: *mut std::ffi::c_void,
+        _x_dev: *const f32,
+        _dst_dev: *mut f32,
+        _accumulate: bool,
+        _slot_indices: &[u32],
+        _weights: &[f32],
+        _precisions: &[SlotPrecision],
+        _geom: &MoeGeometry,
+    ) -> Result<()> {
+        bail!("oxide-flash was built without CUDA support; VRAM cache is unavailable")
+    }
+
+    pub fn acquire_cpu_out(&mut self, _hidden_dim: usize) -> Result<*mut f32> {
+        bail!("oxide-flash was built without CUDA support; VRAM cache is unavailable")
+    }
+
+    pub fn commit_cpu_out(
+        &mut self,
+        _stream: *mut std::ffi::c_void,
+        _dst_dev: *mut f32,
+        _hidden_dim: usize,
+        _accumulate: bool,
     ) -> Result<()> {
         bail!("oxide-flash was built without CUDA support; VRAM cache is unavailable")
     }

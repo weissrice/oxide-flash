@@ -1,6 +1,6 @@
 //! Pure-Rust SwiGLU MoE forward pass over packed `.oxf` expert blobs.
 
-use crate::cache::{select_top_k, AlignedExpertCache, ExpertCache, ExpertKey};
+use crate::cache::{select_top_k, select_top_k_into, AlignedExpertCache, ExpertCache, ExpertKey};
 use crate::cuda_moe::VramExpertPool;
 use crate::engine::KernelTelemetry;
 use crate::gguf::{FileSlice, GgufModel, MetaValue, TensorInfo};
@@ -15,6 +15,7 @@ use crate::quant::{
     TTYPE_IQ3_XXS, TTYPE_IQ4_NL, TTYPE_Q2_K, TTYPE_Q3_K, TTYPE_Q4_K, TTYPE_Q5_K, TTYPE_Q6_K,
 };
 use anyhow::{anyhow, bail, Context, Result};
+use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -292,13 +293,159 @@ unsafe fn dot_i8_2rows_avx2(r0: &[i8], r1: &[i8], x: &[i8]) -> (i32, i32) {
     (s0, s1)
 }
 
-/// Predict the top-`top_k` expert IDs for layer `L+1` using quantized INT8
-/// router weights and AVX2 `maddubs` integer dot products.
-pub fn predict_next_layer_experts_q8(
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_i8_4rows_avx2(
+    r0: &[i8],
+    r1: &[i8],
+    r2: &[i8],
+    r3: &[i8],
+    x: &[i8],
+) -> (i32, i32, i32, i32) {
+    use std::arch::x86_64::*;
+    let len = x.len().min(r0.len()).min(r1.len()).min(r2.len()).min(r3.len());
+    let ones16 = _mm256_set1_epi16(1);
+    let mut acc0 = _mm256_setzero_si256();
+    let mut acc1 = _mm256_setzero_si256();
+    let mut acc2 = _mm256_setzero_si256();
+    let mut acc3 = _mm256_setzero_si256();
+    let mut i = 0usize;
+    let n32 = len & !31;
+    let p0 = r0.as_ptr();
+    let p1 = r1.as_ptr();
+    let p2 = r2.as_ptr();
+    let p3 = r3.as_ptr();
+    let px = x.as_ptr();
+    while i < n32 {
+        let vx = _mm256_loadu_si256(px.add(i) as *const __m256i);
+        let abs_x = _mm256_sign_epi8(vx, vx);
+        let v0 = _mm256_loadu_si256(p0.add(i) as *const __m256i);
+        let v1 = _mm256_loadu_si256(p1.add(i) as *const __m256i);
+        let v2 = _mm256_loadu_si256(p2.add(i) as *const __m256i);
+        let v3 = _mm256_loadu_si256(p3.add(i) as *const __m256i);
+        let m0 = _mm256_maddubs_epi16(abs_x, _mm256_sign_epi8(v0, vx));
+        let m1 = _mm256_maddubs_epi16(abs_x, _mm256_sign_epi8(v1, vx));
+        let m2 = _mm256_maddubs_epi16(abs_x, _mm256_sign_epi8(v2, vx));
+        let m3 = _mm256_maddubs_epi16(abs_x, _mm256_sign_epi8(v3, vx));
+        acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(m0, ones16));
+        acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(m1, ones16));
+        acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(m2, ones16));
+        acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(m3, ones16));
+        i += 32;
+    }
+    let mut s0 = hsum256_epi32(acc0);
+    let mut s1 = hsum256_epi32(acc1);
+    let mut s2 = hsum256_epi32(acc2);
+    let mut s3 = hsum256_epi32(acc3);
+    while i < len {
+        let xv = *px.add(i) as i32;
+        s0 += (*p0.add(i) as i32) * xv;
+        s1 += (*p1.add(i) as i32) * xv;
+        s2 += (*p2.add(i) as i32) * xv;
+        s3 += (*p3.add(i) as i32) * xv;
+        i += 1;
+    }
+    (s0, s1, s2, s3)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn quantize_f32_to_i8_avx2(x: &[f32], out: &mut [i8]) -> bool {
+    use std::arch::x86_64::*;
+    let len = x.len().min(out.len());
+    let p = x.as_ptr();
+    let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFFu32 as i32));
+    let mut vmax0 = _mm256_setzero_ps();
+    let mut vmax1 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    let n16 = len & !15;
+    while i < n16 {
+        let a0 = _mm256_and_ps(_mm256_loadu_ps(p.add(i)), abs_mask);
+        let a1 = _mm256_and_ps(_mm256_loadu_ps(p.add(i + 8)), abs_mask);
+        vmax0 = _mm256_max_ps(a0, vmax0);
+        vmax1 = _mm256_max_ps(a1, vmax1);
+        i += 16;
+    }
+    let vmax = _mm256_max_ps(vmax0, vmax1);
+    let hi = _mm256_extractf128_ps(vmax, 1);
+    let lo = _mm256_castps256_ps128(vmax);
+    let m128 = _mm_max_ps(lo, hi);
+    let m64 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+    let m32 = _mm_max_ss(m64, _mm_shuffle_ps(m64, m64, 1));
+    let mut amax = _mm_cvtss_f32(m32);
+    while i < len {
+        let a = (*p.add(i)).abs();
+        if a > amax {
+            amax = a;
+        }
+        i += 1;
+    }
+    if !(amax > 0.0) {
+        return false;
+    }
+    let inv = 127.0 / amax;
+    let vinv = _mm256_set1_ps(inv);
+    let vmin_f = _mm256_set1_ps(-127.0);
+    let vmax_f = _mm256_set1_ps(127.0);
+    let vmin_i = _mm256_set1_epi32(-127);
+    let vmax_i = _mm256_set1_epi32(127);
+    let op = out.as_mut_ptr();
+    i = 0;
+    while i < n16 {
+        let v0 = _mm256_mul_ps(_mm256_loadu_ps(p.add(i)), vinv);
+        let v1 = _mm256_mul_ps(_mm256_loadu_ps(p.add(i + 8)), vinv);
+        let c0 = _mm256_max_ps(_mm256_min_ps(v0, vmax_f), vmin_f);
+        let c1 = _mm256_max_ps(_mm256_min_ps(v1, vmax_f), vmin_f);
+        let q0 = _mm256_max_epi32(vmin_i, _mm256_min_epi32(_mm256_cvtps_epi32(c0), vmax_i));
+        let q1 = _mm256_max_epi32(vmin_i, _mm256_min_epi32(_mm256_cvtps_epi32(c1), vmax_i));
+        let p16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q0, q1), 0b11_01_10_00);
+        let q8 = _mm_packs_epi16(
+            _mm256_castsi256_si128(p16),
+            _mm256_extracti128_si256(p16, 1),
+        );
+        _mm_storeu_si128(op.add(i) as *mut __m128i, q8);
+        i += 16;
+    }
+    while i < len {
+        *op.add(i) = ((*p.add(i)) * inv).round().clamp(-127.0, 127.0) as i8;
+        i += 1;
+    }
+    true
+}
+
+#[inline]
+fn quantize_f32_to_i8_symmetric(x: &[f32], out: &mut [i8]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 availability verified above.
+        return unsafe { quantize_f32_to_i8_avx2(x, out) };
+    }
+    let mut amax = 0.0f32;
+    for &v in x {
+        let a = v.abs();
+        if a > amax {
+            amax = a;
+        }
+    }
+    if !(amax > 0.0) {
+        return false;
+    }
+    let inv = 127.0 / amax;
+    for (dst, &v) in out.iter_mut().zip(x.iter()) {
+        *dst = (v * inv).round().clamp(-127.0, 127.0) as i8;
+    }
+    true
+}
+
+/// Predict the top-`top_k` expert IDs for layer `L+1` into `out` using
+/// quantized INT8 router weights and 4-row unrolled AVX2 `maddubs` dot products.
+pub fn predict_next_layer_experts_q8_into(
     router: &QuantizedRouterWeights,
     x: &[f32],
     top_k: usize,
-) -> Vec<u32> {
+    out: &mut Vec<u32>,
+) {
+    out.clear();
     let n_expert = router.n_expert;
     let hidden_dim = router.hidden_dim;
     if n_expert == 0
@@ -308,20 +455,9 @@ pub fn predict_next_layer_experts_q8(
         || router.scales.len() < n_expert
         || top_k == 0
     {
-        return Vec::new();
+        return;
     }
     let x_slice = &x[..hidden_dim];
-    let mut x_amax = 0.0f32;
-    for &v in x_slice {
-        let a = v.abs();
-        if a > x_amax {
-            x_amax = a;
-        }
-    }
-    if x_amax == 0.0 {
-        return (0..top_k.min(n_expert) as u32).collect();
-    }
-    let x_inv = 127.0 / x_amax;
     let mut stack_q = [0i8; 4096];
     let mut heap_q: Vec<i8>;
     let x_q: &mut [i8] = if hidden_dim <= stack_q.len() {
@@ -330,11 +466,19 @@ pub fn predict_next_layer_experts_q8(
         heap_q = vec![0i8; hidden_dim];
         &mut heap_q[..]
     };
-    for (dst, &v) in x_q.iter_mut().zip(x_slice.iter()) {
-        *dst = (v * x_inv).round().clamp(-127.0, 127.0) as i8;
+    if !quantize_f32_to_i8_symmetric(x_slice, x_q) {
+        out.extend(0..top_k.min(n_expert) as u32);
+        return;
     }
 
-    let mut scores: Vec<(u32, f32)> = Vec::with_capacity(n_expert);
+    let mut stack_scores = [0.0f32; 512];
+    let mut heap_scores: Vec<f32>;
+    let scores: &mut [f32] = if n_expert <= stack_scores.len() {
+        &mut stack_scores[..n_expert]
+    } else {
+        heap_scores = vec![0.0f32; n_expert];
+        &mut heap_scores[..]
+    };
     #[cfg(target_arch = "x86_64")]
     let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
     #[cfg(not(target_arch = "x86_64"))]
@@ -344,35 +488,57 @@ pub fn predict_next_layer_experts_q8(
         #[cfg(target_arch = "x86_64")]
         unsafe {
             let mut e = 0usize;
+            while e + 3 < n_expert {
+                let r0 = &router.qs[e * hidden_dim..(e + 1) * hidden_dim];
+                let r1 = &router.qs[(e + 1) * hidden_dim..(e + 2) * hidden_dim];
+                let r2 = &router.qs[(e + 2) * hidden_dim..(e + 3) * hidden_dim];
+                let r3 = &router.qs[(e + 3) * hidden_dim..(e + 4) * hidden_dim];
+                let (d0, d1, d2, d3) = dot_i8_4rows_avx2(r0, r1, r2, r3, x_q);
+                scores[e] = (d0 as f32) * router.scales[e];
+                scores[e + 1] = (d1 as f32) * router.scales[e + 1];
+                scores[e + 2] = (d2 as f32) * router.scales[e + 2];
+                scores[e + 3] = (d3 as f32) * router.scales[e + 3];
+                e += 4;
+            }
             while e + 1 < n_expert {
                 let r0 = &router.qs[e * hidden_dim..(e + 1) * hidden_dim];
                 let r1 = &router.qs[(e + 1) * hidden_dim..(e + 2) * hidden_dim];
                 let (d0, d1) = dot_i8_2rows_avx2(r0, r1, x_q);
-                scores.push((e as u32, (d0 as f32) * router.scales[e]));
-                scores.push(((e + 1) as u32, (d1 as f32) * router.scales[e + 1]));
+                scores[e] = (d0 as f32) * router.scales[e];
+                scores[e + 1] = (d1 as f32) * router.scales[e + 1];
                 e += 2;
             }
             if e < n_expert {
                 let r0 = &router.qs[e * hidden_dim..(e + 1) * hidden_dim];
                 let d0 = dot_i8_avx2(r0, x_q);
-                scores.push((e as u32, (d0 as f32) * router.scales[e]));
+                scores[e] = (d0 as f32) * router.scales[e];
             }
         }
     } else {
         for e in 0..n_expert {
             let r = &router.qs[e * hidden_dim..(e + 1) * hidden_dim];
             let d = dot_i8_scalar(r, x_q);
-            scores.push((e as u32, (d as f32) * router.scales[e]));
+            scores[e] = (d as f32) * router.scales[e];
         }
     }
 
     let k = top_k.min(n_expert);
-    scores.select_nth_unstable_by(k.saturating_sub(1), |a, b| {
-        b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
-    });
-    scores.truncate(k);
-    scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    scores.into_iter().map(|(id, _)| id).collect()
+    let mut picked = Vec::with_capacity(k);
+    select_top_k_into(scores, k, &mut picked);
+    out.extend(picked.into_iter().map(|id| id as u32));
+}
+
+/// Predict the top-`top_k` expert IDs for layer `L+1` using quantized INT8
+/// router weights and 4-row unrolled AVX2 `maddubs` integer dot products.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn predict_next_layer_experts_q8(
+    router: &QuantizedRouterWeights,
+    x: &[f32],
+    top_k: usize,
+) -> Vec<u32> {
+    let mut out = Vec::with_capacity(top_k.min(router.n_expert));
+    predict_next_layer_experts_q8_into(router, x, top_k, &mut out);
+    out
 }
 
 /// Load tiny F32/F16 router gate matrices (`blk.{L}.ffn_gate_inp.weight`) from
@@ -795,13 +961,26 @@ enum MoePoolJob {
 }
 
 struct MoePoolShared {
-    job: Mutex<(u64, Option<MoePoolJob>)>,
+    /// Single-writer, multi-reader job slot synchronized via `gen_atomic`
+    /// (`SeqCst`/`Acquire`) and `done_count` (`Release`/`Acquire`).
+    /// The main thread only writes `job_slot` after `wait_workers()` has
+    /// confirmed every worker finished the prior generation.
+    job_slot: UnsafeCell<Option<MoePoolJob>>,
+    sleep_lock: Mutex<()>,
     cv: Condvar,
+    sleeping_workers: AtomicUsize,
     gen_atomic: AtomicUsize,
     done_count: AtomicUsize,
     shutdown: AtomicBool,
     partials: Mutex<Vec<Vec<f32>>>,
 }
+
+// SAFETY: `job_slot` is exclusively written by the owning `MoeThreadPool`
+// (`&mut self`) while no worker is active (`done_count == worker_count`),
+// published via `gen_atomic.store(..., SeqCst)`, and only read by workers
+// after `gen_atomic.load(Acquire)` observes the new generation and before
+// `done_count.fetch_add(1, Release)` releases it.
+unsafe impl Sync for MoePoolShared {}
 
 #[inline]
 fn exec_row_gate_up(
@@ -882,6 +1061,7 @@ struct MoeThreadPool {
     shared: Arc<MoePoolShared>,
     handles: Vec<std::thread::JoinHandle<()>>,
     num_threads: usize,
+    cur_gen: usize,
     /// Scratch buffers for worker 0 (main thread) so we never allocate per layer.
     x_q8: Vec<BlockQ8K>,
     main_acc: Vec<f32>,
@@ -901,8 +1081,10 @@ impl MoeThreadPool {
             initial_partials.push(vec![0.0f32; hidden_dim]);
         }
         let shared = Arc::new(MoePoolShared {
-            job: Mutex::new((0, None)),
+            job_slot: UnsafeCell::new(None),
+            sleep_lock: Mutex::new(()),
             cv: Condvar::new(),
+            sleeping_workers: AtomicUsize::new(0),
             gen_atomic: AtomicUsize::new(0),
             done_count: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
@@ -922,36 +1104,53 @@ impl MoeThreadPool {
                 let mut seen_gen: usize = 0;
 
                 loop {
-                    // Fast spin-wait for back-to-back MoE layers (~400 iterations)
+                    // Lock-free spin-wait (~4000 PAUSE iterations ~= 40-60 us) so
+                    // back-to-back GateUp -> Down -> RouterPredict dispatches wake
+                    // workers without a futex syscall or mutex contention.
                     let mut spins = 0usize;
-                    while shared_ref.gen_atomic.load(Ordering::Acquire) == seen_gen {
+                    let cur_gen = loop {
+                        let g = shared_ref.gen_atomic.load(Ordering::Acquire);
+                        if g != seen_gen {
+                            break g;
+                        }
                         if shared_ref.shutdown.load(Ordering::Acquire) {
                             return;
                         }
-                        if spins < 400 {
+                        if spins < 4000 {
                             std::hint::spin_loop();
                             spins += 1;
                         } else {
-                            let guard = shared_ref.job.lock().unwrap();
-                            drop(shared_ref.cv.wait_while(guard, |(g, _)| {
-                                *g as usize == seen_gen
-                                    && !shared_ref.shutdown.load(Ordering::Acquire)
-                            }));
-                            break;
+                            shared_ref.sleeping_workers.fetch_add(1, Ordering::SeqCst);
+                            let g2 = shared_ref.gen_atomic.load(Ordering::SeqCst);
+                            if g2 != seen_gen {
+                                shared_ref.sleeping_workers.fetch_sub(1, Ordering::Relaxed);
+                                break g2;
+                            }
+                            if shared_ref.shutdown.load(Ordering::SeqCst) {
+                                shared_ref.sleeping_workers.fetch_sub(1, Ordering::Relaxed);
+                                return;
+                            }
+                            {
+                                let guard = shared_ref.sleep_lock.lock().unwrap();
+                                drop(shared_ref.cv.wait_while(guard, |_| {
+                                    shared_ref.gen_atomic.load(Ordering::Acquire) == seen_gen
+                                        && !shared_ref.shutdown.load(Ordering::Acquire)
+                                }));
+                            }
+                            shared_ref.sleeping_workers.fetch_sub(1, Ordering::Relaxed);
+                            spins = 0;
                         }
-                    }
+                    };
                     if shared_ref.shutdown.load(Ordering::Acquire) {
                         return;
                     }
-
-                    let (cur_gen, job_opt) = {
-                        let guard = shared_ref.job.lock().unwrap();
-                        (guard.0 as usize, guard.1)
-                    };
-                    if cur_gen == seen_gen {
-                        continue;
-                    }
                     seen_gen = cur_gen;
+
+                    // SAFETY: `gen_atomic` Acquire/SeqCst load synchronized-with the
+                    // main thread's SeqCst store after writing `job_slot`, and the
+                    // main thread will not overwrite `job_slot` until all workers
+                    // finish and signal `done_count` via `DoneGuard`.
+                    let job_opt = unsafe { *shared_ref.job_slot.get() };
 
                     if let Some(job) = job_opt {
                         // Even a worker panic marks the generation done so the
@@ -1114,6 +1313,7 @@ impl MoeThreadPool {
             shared,
             handles,
             num_threads,
+            cur_gen: 0,
             x_q8: Vec::with_capacity(hidden_dim / QK_K),
             main_acc: vec![0.0f32; hidden_dim],
             main_gate: vec![0.0f32; inter_dim],
@@ -1124,20 +1324,24 @@ impl MoeThreadPool {
         }
     }
 
-    fn dispatch_and_wait(&self, job: MoePoolJob) {
+    fn dispatch_and_wait(&mut self, job: MoePoolJob) {
         let worker_count = self.handles.len();
         if worker_count == 0 {
             return;
         }
-        self.shared.done_count.store(0, Ordering::Release);
-        let next_gen = {
-            let mut guard = self.shared.job.lock().unwrap();
-            let g = guard.0 + 1;
-            *guard = (g, Some(job));
-            g as usize
-        };
-        self.shared.gen_atomic.store(next_gen, Ordering::Release);
-        self.shared.cv.notify_all();
+        self.shared.done_count.store(0, Ordering::Relaxed);
+        // SAFETY: All workers completed the previous generation before `wait_workers`
+        // returned, so no worker is reading `job_slot`.
+        unsafe {
+            *self.shared.job_slot.get() = Some(job);
+        }
+        let next_gen = self.cur_gen.wrapping_add(1);
+        self.cur_gen = next_gen;
+        self.shared.gen_atomic.store(next_gen, Ordering::SeqCst);
+        if self.shared.sleeping_workers.load(Ordering::SeqCst) > 0 {
+            let _guard = self.shared.sleep_lock.lock().unwrap();
+            self.shared.cv.notify_all();
+        }
     }
 
     fn wait_workers(&self) {
@@ -1341,9 +1545,9 @@ impl MoeThreadPool {
 
 impl Drop for MoeThreadPool {
     fn drop(&mut self) {
-        self.shared.shutdown.store(true, Ordering::Release);
+        self.shared.shutdown.store(true, Ordering::SeqCst);
         {
-            let _guard = self.shared.job.lock().unwrap();
+            let _guard = self.shared.sleep_lock.lock().unwrap();
             self.shared.cv.notify_all();
         }
         for handle in self.handles.drain(..) {
@@ -2594,10 +2798,14 @@ pub struct OxfLiveMoeBackend {
     fixed_io_active: bool,
     total_layers: u32,
     pub io_time: Duration,
+    pub io_prefetch_wait_time: Duration,
     pub io_service_time: Duration,
     pub io_overlap_time: Duration,
     pub prefetch_bytes_submitted: u64,
     pub compute_time: Duration,
+    pub forward_layer_time: Duration,
+    pub d2h_wait_time: Duration,
+    pub prefetch_launch_time: Duration,
     pub bytes_read: u64,
     pub sqes: u64,
     pub calls: u64,
@@ -2624,6 +2832,9 @@ pub struct OxfLiveMoeBackend {
     pub miss_requests: u64,
     pub coalesceable_adjacent: u64,
     pub coalesceable_within_64k: u64,
+    /// Reusable scratch buffers for zero-allocation hot-path router nudging.
+    scratch_nudged: Vec<f32>,
+    scratch_picked: Vec<usize>,
 }
 
 fn count_coalesceable_ranges(
@@ -2740,6 +2951,7 @@ impl OxfLiveMoeBackend {
         let end = first + oxf.header.num_layers;
         let num_layers = oxf.header.num_layers as usize;
         let expert_count = oxf.header.expert_count as usize;
+        let expert_used = oxf.header.expert_used_count as usize;
         let mut max_hidden = 0usize;
         let mut max_inter = 0usize;
         let mut max_expert_bytes = 0usize;
@@ -2841,10 +3053,14 @@ impl OxfLiveMoeBackend {
             fixed_io_active,
             total_layers: model.info.block_count,
             io_time: Duration::ZERO,
+            io_prefetch_wait_time: Duration::ZERO,
             io_service_time: Duration::ZERO,
             io_overlap_time: Duration::ZERO,
             prefetch_bytes_submitted: 0,
             compute_time: Duration::ZERO,
+            forward_layer_time: Duration::ZERO,
+            d2h_wait_time: Duration::ZERO,
+            prefetch_launch_time: Duration::ZERO,
             bytes_read: 0,
             sqes: 0,
             calls: 0,
@@ -2871,6 +3087,8 @@ impl OxfLiveMoeBackend {
             miss_requests: 0,
             coalesceable_adjacent: 0,
             coalesceable_within_64k: 0,
+            scratch_nudged: Vec::with_capacity(expert_count),
+            scratch_picked: Vec::with_capacity(expert_used),
         })
     }
 
@@ -2993,6 +3211,123 @@ impl OxfLiveMoeBackend {
         beta + beta_rel * kth_prob
     }
 
+    /// Apply tier-aware router nudging using O(1) per-layer residency bitsets
+    /// and zero-allocation single-pass top-k selection, writing selected expert
+    /// IDs into `selected_ids` and returning how many slots changed vs `orig_ids`.
+    #[allow(clippy::too_many_arguments)]
+    fn nudge_and_select_into(
+        &mut self,
+        layer: u32,
+        probs_tok: &[f32],
+        eff_beta: f32,
+        n_expert: usize,
+        n_used: usize,
+        orig_ids: &[i32],
+        selected_ids: &mut Vec<i32>,
+    ) -> u64 {
+        self.scratch_nudged.clear();
+        self.scratch_nudged.extend_from_slice(&probs_tok[..n_expert]);
+        if let Some(ref vram) = self.vram {
+            let vwords = vram.resident_layer_words(layer);
+            let rwords = self.cache.resident_layer_words(layer);
+            let ram_bonus = eff_beta * 0.5;
+            let max_w = vwords.len().max(rwords.len());
+            for w in 0..max_w {
+                let base = w * 64;
+                if base >= n_expert {
+                    break;
+                }
+                let mut vb = vwords.get(w).copied().unwrap_or(0);
+                let mut rb = rwords.get(w).copied().unwrap_or(0) & !vb;
+                while vb != 0 {
+                    let idx = base + vb.trailing_zeros() as usize;
+                    if idx < n_expert {
+                        self.scratch_nudged[idx] += eff_beta;
+                    }
+                    vb &= vb - 1;
+                }
+                while rb != 0 {
+                    let idx = base + rb.trailing_zeros() as usize;
+                    if idx < n_expert {
+                        self.scratch_nudged[idx] += ram_bonus;
+                    }
+                    rb &= rb - 1;
+                }
+            }
+        } else {
+            for (w, &bits_orig) in self.cache.resident_layer_words(layer).iter().enumerate() {
+                let base = w * 64;
+                if base >= n_expert {
+                    break;
+                }
+                let mut rb = bits_orig;
+                while rb != 0 {
+                    let idx = base + rb.trailing_zeros() as usize;
+                    if idx < n_expert {
+                        self.scratch_nudged[idx] += eff_beta;
+                    }
+                    rb &= rb - 1;
+                }
+            }
+        }
+        select_top_k_into(&self.scratch_nudged[..n_expert], n_used, &mut self.scratch_picked);
+        let mut changed = 0u64;
+        for &eid in &self.scratch_picked {
+            let id = eid as i32;
+            if !orig_ids.contains(&id) {
+                changed += 1;
+            }
+            selected_ids.push(id);
+        }
+        changed
+    }
+
+    fn record_last_layer_and_prefetch(
+        &mut self,
+        layer: u32,
+        active_keys: &[ExpertKey],
+        active_weights: &[f32],
+        x_tok: &[f32],
+    ) -> Result<()> {
+        self.record_last_layer_and_prefetch_with_pred(
+            layer,
+            active_keys,
+            active_weights,
+            Some(x_tok),
+            None,
+        )
+    }
+
+    fn record_last_layer_and_prefetch_with_pred(
+        &mut self,
+        layer: u32,
+        active_keys: &[ExpertKey],
+        active_weights: &[f32],
+        x_tok: Option<&[f32]>,
+        precomputed_next: Option<&[u32]>,
+    ) -> Result<()> {
+        let pf_t0 = Instant::now();
+        // `last_layer_experts` is only ever read when `router_weights` lacks `layer`.
+        if !self.router_weights.contains_key(&layer) {
+            let mut ranked: Vec<(u32, f32)> = active_keys
+                .iter()
+                .zip(active_weights.iter())
+                .map(|(k, &w)| (k.expert, w))
+                .collect();
+            ranked.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            self.last_layer_experts
+                .insert(layer, ranked.into_iter().map(|(id, _)| id).collect());
+        }
+        let res = match precomputed_next {
+            Some(predicted) => self.launch_next_layer_prefetch_from_predicted(layer + 1, predicted),
+            None => self.launch_next_layer_prefetch(layer + 1, x_tok),
+        };
+        self.prefetch_launch_time += pf_t0.elapsed();
+        res
+    }
+
     pub fn is_cached(&self, key: &ExpertKey) -> bool {
         self.vram.as_ref().is_some_and(|v| v.contains(key)) || self.cache.contains(key)
     }
@@ -3022,24 +3357,48 @@ impl OxfLiveMoeBackend {
         let saved = load_profile(profile_path)
             .with_context(|| format!("failed to load prewarm profile {}", profile_path.display()))?;
 
-        let mut freq: HashMap<ExpertKey, u32> = HashMap::new();
-        for (layer, experts) in &saved.traces {
-            if !self.geoms.contains_key(layer) {
-                continue;
+        // Prefer Profile v2 per-expert router mass (and activation count),
+        // falling back to Profile v1 trace frequencies when expert_stats is empty.
+        let mut ranked: Vec<(ExpertKey, f64, u32)> = if !saved.expert_stats.is_empty() {
+            saved
+                .expert_stats
+                .iter()
+                .filter_map(|(&(layer, expert), &(count, mass))| {
+                    if !self.geoms.contains_key(&layer) {
+                        return None;
+                    }
+                    let mass = if mass.is_finite() && mass > 0.0 {
+                        mass
+                    } else {
+                        0.0
+                    };
+                    if count == 0 && mass == 0.0 {
+                        return None;
+                    }
+                    Some((ExpertKey { layer, expert }, mass, count))
+                })
+                .collect()
+        } else {
+            let mut freq: HashMap<ExpertKey, u32> = HashMap::new();
+            for (layer, experts) in &saved.traces {
+                if !self.geoms.contains_key(layer) {
+                    continue;
+                }
+                for &eid in experts {
+                    *freq
+                        .entry(ExpertKey {
+                            layer: *layer,
+                            expert: eid,
+                        })
+                        .or_insert(0) += 1;
+                }
             }
-            for &eid in experts {
-                *freq
-                    .entry(ExpertKey {
-                        layer: *layer,
-                        expert: eid,
-                    })
-                    .or_insert(0) += 1;
-            }
-        }
+            freq.into_iter().map(|(k, c)| (k, 0.0, c)).collect()
+        };
 
-        let mut ranked: Vec<(ExpertKey, u32)> = freq.into_iter().collect();
         ranked.sort_by(|a, b| {
-            b.1.cmp(&a.1)
+            b.1.total_cmp(&a.1)
+                .then_with(|| b.2.cmp(&a.2))
                 .then_with(|| a.0.layer.cmp(&b.0.layer))
                 .then_with(|| a.0.expert.cmp(&b.0.expert))
         });
@@ -3056,14 +3415,14 @@ impl OxfLiveMoeBackend {
                 .map(|v| v.free_slot_counts_by_class())
                 .unwrap_or_default();
             let need_vram = rem_vram_classes.iter().any(|&(_, free)| free > 0);
-            let need_ram = self.cache.used_bytes() + 2 * 1024 * 1024 <= self.cache_bytes;
+            let need_ram = self.cache.used_bytes() < self.cache_bytes;
             if !need_vram && !need_ram {
                 break;
             }
 
             let mut batch: Vec<(ExpertKey, AlignedBuf, usize, u64, usize, bool)> = Vec::new();
             while idx < ranked.len() && batch.len() < 32 {
-                let (key, _cnt) = ranked[idx];
+                let (key, _mass, _cnt) = ranked[idx];
                 idx += 1;
                 if self.is_cached(&key) {
                     continue;
@@ -3089,6 +3448,14 @@ impl OxfLiveMoeBackend {
                         batch.iter().filter(|x| !x.5).map(|x| x.2).sum();
                     if self.cache.used_bytes() + pending_ram_bytes + payload_len > self.cache_bytes
                     {
+                        // Do not abort prewarm when large-class VRAM + RAM fill up with
+                        // native experts: keep scanning so colder smaller-payload experts
+                        // (e.g. mixed Q2_K/Q3_K) can fill remaining smaller VRAM slab classes.
+                        if rem_vram_classes.iter().any(|&(_, free)| free > 0)
+                            || self.cache.used_bytes() + pending_ram_bytes < self.cache_bytes
+                        {
+                            continue;
+                        }
                         break;
                     }
                 }
@@ -3125,21 +3492,21 @@ impl OxfLiveMoeBackend {
                         .get(&key.layer)
                         .ok_or_else(|| anyhow!("layer {} not present in .oxf file", key.layer))?;
                     let precision = self.slot_precision(key, &geom)?;
-                    let freq_idx = self.freq_index(key);
                     if let Some(ref mut vram) = self.vram {
                         let up_t0 = Instant::now();
+                        // Seed prewarmed slots with 0 live hits so they serve instant
+                        // token-1 hits and climb immediately when actually used, while
+                        // unused profile entries yield quickly to the live prompt's
+                        // working set without creating a 5-hit admission barrier.
                         let _ = vram.upload_expert_with_precision(
                             key,
                             &buf.as_slice()[..payload_len],
                             precision,
                             &[],
-                            3,
+                            0,
                         )?;
                         self.vram_upload_time += up_t0.elapsed();
                         vram_loaded += 1;
-                    }
-                    if let Some(idx) = freq_idx {
-                        self.expert_freq[idx] = self.expert_freq[idx].max(3);
                     }
                     self.cache.recycle(buf);
                 } else {
@@ -3161,6 +3528,7 @@ impl OxfLiveMoeBackend {
             vram.vram_bytes_uploaded = 0;
             vram.vram_evictions = 0;
         }
+        self.vram_upload_time = Duration::ZERO;
         Ok((vram_loaded, ram_loaded, t0.elapsed().as_secs_f64() * 1000.0))
     }
 
@@ -3235,6 +3603,7 @@ impl OxfLiveMoeBackend {
             let wait_elapsed = io_t0.elapsed();
             let service_elapsed = pf.submitted_at.elapsed();
             self.io_time += wait_elapsed;
+            self.io_prefetch_wait_time += wait_elapsed;
             self.io_service_time += service_elapsed;
             self.io_overlap_time += service_elapsed.saturating_sub(wait_elapsed);
             self.prefetch_bytes_submitted += pf.submitted_bytes;
@@ -3256,6 +3625,26 @@ impl OxfLiveMoeBackend {
         Ok(())
     }
 
+    fn predict_next_layer_into(
+        &mut self,
+        next_layer: u32,
+        hidden_state: Option<&[f32]>,
+        predicted: &mut Vec<u32>,
+    ) -> bool {
+        const MAX_PREFETCH_SQES: usize = 1;
+        predicted.clear();
+        if let (Some(x), Some(rw)) = (hidden_state, self.router_weights.get(&next_layer)) {
+            let top_k = self.prefetch_width.clamp(2, 6).min(rw.n_expert);
+            predict_next_layer_experts_q8_into(rw, x, top_k, predicted);
+            true
+        } else if let Some(prev_ids) = self.last_layer_experts.get(&next_layer) {
+            predicted.extend(prev_ids.iter().copied().take(MAX_PREFETCH_SQES));
+            true
+        } else {
+            false
+        }
+    }
+
     fn launch_next_layer_prefetch(
         &mut self,
         next_layer: u32,
@@ -3264,24 +3653,31 @@ impl OxfLiveMoeBackend {
         if self.inflight_prefetch.is_some() || !self.geoms.contains_key(&next_layer) {
             return Ok(());
         }
-        // Prefer Fate-style zero-training router lookahead using layer L's hidden
-        // state + layer L+1's tiny router weights; fall back to previous token's
-        // experts if router weights are unavailable.
-        let predicted: Vec<u32> = if let (Some(x), Some(rw)) =
-            (hidden_state, self.router_weights.get(&next_layer))
-        {
-            let top_k = self.prefetch_width.clamp(2, 6).min(rw.n_expert);
-            predict_next_layer_experts_q8(rw, x, top_k)
-        } else if let Some(prev_ids) = self.last_layer_experts.get(&next_layer) {
-            prev_ids.iter().copied().take(2).collect()
-        } else {
+        let mut predicted: Vec<u32> = Vec::with_capacity(6);
+        if !self.predict_next_layer_into(next_layer, hidden_state, &mut predicted) {
             return Ok(());
-        };
+        }
+        self.launch_next_layer_prefetch_from_predicted(next_layer, &predicted)
+    }
+
+    fn launch_next_layer_prefetch_from_predicted(
+        &mut self,
+        next_layer: u32,
+        predicted: &[u32],
+    ) -> Result<()> {
+        if self.inflight_prefetch.is_some() || !self.geoms.contains_key(&next_layer) {
+            return Ok(());
+        }
+        // Submit at most 1 lookahead prefetch SQE per layer: on single-NVMe laptops
+        // a single cold expert (~1.25 MiB) finishes completely hidden inside layer L's
+        // compute window (~0.5 ms), whereas >=2 SQEs spill past the overlap window,
+        // thrash Tier-2 RAM, and pull --beta-rel nudging away from VRAM.
+        const MAX_PREFETCH_SQES: usize = 1;
         let mut staged: Vec<(ExpertKey, AlignedBuf, usize)> = Vec::new();
         let mut targets: Vec<DirectReadTarget> = Vec::new();
         let mut submitted_bytes = 0u64;
-        for eid in predicted {
-            if targets.len() >= 2 {
+        for &eid in predicted {
+            if targets.len() >= MAX_PREFETCH_SQES {
                 break;
             }
             let key = ExpertKey {
@@ -3345,18 +3741,14 @@ impl OxfLiveMoeBackend {
 
         let mut nudge_changed = 0u64;
         let mut nudge_total = 0u64;
-        let use_nudge = beta > 0.0 || self.beta_rel > 0.0;
-        let mut nudged_buf: Vec<f32> = if use_nudge {
-            vec![0.0f32; n_expert]
-        } else {
-            Vec::new()
-        };
 
         let mut tok_keys: Vec<Vec<ExpertKey>> = Vec::with_capacity(n_tokens);
         let mut tok_weights: Vec<Vec<f32>> = Vec::with_capacity(n_tokens);
+        let mut tok_is_miss: Vec<Vec<bool>> = Vec::with_capacity(n_tokens);
         let mut all_protected: Vec<ExpertKey> = Vec::with_capacity(n_tokens * n_used);
         let mut staged: Vec<(ExpertKey, AlignedBuf, usize, u64, usize)> = Vec::new();
         let mut uncached_fallback: Vec<(ExpertKey, AlignedBuf, usize)> = Vec::new();
+        let mut has_resident = false;
 
         for t in 0..n_tokens {
             let orig_ids = &topk_ids[t * n_used..(t + 1) * n_used];
@@ -3366,25 +3758,15 @@ impl OxfLiveMoeBackend {
             let mut norm_weights: Vec<f32> = Vec::with_capacity(n_used);
             let eff_beta = Self::effective_beta(probs_tok, orig_ids, beta, self.beta_rel);
             if eff_beta > 0.0 {
-                nudged_buf.copy_from_slice(probs_tok);
-                for (eid, val) in nudged_buf.iter_mut().enumerate() {
-                    let key = ExpertKey {
-                        layer,
-                        expert: eid as u32,
-                    };
-                    let bonus = self.nudge_bonus(&key, eff_beta);
-                    if bonus > 0.0 {
-                        *val += bonus;
-                    }
-                }
-                let picked = select_top_k(&nudged_buf, n_used);
-                for &eid in &picked {
-                    let id = eid as i32;
-                    if !orig_ids.contains(&id) {
-                        nudge_changed += 1;
-                    }
-                    selected_ids.push(id);
-                }
+                nudge_changed += self.nudge_and_select_into(
+                    layer,
+                    probs_tok,
+                    eff_beta,
+                    n_expert,
+                    n_used,
+                    orig_ids,
+                    &mut selected_ids,
+                );
                 nudge_total += n_used as u64;
             } else {
                 selected_ids.extend_from_slice(orig_ids);
@@ -3427,6 +3809,7 @@ impl OxfLiveMoeBackend {
 
             let mut active_keys: Vec<ExpertKey> = Vec::with_capacity(n_used);
             let mut active_weights: Vec<f32> = Vec::with_capacity(n_used);
+            let mut active_is_miss: Vec<bool> = Vec::with_capacity(n_used);
             let mut dropped_any = false;
 
             for (k_idx, &raw_id) in selected_ids.iter().enumerate() {
@@ -3443,6 +3826,8 @@ impl OxfLiveMoeBackend {
                     if vram.contains(&key) {
                         active_keys.push(key);
                         active_weights.push(w);
+                        active_is_miss.push(false);
+                        has_resident = true;
                         if !all_protected.contains(&key) {
                             all_protected.push(key);
                         }
@@ -3452,6 +3837,8 @@ impl OxfLiveMoeBackend {
                 if self.cache.get_slice(&key).is_some() {
                     active_keys.push(key);
                     active_weights.push(w);
+                    active_is_miss.push(false);
+                    has_resident = true;
                     if !all_protected.contains(&key) {
                         all_protected.push(key);
                     }
@@ -3467,6 +3854,7 @@ impl OxfLiveMoeBackend {
                 }
                 active_keys.push(key);
                 active_weights.push(w);
+                active_is_miss.push(true);
                 if !all_protected.contains(&key) {
                     all_protected.push(key);
                 }
@@ -3503,37 +3891,126 @@ impl OxfLiveMoeBackend {
                 trace.entry(layer).or_default().push(ids);
             }
             tok_weights.push(active_weights);
+            tok_is_miss.push(active_is_miss);
         }
 
-        // Single batched io_uring O_DIRECT read for all unique NVMe misses across the batch.
-        if !staged.is_empty() {
+        let (gate_len, up_len, _) = expected_expert_lengths(&geom)?;
+        let is_uniform_native = self
+            .layer_uniform_native
+            .get(&layer)
+            .copied()
+            .unwrap_or(false);
+
+        if !staged.is_empty() && has_resident {
+            // -----------------------------------------------------------------
+            // Same-Layer I/O + Compute Overlap for Batched Prefill / Spec Verify:
+            // Submit the first RING_DEPTH NVMe misses asynchronously, launch GPU
+            // + CPU execution for all resident experts while DMA is in flight,
+            // reap NVMe misses, finish Phase 1 GPU, then execute missed experts.
+            // -----------------------------------------------------------------
             self.record_miss_ranges(
                 staged
                     .iter()
                     .map(|(_, _, _, file_offset, read_len)| (*file_offset, *read_len as u64)),
             );
-            let io_t0 = Instant::now();
-            let mut offset = 0usize;
-            while offset < staged.len() {
-                let end = (offset + RING_DEPTH as usize).min(staged.len());
-                let targets: Vec<DirectReadTarget> = staged[offset..end]
-                    .iter_mut()
-                    .map(|(_, buf, _, file_offset, read_len)| DirectReadTarget {
-                        file_offset: *file_offset,
-                        read_len: *read_len,
-                        buf_ptr: buf.as_mut_ptr(),
-                        fixed_buf_index: None,
-                    })
-                    .collect();
-                let submitted = self.reader.submit_direct_reads(&targets)?;
-                let bytes = self.reader.wait_direct_reads(submitted)?;
-                self.bytes_read += bytes;
-                self.sqes += submitted as u64;
-                offset = end;
+            let first_chunk = staged.len().min(RING_DEPTH as usize);
+            let io_submit_t0 = Instant::now();
+            let first_targets: Vec<DirectReadTarget> = staged[..first_chunk]
+                .iter_mut()
+                .map(|(_, buf, _, file_offset, read_len)| DirectReadTarget {
+                    file_offset: *file_offset,
+                    read_len: *read_len,
+                    buf_ptr: buf.as_mut_ptr(),
+                    fixed_buf_index: None,
+                })
+                .collect();
+            let submitted = self.reader.submit_direct_reads(&first_targets)?;
+
+            // Phase 1: execute resident experts (`miss_filter = Some(false)`) while
+            // NVMe DMA runs. Every `?` must reap `submitted` reads before unwinding
+            // so `staged` buffers are never dropped while DMA targets them.
+            let phase1_res = (|| -> Result<(bool, bool)> {
+                let comp1_t0 = Instant::now();
+                let res = self.launch_and_run_batched_phase(
+                    &geom,
+                    x,
+                    out,
+                    n_used,
+                    n_expert,
+                    n_tokens,
+                    gate_len,
+                    up_len,
+                    is_uniform_native,
+                    &tok_keys,
+                    &tok_weights,
+                    &tok_is_miss,
+                    Some(false),
+                    &all_protected,
+                    &uncached_fallback,
+                )?;
+                self.compute_time += comp1_t0.elapsed();
+                Ok(res)
+            })();
+
+            let (launched_res_gpu, any_res_cpu) = match phase1_res {
+                Ok(r) => r,
+                Err(err) => {
+                    let _ = self.reader.wait_direct_reads(submitted);
+                    return Err(err);
+                }
+            };
+
+            // Reap overlapped first chunk.
+            let wait_t0 = Instant::now();
+            let first_bytes = self.reader.wait_direct_reads(submitted)?;
+            let wait_elapsed = wait_t0.elapsed();
+            let service_elapsed = io_submit_t0.elapsed();
+            self.io_time += wait_elapsed;
+            self.io_prefetch_wait_time += wait_elapsed;
+            self.io_service_time += service_elapsed;
+            self.io_overlap_time += service_elapsed.saturating_sub(wait_elapsed);
+            self.bytes_read += first_bytes;
+            self.sqes += submitted as u64;
+
+            // Synchronously read any remaining staged chunks (> RING_DEPTH).
+            if first_chunk < staged.len() {
+                let rem_t0 = Instant::now();
+                let mut offset = first_chunk;
+                while offset < staged.len() {
+                    let end = (offset + RING_DEPTH as usize).min(staged.len());
+                    let targets: Vec<DirectReadTarget> = staged[offset..end]
+                        .iter_mut()
+                        .map(|(_, buf, _, file_offset, read_len)| DirectReadTarget {
+                            file_offset: *file_offset,
+                            read_len: *read_len,
+                            buf_ptr: buf.as_mut_ptr(),
+                            fixed_buf_index: None,
+                        })
+                        .collect();
+                    let sub = self.reader.submit_direct_reads(&targets)?;
+                    let b = self.reader.wait_direct_reads(sub)?;
+                    self.bytes_read += b;
+                    self.sqes += sub as u64;
+                    offset = end;
+                }
+                let rem_elapsed = rem_t0.elapsed();
+                self.io_time += rem_elapsed;
+                self.io_service_time += rem_elapsed;
             }
-            let io_elapsed = io_t0.elapsed();
-            self.io_time += io_elapsed;
-            self.io_service_time += io_elapsed;
+
+            // Finish Phase 1 GPU before inserting/promoting misses so no Phase 1
+            // VRAM slot can be evicted while the GPU kernel is still reading it.
+            let comp2_t0 = Instant::now();
+            let mut out_has_data = any_res_cpu;
+            if launched_res_gpu {
+                let finish_t0 = Instant::now();
+                self.vram
+                    .as_mut()
+                    .unwrap()
+                    .finish_batched(out, n_tokens, h, out_has_data)?;
+                self.gpu_finish_wait_time += finish_t0.elapsed();
+                out_has_data = true;
+            }
 
             for (key, buf, payload_len, _, _) in staged {
                 let handed_back = if payload_len <= self.cache_bytes {
@@ -3546,24 +4023,169 @@ impl OxfLiveMoeBackend {
                     uncached_fallback.push((key, handed_back, payload_len));
                 }
             }
+
+            // Phase 2: execute missed experts (`miss_filter = Some(true)`),
+            // accumulating onto Phase 1's output.
+            let (launched_miss_gpu, any_miss_cpu) = self.launch_and_run_batched_phase(
+                &geom,
+                x,
+                out,
+                n_used,
+                n_expert,
+                n_tokens,
+                gate_len,
+                up_len,
+                is_uniform_native,
+                &tok_keys,
+                &tok_weights,
+                &tok_is_miss,
+                Some(true),
+                &all_protected,
+                &uncached_fallback,
+            )?;
+            if any_miss_cpu {
+                out_has_data = true;
+            }
+            if launched_miss_gpu {
+                let finish_t0 = Instant::now();
+                self.vram
+                    .as_mut()
+                    .unwrap()
+                    .finish_batched(out, n_tokens, h, out_has_data)?;
+                self.gpu_finish_wait_time += finish_t0.elapsed();
+            }
+            self.compute_time += comp2_t0.elapsed();
+        } else {
+            // All-resident or all-miss batch: single compute pass.
+            if !staged.is_empty() {
+                self.record_miss_ranges(
+                    staged
+                        .iter()
+                        .map(|(_, _, _, file_offset, read_len)| (*file_offset, *read_len as u64)),
+                );
+                let io_t0 = Instant::now();
+                let mut offset = 0usize;
+                while offset < staged.len() {
+                    let end = (offset + RING_DEPTH as usize).min(staged.len());
+                    let targets: Vec<DirectReadTarget> = staged[offset..end]
+                        .iter_mut()
+                        .map(|(_, buf, _, file_offset, read_len)| DirectReadTarget {
+                            file_offset: *file_offset,
+                            read_len: *read_len,
+                            buf_ptr: buf.as_mut_ptr(),
+                            fixed_buf_index: None,
+                        })
+                        .collect();
+                    let submitted = self.reader.submit_direct_reads(&targets)?;
+                    let bytes = self.reader.wait_direct_reads(submitted)?;
+                    self.bytes_read += bytes;
+                    self.sqes += submitted as u64;
+                    offset = end;
+                }
+                let io_elapsed = io_t0.elapsed();
+                self.io_time += io_elapsed;
+                self.io_service_time += io_elapsed;
+
+                for (key, buf, payload_len, _, _) in staged {
+                    let handed_back = if payload_len <= self.cache_bytes {
+                        self.cache
+                            .insert_aligned_protecting(key, buf, payload_len, &all_protected)
+                    } else {
+                        Some(buf)
+                    };
+                    if let Some(handed_back) = handed_back {
+                        uncached_fallback.push((key, handed_back, payload_len));
+                    }
+                }
+            }
+
+            let comp_t0 = Instant::now();
+            let (gpu_launched, any_cpu) = self.launch_and_run_batched_phase(
+                &geom,
+                x,
+                out,
+                n_used,
+                n_expert,
+                n_tokens,
+                gate_len,
+                up_len,
+                is_uniform_native,
+                &tok_keys,
+                &tok_weights,
+                &tok_is_miss,
+                None,
+                &all_protected,
+                &uncached_fallback,
+            )?;
+            if gpu_launched {
+                let finish_t0 = Instant::now();
+                self.vram
+                    .as_mut()
+                    .unwrap()
+                    .finish_batched(out, n_tokens, h, any_cpu)?;
+                self.gpu_finish_wait_time += finish_t0.elapsed();
+            }
+            self.compute_time += comp_t0.elapsed();
         }
 
-        let comp_t0 = Instant::now();
-        let (gate_len, up_len, _) = expected_expert_lengths(&geom)?;
-        let is_uniform_native = self
-            .layer_uniform_native
-            .get(&layer)
-            .copied()
-            .unwrap_or(false);
+        for (_, buf, _) in uncached_fallback {
+            self.cache.recycle(buf);
+        }
 
-        // Group VRAM-resident (and promoted) experts by unique expert key across all tokens.
-        let mut unique_keys: Vec<ExpertKey> = Vec::with_capacity(n_tokens * n_used);
-        let mut unique_slots: Vec<u32> = Vec::with_capacity(n_tokens * n_used);
-        let mut unique_precisions: Vec<SlotPrecision> =
-            Vec::with_capacity(n_tokens * n_used);
-        let mut unique_tok_masks: Vec<u32> = Vec::with_capacity(n_tokens * n_used);
-        let mut unique_tok_weights: Vec<[f32; 32]> = Vec::with_capacity(n_tokens * n_used);
+        Ok((nudge_changed, nudge_total))
+    }
+
+    /// Group, launch GPU, and execute CPU experts for either all tokens (`miss_filter = None`),
+    /// resident-only (`Some(false)`), or missed-only (`Some(true)`). Returns `(gpu_launched, any_cpu)`.
+    /// Caller owns calling `vram.finish_batched(...)` when `gpu_launched` is true.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_and_run_batched_phase(
+        &mut self,
+        geom: &MoeGeometry,
+        x: &[f32],
+        out: &mut [f32],
+        n_used: usize,
+        n_expert: usize,
+        n_tokens: usize,
+        gate_len: usize,
+        up_len: usize,
+        is_uniform_native: bool,
+        tok_keys: &[Vec<ExpertKey>],
+        tok_weights: &[Vec<f32>],
+        tok_is_miss: &[Vec<bool>],
+        miss_filter: Option<bool>,
+        all_protected: &[ExpertKey],
+        uncached_fallback: &[(ExpertKey, AlignedBuf, usize)],
+    ) -> Result<(bool, bool)> {
+        let h = geom.hidden_dim;
+        let cap = n_tokens * n_used;
+        let mut unique_slots: Vec<u32> = Vec::with_capacity(cap);
+        let mut unique_precisions: Vec<SlotPrecision> = Vec::with_capacity(cap);
+        let mut unique_tok_masks: Vec<u32> = Vec::with_capacity(cap);
+        let mut unique_tok_weights: Vec<[f32; 32]> = Vec::with_capacity(cap);
         let mut cpu_per_tok: Vec<Vec<ExpertInput>> = vec![Vec::new(); n_tokens];
+
+        // O(1) expert -> unique_slots index map (sentinel u16::MAX so index 0 is valid).
+        let use_dense_map = n_expert <= 1024;
+        let mut dense_unique: Vec<u16> = if use_dense_map {
+            vec![u16::MAX; n_expert]
+        } else {
+            Vec::new()
+        };
+        let mut sparse_unique: HashMap<u32, usize> = if use_dense_map {
+            HashMap::new()
+        } else {
+            HashMap::with_capacity(cap)
+        };
+        // Track RAM experts already referenced by `cpu_per_tok` in this phase so a later
+        // token in the same loop cannot promote & remove_and_recycle their backing buffer.
+        let mut dense_cpu_pinned: Vec<bool> = if use_dense_map {
+            vec![false; n_expert]
+        } else {
+            Vec::new()
+        };
+        let mut sparse_cpu_pinned: std::collections::HashSet<u32> =
+            std::collections::HashSet::new();
 
         {
             let first_layer = self.oxf.header.first_layer;
@@ -3579,68 +4201,103 @@ impl OxfLiveMoeBackend {
             let vram = self.vram.as_mut().unwrap();
             for t in 0..n_tokens {
                 for (idx, &key) in tok_keys[t].iter().enumerate() {
+                    if let Some(want_miss) = miss_filter {
+                        if tok_is_miss[t][idx] != want_miss {
+                            continue;
+                        }
+                    }
                     let w = tok_weights[t][idx];
-                    if let Some(u_idx) = unique_keys.iter().position(|&k| k == key) {
+                    let eid = key.expert as usize;
+                    let existing_u = if use_dense_map && eid < dense_unique.len() {
+                        let v = dense_unique[eid];
+                        if v != u16::MAX {
+                            Some(v as usize)
+                        } else {
+                            None
+                        }
+                    } else {
+                        sparse_unique.get(&key.expert).copied()
+                    };
+                    if let Some(u_idx) = existing_u {
                         unique_tok_masks[u_idx] |= 1u32 << t;
                         unique_tok_weights[u_idx][t] += w;
                         vram.vram_hits += 1;
                         continue;
                     }
                     let freq = freq_of(key);
-                    let precision = cached_slot_precision(&self.oxf, &self.slot_precisions, key, &geom)?;
+                    let precision =
+                        cached_slot_precision(&self.oxf, &self.slot_precisions, key, geom)?;
                     if let Some(slot) = vram.get_slot(&key) {
                         vram.set_hits(&key, freq);
-                        unique_keys.push(key);
+                        let u_idx = unique_slots.len();
+                        if use_dense_map && eid < dense_unique.len() {
+                            dense_unique[eid] = u_idx as u16;
+                        } else {
+                            sparse_unique.insert(key.expert, u_idx);
+                        }
                         unique_slots.push(slot);
                         unique_precisions.push(precision);
                         unique_tok_masks.push(1u32 << t);
                         let mut tw = [0.0f32; 32];
                         tw[t] = w;
                         unique_tok_weights.push(tw);
-                    } else {
-                        // Prefill TinyLFU admission: avoid flooding VRAM with 1-hit wonders.
-                        if let Some(slice) = self.cache.peek_slice(&key) {
-                            let promote = freq >= 2
-                                && match vram.min_unprotected_hits_for(slice.len(), &all_protected) {
-                                    None => true,
-                                    Some(min_vram_hits) => freq > min_vram_hits.saturating_add(1),
-                                };
-                            if promote && slice.len() <= vram.slot_bytes() {
-                                let up_t0 = Instant::now();
-                                let slot = vram.upload_expert_with_precision(
-                                    key,
-                                    slice,
-                                    precision,
-                                    &all_protected,
-                                    freq,
-                                )?;
-                                self.vram_upload_time += up_t0.elapsed();
-                                self.cache.remove_and_recycle(&key);
-                                unique_keys.push(key);
-                                unique_slots.push(slot);
-                                unique_precisions.push(precision);
-                                unique_tok_masks.push(1u32 << t);
-                                let mut tw = [0.0f32; 32];
-                                tw[t] = w;
-                                unique_tok_weights.push(tw);
+                    } else if let Some(slice) = self.cache.peek_slice(&key) {
+                        let is_cpu_pinned = if use_dense_map && eid < dense_cpu_pinned.len() {
+                            dense_cpu_pinned[eid]
+                        } else {
+                            sparse_cpu_pinned.contains(&key.expert)
+                        };
+                        let promote = !is_cpu_pinned
+                            && freq >= 2
+                            && match vram.min_unprotected_hits_for(slice.len(), all_protected) {
+                                None => true,
+                                Some(min_vram_hits) => freq > min_vram_hits.saturating_add(1),
+                            };
+                        if promote && slice.len() <= vram.slot_bytes() {
+                            let up_t0 = Instant::now();
+                            let slot = vram.upload_expert_with_precision(
+                                key,
+                                slice,
+                                precision,
+                                all_protected,
+                                freq,
+                            )?;
+                            self.vram_upload_time += up_t0.elapsed();
+                            self.cache.remove_and_recycle(&key);
+                            let u_idx = unique_slots.len();
+                            if use_dense_map && eid < dense_unique.len() {
+                                dense_unique[eid] = u_idx as u16;
                             } else {
-                                cpu_per_tok[t].push(ExpertInput {
-                                    addr: slice.as_ptr() as usize,
-                                    len: slice.len(),
-                                    weight: w,
-                                    precision,
-                                });
+                                sparse_unique.insert(key.expert, u_idx);
                             }
-                        } else if let Some((_, buf, len)) =
-                            uncached_fallback.iter().find(|(k, _, _)| *k == key)
-                        {
+                            unique_slots.push(slot);
+                            unique_precisions.push(precision);
+                            unique_tok_masks.push(1u32 << t);
+                            let mut tw = [0.0f32; 32];
+                            tw[t] = w;
+                            unique_tok_weights.push(tw);
+                        } else {
+                            if use_dense_map && eid < dense_cpu_pinned.len() {
+                                dense_cpu_pinned[eid] = true;
+                            } else {
+                                sparse_cpu_pinned.insert(key.expert);
+                            }
                             cpu_per_tok[t].push(ExpertInput {
-                                addr: buf.as_ptr() as usize,
-                                len: *len,
+                                addr: slice.as_ptr() as usize,
+                                len: slice.len(),
                                 weight: w,
                                 precision,
                             });
                         }
+                    } else if let Some((_, buf, len)) =
+                        uncached_fallback.iter().find(|(k, _, _)| *k == key)
+                    {
+                        cpu_per_tok[t].push(ExpertInput {
+                            addr: buf.as_ptr() as usize,
+                            len: *len,
+                            weight: w,
+                            precision,
+                        });
                     }
                 }
             }
@@ -3648,8 +4305,8 @@ impl OxfLiveMoeBackend {
 
         // Pack compact pair arrays in ascending bit order matching kernel's __ffs traversal.
         let mut unique_pair_offs: Vec<u16> = Vec::with_capacity(unique_slots.len());
-        let mut pair_toks: Vec<u8> = Vec::with_capacity(n_tokens * n_used);
-        let mut pair_weights: Vec<f32> = Vec::with_capacity(n_tokens * n_used);
+        let mut pair_toks: Vec<u8> = Vec::with_capacity(cap);
+        let mut pair_weights: Vec<f32> = Vec::with_capacity(cap);
         for (u_idx, &mask) in unique_tok_masks.iter().enumerate() {
             unique_pair_offs.push(pair_toks.len() as u16);
             let mut m = mask;
@@ -3674,7 +4331,7 @@ impl OxfLiveMoeBackend {
                     &pair_weights,
                     x,
                     n_tokens,
-                    &geom,
+                    geom,
                     gate_len,
                     up_len,
                 )?;
@@ -3690,7 +4347,7 @@ impl OxfLiveMoeBackend {
                     &unique_precisions,
                     x,
                     n_tokens,
-                    &geom,
+                    geom,
                 )?;
                 self.gpu_launch_host_time += t0.elapsed();
             }
@@ -3703,22 +4360,12 @@ impl OxfLiveMoeBackend {
                 let x_tok = &x[t * h..(t + 1) * h];
                 let out_tok = &mut out[t * h..(t + 1) * h];
                 let cpu_t0 = Instant::now();
-                self.pool.run(entries, &geom, x_tok, out_tok)?;
+                self.pool.run(entries, geom, x_tok, out_tok)?;
                 self.cpu_compute_time += cpu_t0.elapsed();
             }
         }
 
-        if gpu_launched {
-            let finish_t0 = Instant::now();
-            self.vram
-                .as_mut()
-                .unwrap()
-                .finish_batched(out, n_tokens, h, any_cpu)?;
-            self.gpu_finish_wait_time += finish_t0.elapsed();
-        }
-        self.compute_time += comp_t0.elapsed();
-
-        Ok((nudge_changed, nudge_total))
+        Ok((gpu_launched, any_cpu))
     }
 
     /// Execute one MoE layer for a batch of `n_tokens` tokens (works for both
@@ -3728,6 +4375,27 @@ impl OxfLiveMoeBackend {
     /// async lookahead prefetch.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_layer(
+        &mut self,
+        layer: u32,
+        x: &[f32],
+        topk_ids: &[i32],
+        probs: &[f32],
+        out: &mut [f32],
+        n_used: usize,
+        n_expert: usize,
+        n_tokens: usize,
+        beta: f32,
+    ) -> Result<(u64, u64)> {
+        let fl_t0 = Instant::now();
+        let res = self.forward_layer_inner(
+            layer, x, topk_ids, probs, out, n_used, n_expert, n_tokens, beta,
+        );
+        self.forward_layer_time += fl_t0.elapsed();
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_layer_inner(
         &mut self,
         layer: u32,
         x: &[f32],
@@ -3790,12 +4458,6 @@ impl OxfLiveMoeBackend {
 
         let mut nudge_changed = 0u64;
         let mut nudge_total = 0u64;
-        let use_nudge = beta > 0.0 || self.beta_rel > 0.0;
-        let mut nudged_buf: Vec<f32> = if use_nudge {
-            vec![0.0f32; n_expert]
-        } else {
-            Vec::new()
-        };
         let mut selected_ids: Vec<i32> = Vec::with_capacity(n_used);
         let mut norm_weights: Vec<f32> = Vec::with_capacity(n_used);
 
@@ -3811,25 +4473,15 @@ impl OxfLiveMoeBackend {
             norm_weights.clear();
             let eff_beta = Self::effective_beta(probs_tok, orig_ids, beta, self.beta_rel);
             if eff_beta > 0.0 {
-                nudged_buf.copy_from_slice(probs_tok);
-                for (eid, val) in nudged_buf.iter_mut().enumerate() {
-                    let key = ExpertKey {
-                        layer,
-                        expert: eid as u32,
-                    };
-                    let bonus = self.nudge_bonus(&key, eff_beta);
-                    if bonus > 0.0 {
-                        *val += bonus;
-                    }
-                }
-                let picked = select_top_k(&nudged_buf, n_used);
-                for &eid in &picked {
-                    let id = eid as i32;
-                    if !orig_ids.contains(&id) {
-                        nudge_changed += 1;
-                    }
-                    selected_ids.push(id);
-                }
+                nudge_changed += self.nudge_and_select_into(
+                    layer,
+                    probs_tok,
+                    eff_beta,
+                    n_expert,
+                    n_used,
+                    orig_ids,
+                    &mut selected_ids,
+                );
                 nudge_total += n_used as u64;
             } else {
                 selected_ids.extend_from_slice(orig_ids);
@@ -4316,61 +4968,49 @@ impl OxfLiveMoeBackend {
                     }
                 }
 
-                // Record only actually-active (non-dropped) experts sorted by weight
-                // desc so prefetch never fetches weak tail experts that elastic top-K
-                // intentionally dropped!
-                if n_tokens == 1 {
-                    let mut ranked: Vec<(u32, f32)> = active_keys
-                        .iter()
-                        .zip(active_weights.iter())
-                        .map(|(k, &w)| (k.expert, w))
-                        .collect();
-                    ranked.sort_by(|a, b| {
-                        b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
-                    });
-                    self.last_layer_experts
-                        .insert(layer, ranked.into_iter().map(|(id, _)| id).collect());
-                    self.launch_next_layer_prefetch(layer + 1, Some(x_tok))?;
-                }
-
                 // (e) Phase 2 Compute: missed experts, accumulating into `out_tok`.
-                if let Some(ref mut vram) = self.vram {
+                // When Phase 2 launches GPU, overlap next-layer INT8 router prediction
+                // + io_uring prefetch submission with the running GPU kernel; when
+                // Phase 2 is CPU-only, start next-layer NVMe prefetch before CPU work.
+                if self.vram.is_some() {
                     let (gate_len, up_len, _) = expected_expert_lengths(&geom)?;
-                    let first_layer = self.oxf.header.first_layer;
-                    let expert_count = self.oxf.header.expert_count as usize;
-                    let expert_freq = &self.expert_freq;
-                    let freq_of = |key: ExpertKey| -> u16 {
-                        key.layer
-                            .checked_sub(first_layer)
-                            .and_then(|rl| {
-                                expert_freq.get(rl as usize * expert_count + key.expert as usize)
-                            })
-                            .copied()
-                            .unwrap_or(1)
-                    };
-                    let mut miss_gpu_slots: Vec<u32> =
-                        Vec::with_capacity(active_keys.len());
-                    let mut miss_gpu_weights: Vec<f32> =
-                        Vec::with_capacity(active_keys.len());
-                    let mut miss_gpu_precisions: Vec<SlotPrecision> =
-                        Vec::with_capacity(active_keys.len());
                     let mut miss_cpu_entries: Vec<ExpertInput> =
                         Vec::with_capacity(active_keys.len());
+                    let launched_miss_gpu = {
+                        let first_layer = self.oxf.header.first_layer;
+                        let expert_count = self.oxf.header.expert_count as usize;
+                        let expert_freq = &self.expert_freq;
+                        let freq_of = |key: ExpertKey| -> u16 {
+                            key.layer
+                                .checked_sub(first_layer)
+                                .and_then(|rl| {
+                                    expert_freq.get(rl as usize * expert_count + key.expert as usize)
+                                })
+                                .copied()
+                                .unwrap_or(1)
+                        };
+                        let vram = self.vram.as_mut().unwrap();
+                        let mut miss_gpu_slots: Vec<u32> =
+                            Vec::with_capacity(active_keys.len());
+                        let mut miss_gpu_weights: Vec<f32> =
+                            Vec::with_capacity(active_keys.len());
+                        let mut miss_gpu_precisions: Vec<SlotPrecision> =
+                            Vec::with_capacity(active_keys.len());
 
-                    for (idx, &key) in active_keys.iter().enumerate() {
-                        if !active_is_miss[idx] {
-                            continue;
-                        }
-                        let w = active_weights[idx];
-                        let freq = freq_of(key);
-                        let precision = cached_slot_precision(&self.oxf, &self.slot_precisions, key, &geom)?;
-                        if let Some(slot) = vram.get_slot(&key) {
-                            vram.set_hits(&key, freq);
-                            miss_gpu_slots.push(slot);
-                            miss_gpu_weights.push(w);
-                            miss_gpu_precisions.push(precision);
-                        } else {
-                            if let Some(slice) = self.cache.peek_slice(&key) {
+                        for (idx, &key) in active_keys.iter().enumerate() {
+                            if !active_is_miss[idx] {
+                                continue;
+                            }
+                            let w = active_weights[idx];
+                            let freq = freq_of(key);
+                            let precision =
+                                cached_slot_precision(&self.oxf, &self.slot_precisions, key, &geom)?;
+                            if let Some(slot) = vram.get_slot(&key) {
+                                vram.set_hits(&key, freq);
+                                miss_gpu_slots.push(slot);
+                                miss_gpu_weights.push(w);
+                                miss_gpu_precisions.push(precision);
+                            } else if let Some(slice) = self.cache.peek_slice(&key) {
                                 let promote =
                                     match vram.min_unprotected_hits_for(slice.len(), &active_keys) {
                                         None => true,
@@ -4411,32 +5051,41 @@ impl OxfLiveMoeBackend {
                                 });
                             }
                         }
-                    }
 
-                    let launched_miss_gpu = !miss_gpu_slots.is_empty();
-                    if launched_miss_gpu {
-                        if is_uniform_native {
-                            let t0 = Instant::now();
-                            vram.launch_async(
-                                &miss_gpu_slots,
-                                &miss_gpu_weights,
-                                x_tok,
-                                &geom,
-                                gate_len,
-                                up_len,
-                            )?;
-                            self.gpu_launch_host_time += t0.elapsed();
-                        } else {
-                            let t0 = Instant::now();
-                            vram.launch_mixed_async(
-                                &miss_gpu_slots,
-                                &miss_gpu_weights,
-                                &miss_gpu_precisions,
-                                x_tok,
-                                &geom,
-                            )?;
-                            self.gpu_launch_host_time += t0.elapsed();
+                        let launched = !miss_gpu_slots.is_empty();
+                        if launched {
+                            if is_uniform_native {
+                                let t0 = Instant::now();
+                                vram.launch_async(
+                                    &miss_gpu_slots,
+                                    &miss_gpu_weights,
+                                    x_tok,
+                                    &geom,
+                                    gate_len,
+                                    up_len,
+                                )?;
+                                self.gpu_launch_host_time += t0.elapsed();
+                            } else {
+                                let t0 = Instant::now();
+                                vram.launch_mixed_async(
+                                    &miss_gpu_slots,
+                                    &miss_gpu_weights,
+                                    &miss_gpu_precisions,
+                                    x_tok,
+                                    &geom,
+                                )?;
+                                self.gpu_launch_host_time += t0.elapsed();
+                            }
                         }
+                        launched
+                    };
+                    if n_tokens == 1 {
+                        self.record_last_layer_and_prefetch(
+                            layer,
+                            &active_keys,
+                            &active_weights,
+                            x_tok,
+                        )?;
                     }
                     if !miss_cpu_entries.is_empty() {
                         let cpu_t0 = Instant::now();
@@ -4447,10 +5096,18 @@ impl OxfLiveMoeBackend {
                     }
                     if launched_miss_gpu {
                         let t0 = Instant::now();
-                        vram.finish(out_tok, out_has_data)?;
+                        self.vram.as_mut().unwrap().finish(out_tok, out_has_data)?;
                         self.gpu_finish_wait_time += t0.elapsed();
                     }
                 } else {
+                    if n_tokens == 1 {
+                        self.record_last_layer_and_prefetch(
+                            layer,
+                            &active_keys,
+                            &active_weights,
+                            x_tok,
+                        )?;
+                    }
                     let mut miss_cpu_entries: Vec<ExpertInput> =
                         Vec::with_capacity(active_keys.len());
                     for (idx, &key) in active_keys.iter().enumerate() {
@@ -4599,63 +5256,53 @@ impl OxfLiveMoeBackend {
                     }
                 }
 
-                // Record only actually-active (non-dropped) experts sorted by weight
-                // desc so prefetch never fetches weak tail experts that elastic top-K
-                // intentionally dropped!
-                if n_tokens == 1 {
-                    let mut ranked: Vec<(u32, f32)> = active_keys
-                        .iter()
-                        .zip(active_weights.iter())
-                        .map(|(k, &w)| (k.expert, w))
-                        .collect();
-                    ranked.sort_by(|a, b| {
-                        b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
-                    });
-                    self.last_layer_experts
-                        .insert(layer, ranked.into_iter().map(|(id, _)| id).collect());
-                    self.launch_next_layer_prefetch(layer + 1, Some(x_tok))?;
-                }
-
                 let comp_t0 = Instant::now();
-                if let Some(ref mut vram) = self.vram {
+                if self.vram.is_some() {
                     // Split-Brain Heterogeneous GPU+CPU Execution:
                     // 1. VRAM-resident experts (and hot experts promoted when VRAM has free slots
                     //    or ram_hits >= 2) run asynchronously on the RTX 4050 CUDA kernel.
-                    // 2. Cold/1-hit RAM experts run SIMULTANEOUSLY on the 8-thread AVX2 CPU pool,
-                    //    completely eliminating pageable PCIe thrashing & VRAM eviction of hot experts!
+                    // 2. While the GPU executes, run cold/1-hit RAM experts on the AVX2 CPU pool
+                    //    AND overlap next-layer INT8 router prediction + io_uring prefetch!
                     let (gate_len, up_len, _) = expected_expert_lengths(&geom)?;
-                    let mut gpu_slots: Vec<u32> = Vec::with_capacity(active_keys.len());
-                    let mut gpu_weights: Vec<f32> = Vec::with_capacity(active_keys.len());
-                    let mut gpu_precisions: Vec<SlotPrecision> =
-                        Vec::with_capacity(active_keys.len());
                     let mut cpu_entries: Vec<ExpertInput> = Vec::with_capacity(active_keys.len());
+                    let launched_gpu = {
+                        let first_layer = self.oxf.header.first_layer;
+                        let expert_count = self.oxf.header.expert_count as usize;
+                        let expert_freq = &self.expert_freq;
+                        let freq_of = |key: ExpertKey| -> u16 {
+                            key.layer
+                                .checked_sub(first_layer)
+                                .and_then(|rl| {
+                                    expert_freq
+                                        .get(rl as usize * expert_count + key.expert as usize)
+                                })
+                                .copied()
+                                .unwrap_or(1)
+                        };
+                        let vram = self.vram.as_mut().unwrap();
+                        let mut gpu_slots: Vec<u32> = Vec::with_capacity(active_keys.len());
+                        let mut gpu_weights: Vec<f32> = Vec::with_capacity(active_keys.len());
+                        let mut gpu_precisions: Vec<SlotPrecision> =
+                            Vec::with_capacity(active_keys.len());
 
-                    let first_layer = self.oxf.header.first_layer;
-                    let expert_count = self.oxf.header.expert_count as usize;
-                    let expert_freq = &self.expert_freq;
-                    let freq_of = |key: ExpertKey| -> u16 {
-                        key.layer
-                            .checked_sub(first_layer)
-                            .and_then(|rl| {
-                                expert_freq.get(rl as usize * expert_count + key.expert as usize)
-                            })
-                            .copied()
-                            .unwrap_or(1)
-                    };
-                    for (idx, &key) in active_keys.iter().enumerate() {
-                        let w = active_weights[idx];
-                        let freq = freq_of(key);
-                        let precision = cached_slot_precision(&self.oxf, &self.slot_precisions, key, &geom)?;
-                        if let Some(slot) = vram.get_slot(&key) {
-                            vram.set_hits(&key, freq);
-                            gpu_slots.push(slot);
-                            gpu_weights.push(w);
-                            gpu_precisions.push(precision);
-                        } else {
-                            if let Some(slice) = self.cache.peek_slice(&key) {
+                        for (idx, &key) in active_keys.iter().enumerate() {
+                            let w = active_weights[idx];
+                            let freq = freq_of(key);
+                            let precision = cached_slot_precision(
+                                &self.oxf,
+                                &self.slot_precisions,
+                                key,
+                                &geom,
+                            )?;
+                            if let Some(slot) = vram.get_slot(&key) {
+                                vram.set_hits(&key, freq);
+                                gpu_slots.push(slot);
+                                gpu_weights.push(w);
+                                gpu_precisions.push(precision);
+                            } else if let Some(slice) = self.cache.peek_slice(&key) {
                                 let promote =
                                     match vram.min_unprotected_hits_for(slice.len(), &active_keys) {
-                                        None => true, // Free VRAM slot available -> warm-fill immediately
+                                        None => true,
                                         Some(min_vram_hits) => {
                                             freq > min_vram_hits.saturating_add(1)
                                         }
@@ -4670,9 +5317,6 @@ impl OxfLiveMoeBackend {
                                         freq,
                                     )?;
                                     self.vram_upload_time += up_t0.elapsed();
-                                    // Exclusive 2-tier cache: now that `key` lives in Tier-1 VRAM,
-                                    // free its duplicate copy from Tier-2 RAM so RAM holds ~400
-                                    // additional UNIQUE warm experts (960 MiB effective cache!).
                                     self.cache.remove_and_recycle(&key);
                                     gpu_slots.push(slot);
                                     gpu_weights.push(w);
@@ -4696,47 +5340,70 @@ impl OxfLiveMoeBackend {
                                 });
                             }
                         }
-                    }
 
-                    // Launch RTX 4050 asynchronously FIRST...
-                    let launched_gpu = !gpu_slots.is_empty();
-                    if launched_gpu {
-                        if is_uniform_native {
-                            let t0 = Instant::now();
-                            vram.launch_async(
-                                &gpu_slots,
-                                &gpu_weights,
-                                x_tok,
-                                &geom,
-                                gate_len,
-                                up_len,
-                            )?;
-                            self.gpu_launch_host_time += t0.elapsed();
-                        } else {
-                            let t0 = Instant::now();
-                            vram.launch_mixed_async(
-                                &gpu_slots,
-                                &gpu_weights,
-                                &gpu_precisions,
-                                x_tok,
-                                &geom,
-                            )?;
-                            self.gpu_launch_host_time += t0.elapsed();
+                        let launched = !gpu_slots.is_empty();
+                        if launched {
+                            if is_uniform_native {
+                                let t0 = Instant::now();
+                                vram.launch_async(
+                                    &gpu_slots,
+                                    &gpu_weights,
+                                    x_tok,
+                                    &geom,
+                                    gate_len,
+                                    up_len,
+                                )?;
+                                self.gpu_launch_host_time += t0.elapsed();
+                            } else {
+                                let t0 = Instant::now();
+                                vram.launch_mixed_async(
+                                    &gpu_slots,
+                                    &gpu_weights,
+                                    &gpu_precisions,
+                                    x_tok,
+                                    &geom,
+                                )?;
+                                self.gpu_launch_host_time += t0.elapsed();
+                            }
                         }
+                        launched
+                    };
+                    // Launch next-layer INT8 router prediction + io_uring prefetch
+                    // immediately after launching GPU and BEFORE CPU pool execution so
+                    // prediction overlaps with the running GPU kernel AND next-layer NVMe
+                    // DMA overlaps with BOTH GPU and CPU compute!
+                    if n_tokens == 1 {
+                        self.record_last_layer_and_prefetch(
+                            layer,
+                            &active_keys,
+                            &active_weights,
+                            x_tok,
+                        )?;
                     }
-                    // ...while GPU computes VRAM experts, run CPU experts in parallel!
+                    // ...while GPU computes VRAM experts and NVMe fetches layer L+1,
+                    // run CPU experts in parallel!
                     if !cpu_entries.is_empty() {
                         let cpu_t0 = Instant::now();
                         self.pool.run(&cpu_entries, &geom, x_tok, out_tok)?;
                         self.cpu_compute_time += cpu_t0.elapsed();
                     }
-                    // Join GPU stream and accumulate GPU output into out_tok!
                     if launched_gpu {
                         let t0 = Instant::now();
-                        vram.finish(out_tok, !cpu_entries.is_empty())?;
+                        self.vram
+                            .as_mut()
+                            .unwrap()
+                            .finish(out_tok, !cpu_entries.is_empty())?;
                         self.gpu_finish_wait_time += t0.elapsed();
                     }
                 } else {
+                    if n_tokens == 1 {
+                        self.record_last_layer_and_prefetch(
+                            layer,
+                            &active_keys,
+                            &active_weights,
+                            x_tok,
+                        )?;
+                    }
                     let mut entries: Vec<ExpertInput> = Vec::with_capacity(active_keys.len());
                     for (idx, &key) in active_keys.iter().enumerate() {
                         let w = active_weights[idx];
@@ -4770,6 +5437,860 @@ impl OxfLiveMoeBackend {
                 self.cache.recycle(buf);
             }
         }
+        Ok((nudge_changed, nudge_total))
+    }
+
+    /// GPU-direct MoE forward pass invoked on `ik_llama.cpp`'s CUDA stream via
+    /// `llama_external_moe_cuda_fn`. Keeps `x_dev` and `dst_dev` resident in VRAM
+    /// throughout decode (`n_tokens == 1`), overlaps previous-layer NVMe prefetch
+    /// reaping with the GPU's DeltaNet/attention pass, and returns with zero
+    /// post-MoE host synchronization so `ik_llama` immediately enqueues the next
+    /// CUDA graph. Multi-token batches (`n_tokens > 1`) or VRAM-disabled fallback
+    /// transparently bridge through `forward_layer_inner`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_layer_cuda_direct(
+        &mut self,
+        layer: u32,
+        x_dev: *const f32,
+        ids_dev: *const i32,
+        probs_dev: *const f32,
+        dst_dev: *mut f32,
+        stream: *mut std::ffi::c_void,
+        n_used: usize,
+        n_expert: usize,
+        n_tokens: usize,
+        beta: f32,
+    ) -> Result<(u64, u64)> {
+        let fl_t0 = Instant::now();
+        let res = self.forward_layer_cuda_direct_inner(
+            layer, x_dev, ids_dev, probs_dev, dst_dev, stream, n_used, n_expert, n_tokens, beta,
+        );
+        self.forward_layer_time += fl_t0.elapsed();
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_layer_cuda_direct_inner(
+        &mut self,
+        layer: u32,
+        x_dev: *const f32,
+        ids_dev: *const i32,
+        probs_dev: *const f32,
+        dst_dev: *mut f32,
+        stream: *mut std::ffi::c_void,
+        n_used: usize,
+        n_expert: usize,
+        n_tokens: usize,
+        beta: f32,
+    ) -> Result<(u64, u64)> {
+        let geom = *self
+            .geoms
+            .get(&layer)
+            .ok_or_else(|| anyhow!("layer {layer} not present in .oxf file"))?;
+        let h = geom.hidden_dim;
+
+        // Multi-token prefill/spec-verify or VRAM-disabled fallback: sync D2H ->
+        // batched/CPU forward_layer_inner -> sync H2D on ik_llama's stream.
+        if n_tokens != 1 || self.vram.is_none() {
+            let mut x_host = vec![0.0f32; h * n_tokens];
+            let mut ids_host = vec![0i32; n_used * n_tokens];
+            let mut probs_host = vec![0.0f32; n_expert * n_tokens];
+            let mut out_host = vec![0.0f32; h * n_tokens];
+            crate::cuda_moe::cuda_d2h_sync(stream, x_dev, &mut x_host)?;
+            crate::cuda_moe::cuda_d2h_sync(stream, ids_dev, &mut ids_host)?;
+            crate::cuda_moe::cuda_d2h_sync(stream, probs_dev, &mut probs_host)?;
+            let res = self.forward_layer_inner(
+                layer,
+                &x_host,
+                &ids_host,
+                &probs_host,
+                &mut out_host,
+                n_used,
+                n_expert,
+                n_tokens,
+                beta,
+            )?;
+            crate::cuda_moe::cuda_h2d_sync(stream, &out_host, dst_dev)?;
+            return Ok(res);
+        }
+
+        // 1. Enqueue tiny async D2H of routing inputs (x, ids, probs ~10 KB) onto
+        //    ik_llama's stream, then overlap reaping the prior layer's NVMe prefetch
+        //    while the GPU finishes prior MoE + DeltaNet/attention + D2H.
+        let (hx_ptr, hids_ptr, hprobs_ptr) = self.vram.as_mut().unwrap().begin_d2h_inputs(
+            stream, x_dev, ids_dev, probs_dev, h, n_used, n_expert,
+        )?;
+        self.reap_inflight_prefetch(&[])?;
+        let d2h_t0 = Instant::now();
+        self.vram.as_mut().unwrap().wait_d2h_inputs()?;
+        self.d2h_wait_time += d2h_t0.elapsed();
+
+        self.calls += 1;
+        self.tokens_processed += 1;
+
+        // SAFETY: `wait_d2h_inputs` synchronized `d2h_done`; these pinned host buffers
+        // are owned by `self.vram` and are not written again until the next `begin_d2h_inputs`.
+        let x_tok = unsafe { std::slice::from_raw_parts(hx_ptr, h) };
+        let orig_ids = unsafe { std::slice::from_raw_parts(hids_ptr, n_used) };
+        let probs_tok = unsafe { std::slice::from_raw_parts(hprobs_ptr, n_expert) };
+
+        let mut nudge_changed = 0u64;
+        let mut nudge_total = 0u64;
+        let mut selected_ids: Vec<i32> = Vec::with_capacity(n_used);
+        let mut norm_weights: Vec<f32> = Vec::with_capacity(n_used);
+
+        let eff_beta = Self::effective_beta(probs_tok, orig_ids, beta, self.beta_rel);
+        if eff_beta > 0.0 {
+            nudge_changed += self.nudge_and_select_into(
+                layer,
+                probs_tok,
+                eff_beta,
+                n_expert,
+                n_used,
+                orig_ids,
+                &mut selected_ids,
+            );
+            nudge_total += n_used as u64;
+        } else {
+            selected_ids.extend_from_slice(orig_ids);
+        }
+
+        let mut w_sum = 0.0f32;
+        for &id in &selected_ids {
+            let p = if id >= 0 && (id as usize) < n_expert {
+                probs_tok[id as usize]
+            } else {
+                0.0
+            };
+            norm_weights.push(p);
+            w_sum += p;
+        }
+        if w_sum > 1e-8 {
+            let inv = 1.0 / w_sum;
+            for w in &mut norm_weights {
+                *w *= inv;
+            }
+        }
+        for (&id, &w) in selected_ids.iter().zip(norm_weights.iter()) {
+            if id >= 0 {
+                self.record_freq(
+                    ExpertKey {
+                        layer,
+                        expert: id as u32,
+                    },
+                    w,
+                );
+            }
+        }
+        self.maybe_age_freq();
+
+        let ids_tok = selected_ids.as_slice();
+        let w_tok = norm_weights.as_slice();
+
+        let mut active_keys: Vec<ExpertKey> = Vec::with_capacity(n_used);
+        let mut active_weights: Vec<f32> = Vec::with_capacity(n_used);
+        let mut active_is_miss: Vec<bool> = Vec::with_capacity(n_used);
+        let mut staged: Vec<(ExpertKey, AlignedBuf, usize, u64, usize)> = Vec::new();
+        let mut uncached_fallback: Vec<(ExpertKey, AlignedBuf, usize)> = Vec::new();
+        let mut vram_staged: Vec<(ExpertKey, usize, *mut u8, usize, u64, usize, u16)> = Vec::new();
+        let mut used_vram_stages = [false; 2];
+
+        let mut best_idx = 0usize;
+        for (i, &w) in w_tok.iter().enumerate() {
+            if w > w_tok[best_idx] {
+                best_idx = i;
+            }
+        }
+
+        let mut dropped_any = false;
+        for (k_idx, &raw_id) in ids_tok.iter().enumerate() {
+            if raw_id < 0 {
+                continue;
+            }
+            self.total_routed_slots += 1;
+            let key = ExpertKey {
+                layer,
+                expert: raw_id as u32,
+            };
+            let w = w_tok[k_idx];
+            if self.vram.as_ref().unwrap().contains(&key) {
+                active_keys.push(key);
+                active_weights.push(w);
+                active_is_miss.push(false);
+                continue;
+            }
+            if self.cache.get_slice(&key).is_some() {
+                active_keys.push(key);
+                active_weights.push(w);
+                active_is_miss.push(false);
+                continue;
+            }
+            if self.drop_miss_weight > 0.0 && k_idx != best_idx && w < self.drop_miss_weight {
+                self.dropped_tail_misses += 1;
+                dropped_any = true;
+                continue;
+            }
+            active_keys.push(key);
+            active_weights.push(w);
+            active_is_miss.push(true);
+            if staged.iter().any(|(k, _, _, _, _)| *k == key)
+                || vram_staged.iter().any(|(k, _, _, _, _, _, _)| *k == key)
+            {
+                continue;
+            }
+            let slot = self
+                .oxf
+                .slot(layer, key.expert)
+                .ok_or_else(|| anyhow!("missing .oxf slot ({layer}, {})", key.expert))?;
+            let payload_len =
+                (slot.gate_len as usize) + (slot.up_len as usize) + (slot.down_len as usize);
+            let read_len = slot.padded_len as usize;
+
+            if self.fixed_io_active && vram_staged.len() < 2 {
+                let freq = self
+                    .freq_index(key)
+                    .map(|idx| self.expert_freq[idx])
+                    .unwrap_or(1);
+                let vram = self.vram.as_mut().unwrap();
+                let promote = match vram.min_unprotected_hits_for(payload_len, &active_keys) {
+                    None => true,
+                    Some(min_vram_hits) => freq > min_vram_hits.saturating_add(1),
+                };
+                if promote && read_len <= vram.stage_bytes() && payload_len <= vram.slot_bytes() {
+                    let acq_t0 = Instant::now();
+                    let acquired = vram.acquire_stage();
+                    self.stage_acquire_wait_time += acq_t0.elapsed();
+                    if let Ok((stage_idx, stage_ptr, stage_cap)) = acquired {
+                        if read_len <= stage_cap && !used_vram_stages[stage_idx] {
+                            used_vram_stages[stage_idx] = true;
+                            vram_staged.push((
+                                key,
+                                stage_idx,
+                                stage_ptr,
+                                payload_len,
+                                slot.offset,
+                                read_len,
+                                freq,
+                            ));
+                            continue;
+                        } else {
+                            vram.release_stage(stage_idx);
+                        }
+                    }
+                }
+            }
+
+            let buf = self.cache.checkout_slot(read_len)?;
+            staged.push((key, buf, payload_len, slot.offset, read_len));
+        }
+
+        if dropped_any {
+            let w_sum: f32 = active_weights.iter().sum();
+            if w_sum > 1e-8 {
+                let inv = 1.0 / w_sum;
+                for w in &mut active_weights {
+                    *w *= inv;
+                }
+            }
+        }
+
+        self.record_prefetch_outcome(layer, &active_keys);
+
+        if let Some(ref mut trace) = self.routing_trace {
+            let ids: Vec<u16> = active_keys.iter().map(|key| key.expert as u16).collect();
+            trace.entry(layer).or_default().push(ids);
+        }
+
+        let has_misses = !vram_staged.is_empty() || !staged.is_empty();
+        let has_resident = active_is_miss.iter().any(|&m| !m);
+        let can_overlap = has_misses
+            && has_resident
+            && (vram_staged.len() + staged.len()) <= RING_DEPTH as usize;
+
+        if can_overlap {
+            // (a) Submit NVMe reads asynchronously without waiting yet.
+            let io_submit_t0 = Instant::now();
+            let mut targets: Vec<DirectReadTarget> =
+                Vec::with_capacity(vram_staged.len() + staged.len());
+            for (_, stage_idx, stage_ptr, _, file_offset, read_len, _) in &vram_staged {
+                targets.push(DirectReadTarget {
+                    file_offset: *file_offset,
+                    read_len: *read_len,
+                    buf_ptr: *stage_ptr,
+                    fixed_buf_index: Some(*stage_idx as u16),
+                });
+            }
+            for (_, buf, _, file_offset, read_len) in staged.iter_mut() {
+                targets.push(DirectReadTarget {
+                    file_offset: *file_offset,
+                    read_len: *read_len,
+                    buf_ptr: buf.as_mut_ptr(),
+                    fixed_buf_index: None,
+                });
+            }
+            self.record_miss_coalescing(&targets);
+            let submitted = match self.reader.submit_direct_reads(&targets) {
+                Ok(n) => n,
+                Err(err) => {
+                    let vram = self.vram.as_mut().unwrap();
+                    for (_, stage_idx, _, _, _, _, _) in &vram_staged {
+                        vram.release_stage(*stage_idx);
+                    }
+                    return Err(err);
+                }
+            };
+
+            // (b) Phase 1 Compute: resident experts directly on ik_stream + CPU pool.
+            // Every `?` must reap `submitted` reads before returning.
+            let phase1 = (|| -> Result<(bool, Option<*mut f32>)> {
+                let comp1_t0 = Instant::now();
+                let first_layer = self.oxf.header.first_layer;
+                let expert_count = self.oxf.header.expert_count as usize;
+                let expert_freq = &self.expert_freq;
+                let freq_of = |key: ExpertKey| -> u16 {
+                    key.layer
+                        .checked_sub(first_layer)
+                        .and_then(|rl| {
+                            expert_freq.get(rl as usize * expert_count + key.expert as usize)
+                        })
+                        .copied()
+                        .unwrap_or(1)
+                };
+                let mut res_gpu_slots: Vec<u32> = Vec::with_capacity(active_keys.len());
+                let mut res_gpu_weights: Vec<f32> = Vec::with_capacity(active_keys.len());
+                let mut res_gpu_precisions: Vec<SlotPrecision> =
+                    Vec::with_capacity(active_keys.len());
+                let mut res_cpu_entries: Vec<ExpertInput> = Vec::with_capacity(active_keys.len());
+
+                let vram = self.vram.as_mut().unwrap();
+                for (idx, &key) in active_keys.iter().enumerate() {
+                    if active_is_miss[idx] {
+                        continue;
+                    }
+                    let w = active_weights[idx];
+                    let freq = freq_of(key);
+                    let precision =
+                        cached_slot_precision(&self.oxf, &self.slot_precisions, key, &geom)?;
+                    if let Some(slot) = vram.get_slot(&key) {
+                        vram.set_hits(&key, freq);
+                        res_gpu_slots.push(slot);
+                        res_gpu_weights.push(w);
+                        res_gpu_precisions.push(precision);
+                    } else if let Some(slice) = self.cache.peek_slice(&key) {
+                        let promote =
+                            match vram.min_unprotected_hits_for(slice.len(), &active_keys) {
+                                None => true,
+                                Some(min_vram_hits) => freq > min_vram_hits.saturating_add(1),
+                            };
+                        if vram_staged.is_empty() && promote && slice.len() <= vram.slot_bytes() {
+                            let up_t0 = Instant::now();
+                            let slot = vram.upload_expert_with_precision(
+                                key,
+                                slice,
+                                precision,
+                                &active_keys,
+                                freq,
+                            )?;
+                            self.vram_upload_time += up_t0.elapsed();
+                            self.cache.remove_and_recycle(&key);
+                            res_gpu_slots.push(slot);
+                            res_gpu_weights.push(w);
+                            res_gpu_precisions.push(precision);
+                        } else {
+                            res_cpu_entries.push(ExpertInput {
+                                addr: slice.as_ptr() as usize,
+                                len: slice.len(),
+                                weight: w,
+                                precision,
+                            });
+                        }
+                    }
+                }
+
+                let mut launched_res_gpu = false;
+                if !res_gpu_slots.is_empty() {
+                    let t0 = Instant::now();
+                    vram.launch_direct_mixed_async(
+                        stream,
+                        x_dev,
+                        dst_dev,
+                        false,
+                        &res_gpu_slots,
+                        &res_gpu_weights,
+                        &res_gpu_precisions,
+                        &geom,
+                    )?;
+                    self.gpu_launch_host_time += t0.elapsed();
+                    launched_res_gpu = true;
+                }
+
+                let mut cpu_out_ptr: Option<*mut f32> = None;
+                if !res_cpu_entries.is_empty() {
+                    let ptr = vram.acquire_cpu_out(h)?;
+                    let cpu_out = unsafe { std::slice::from_raw_parts_mut(ptr, h) };
+                    cpu_out.fill(0.0);
+                    let cpu_t0 = Instant::now();
+                    self.pool.run(&res_cpu_entries, &geom, x_tok, cpu_out)?;
+                    self.cpu_compute_time += cpu_t0.elapsed();
+                    cpu_out_ptr = Some(ptr);
+                }
+
+                self.compute_time += comp1_t0.elapsed();
+                Ok((launched_res_gpu, cpu_out_ptr))
+            })();
+
+            let (launched_res_gpu, mut cpu_out_ptr) = match phase1 {
+                Ok(result) => result,
+                Err(err) => {
+                    let _ = self.reader.wait_direct_reads(submitted);
+                    let vram = self.vram.as_mut().unwrap();
+                    for (_, stage_idx, _, _, _, _, _) in &vram_staged {
+                        vram.release_stage(*stage_idx);
+                    }
+                    return Err(err);
+                }
+            };
+
+            // Overlap next-layer INT8 router prediction with the in-flight NVMe miss DMA
+            // while worker pool threads are still spinning warm from Phase 1 CPU compute.
+            let mut precomputed_next_pred: Option<Vec<u32>> = None;
+            if self.inflight_prefetch.is_none() && self.geoms.contains_key(&(layer + 1)) {
+                let mut pred = Vec::with_capacity(6);
+                if self.predict_next_layer_into(layer + 1, Some(x_tok), &mut pred) {
+                    precomputed_next_pred = Some(pred);
+                }
+            }
+
+            // (c) Reap NVMe misses (overlapped with Phase 1 GPU + CPU + router lookahead!).
+            let wait_t0 = Instant::now();
+            let bytes = match self.reader.wait_direct_reads(submitted) {
+                Ok(b) => b,
+                Err(err) => {
+                    let vram = self.vram.as_mut().unwrap();
+                    for (_, stage_idx, _, _, _, _, _) in &vram_staged {
+                        vram.release_stage(*stage_idx);
+                    }
+                    return Err(err);
+                }
+            };
+            let wait_elapsed = wait_t0.elapsed();
+            let service_elapsed = io_submit_t0.elapsed();
+            self.io_time += wait_elapsed;
+            self.io_service_time += service_elapsed;
+            self.io_overlap_time += service_elapsed.saturating_sub(wait_elapsed);
+            self.bytes_read += bytes;
+            self.sqes += submitted as u64;
+
+            // (d) Commit staged misses without host-syncing Phase 1 GPU:
+            //     copy_stream automatically waits on `compute_done` before writing d_slab!
+            let comp2_t0 = Instant::now();
+            for (key, stage_idx, stage_ptr, payload_len, _file_offset, read_len, freq) in
+                &vram_staged
+            {
+                let precision =
+                    cached_slot_precision(&self.oxf, &self.slot_precisions, *key, &geom)?;
+                let up_t0 = Instant::now();
+                let res = self
+                    .vram
+                    .as_mut()
+                    .unwrap()
+                    .commit_stage_upload_with_precision(
+                        *key,
+                        *stage_idx,
+                        *payload_len,
+                        precision,
+                        &active_keys,
+                        *freq,
+                    );
+                self.vram_upload_time += up_t0.elapsed();
+                if res.is_err() {
+                    let mut buf = self.cache.checkout_slot(*read_len)?;
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(*stage_ptr, buf.as_mut_ptr(), *read_len);
+                    }
+                    self.vram.as_mut().unwrap().release_stage(*stage_idx);
+                    self.vram_stage_fallbacks += 1;
+                    let handed_back = if *payload_len <= self.cache_bytes {
+                        self.cache.insert_aligned_protecting(
+                            *key,
+                            buf,
+                            *payload_len,
+                            &active_keys,
+                        )
+                    } else {
+                        Some(buf)
+                    };
+                    if let Some(handed_back) = handed_back {
+                        uncached_fallback.push((*key, handed_back, *payload_len));
+                    }
+                }
+            }
+
+            for (key, buf, payload_len, _, _) in staged {
+                let handed_back = if payload_len <= self.cache_bytes {
+                    self.cache
+                        .insert_aligned_protecting(key, buf, payload_len, &active_keys)
+                } else {
+                    Some(buf)
+                };
+                if let Some(handed_back) = handed_back {
+                    uncached_fallback.push((key, handed_back, payload_len));
+                }
+            }
+
+            // (e) Phase 2 Compute: missed experts, accumulating onto `dst_dev` / `cpu_out_ptr`.
+            let mut miss_cpu_entries: Vec<ExpertInput> = Vec::with_capacity(active_keys.len());
+            let launched_miss_gpu = {
+                let first_layer = self.oxf.header.first_layer;
+                let expert_count = self.oxf.header.expert_count as usize;
+                let expert_freq = &self.expert_freq;
+                let freq_of = |key: ExpertKey| -> u16 {
+                    key.layer
+                        .checked_sub(first_layer)
+                        .and_then(|rl| {
+                            expert_freq.get(rl as usize * expert_count + key.expert as usize)
+                        })
+                        .copied()
+                        .unwrap_or(1)
+                };
+                let vram = self.vram.as_mut().unwrap();
+                let mut miss_gpu_slots: Vec<u32> = Vec::with_capacity(active_keys.len());
+                let mut miss_gpu_weights: Vec<f32> = Vec::with_capacity(active_keys.len());
+                let mut miss_gpu_precisions: Vec<SlotPrecision> =
+                    Vec::with_capacity(active_keys.len());
+
+                for (idx, &key) in active_keys.iter().enumerate() {
+                    if !active_is_miss[idx] {
+                        continue;
+                    }
+                    let w = active_weights[idx];
+                    let freq = freq_of(key);
+                    let precision =
+                        cached_slot_precision(&self.oxf, &self.slot_precisions, key, &geom)?;
+                    if let Some(slot) = vram.get_slot(&key) {
+                        vram.set_hits(&key, freq);
+                        miss_gpu_slots.push(slot);
+                        miss_gpu_weights.push(w);
+                        miss_gpu_precisions.push(precision);
+                    } else if let Some(slice) = self.cache.peek_slice(&key) {
+                        let promote =
+                            match vram.min_unprotected_hits_for(slice.len(), &active_keys) {
+                                None => true,
+                                Some(min_vram_hits) => freq > min_vram_hits.saturating_add(1),
+                            };
+                        if promote && slice.len() <= vram.slot_bytes() {
+                            let up_t0 = Instant::now();
+                            let slot = vram.upload_expert_with_precision(
+                                key,
+                                slice,
+                                precision,
+                                &active_keys,
+                                freq,
+                            )?;
+                            self.vram_upload_time += up_t0.elapsed();
+                            self.cache.remove_and_recycle(&key);
+                            miss_gpu_slots.push(slot);
+                            miss_gpu_weights.push(w);
+                            miss_gpu_precisions.push(precision);
+                        } else {
+                            miss_cpu_entries.push(ExpertInput {
+                                addr: slice.as_ptr() as usize,
+                                len: slice.len(),
+                                weight: w,
+                                precision,
+                            });
+                        }
+                    } else if let Some((_, buf, payload_len)) =
+                        uncached_fallback.iter().find(|(k, _, _)| *k == key)
+                    {
+                        miss_cpu_entries.push(ExpertInput {
+                            addr: buf.as_slice().as_ptr() as usize,
+                            len: *payload_len,
+                            weight: w,
+                            precision,
+                        });
+                    }
+                }
+
+                let launched = !miss_gpu_slots.is_empty();
+                if launched {
+                    let t0 = Instant::now();
+                    vram.launch_direct_mixed_async(
+                        stream,
+                        x_dev,
+                        dst_dev,
+                        launched_res_gpu,
+                        &miss_gpu_slots,
+                        &miss_gpu_weights,
+                        &miss_gpu_precisions,
+                        &geom,
+                    )?;
+                    self.gpu_launch_host_time += t0.elapsed();
+                }
+                launched
+            };
+
+            // Submit next-layer NVMe prefetch (using precomputed router lookahead) while GPU/CPU finish.
+            self.record_last_layer_and_prefetch_with_pred(
+                layer,
+                &active_keys,
+                &active_weights,
+                Some(x_tok),
+                precomputed_next_pred.as_deref(),
+            )?;
+
+            if !miss_cpu_entries.is_empty() {
+                let ptr = match cpu_out_ptr {
+                    Some(p) => p,
+                    None => {
+                        let p = self.vram.as_mut().unwrap().acquire_cpu_out(h)?;
+                        unsafe {
+                            std::slice::from_raw_parts_mut(p, h).fill(0.0);
+                        }
+                        cpu_out_ptr = Some(p);
+                        p
+                    }
+                };
+                let cpu_out = unsafe { std::slice::from_raw_parts_mut(ptr, h) };
+                let cpu_t0 = Instant::now();
+                self.pool.run(&miss_cpu_entries, &geom, x_tok, cpu_out)?;
+                self.cpu_compute_time += cpu_t0.elapsed();
+            }
+
+            let any_gpu = launched_res_gpu || launched_miss_gpu;
+            if cpu_out_ptr.is_some() {
+                self.vram
+                    .as_mut()
+                    .unwrap()
+                    .commit_cpu_out(stream, dst_dev, h, any_gpu)?;
+            } else if !any_gpu {
+                crate::cuda_moe::cuda_zero_dev(stream, dst_dev, h)?;
+            }
+            self.compute_time += comp2_t0.elapsed();
+        } else {
+            // Non-overlap path (all-resident, all-miss, or > RING_DEPTH misses).
+            if !vram_staged.is_empty() || !staged.is_empty() {
+                let io_t0 = Instant::now();
+                let mut targets: Vec<DirectReadTarget> =
+                    Vec::with_capacity(vram_staged.len() + staged.len());
+                for (_, stage_idx, stage_ptr, _, file_offset, read_len, _) in &vram_staged {
+                    targets.push(DirectReadTarget {
+                        file_offset: *file_offset,
+                        read_len: *read_len,
+                        buf_ptr: *stage_ptr,
+                        fixed_buf_index: Some(*stage_idx as u16),
+                    });
+                }
+                for (_, buf, _, file_offset, read_len) in staged.iter_mut() {
+                    targets.push(DirectReadTarget {
+                        file_offset: *file_offset,
+                        read_len: *read_len,
+                        buf_ptr: buf.as_mut_ptr(),
+                        fixed_buf_index: None,
+                    });
+                }
+                self.record_miss_coalescing(&targets);
+                let mut offset = 0usize;
+                let mut io_err: Option<anyhow::Error> = None;
+                while offset < targets.len() {
+                    let end = (offset + RING_DEPTH as usize).min(targets.len());
+                    let submitted = match self.reader.submit_direct_reads(&targets[offset..end]) {
+                        Ok(n) => n,
+                        Err(err) => {
+                            io_err = Some(err);
+                            break;
+                        }
+                    };
+                    match self.reader.wait_direct_reads(submitted) {
+                        Ok(bytes) => {
+                            self.bytes_read += bytes;
+                            self.sqes += submitted as u64;
+                        }
+                        Err(err) => {
+                            io_err = Some(err);
+                            break;
+                        }
+                    }
+                    offset = end;
+                }
+                let io_elapsed = io_t0.elapsed();
+                self.io_time += io_elapsed;
+                self.io_service_time += io_elapsed;
+                if let Some(err) = io_err {
+                    let vram = self.vram.as_mut().unwrap();
+                    for (_, stage_idx, _, _, _, _, _) in &vram_staged {
+                        vram.release_stage(*stage_idx);
+                    }
+                    return Err(err);
+                }
+
+                for (key, stage_idx, stage_ptr, payload_len, _file_offset, read_len, freq) in
+                    &vram_staged
+                {
+                    let precision =
+                        cached_slot_precision(&self.oxf, &self.slot_precisions, *key, &geom)?;
+                    let up_t0 = Instant::now();
+                    let res = self
+                        .vram
+                        .as_mut()
+                        .unwrap()
+                        .commit_stage_upload_with_precision(
+                            *key,
+                            *stage_idx,
+                            *payload_len,
+                            precision,
+                            &active_keys,
+                            *freq,
+                        );
+                    self.vram_upload_time += up_t0.elapsed();
+                    if res.is_err() {
+                        let mut buf = self.cache.checkout_slot(*read_len)?;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(*stage_ptr, buf.as_mut_ptr(), *read_len);
+                        }
+                        self.vram.as_mut().unwrap().release_stage(*stage_idx);
+                        self.vram_stage_fallbacks += 1;
+                        let handed_back = if *payload_len <= self.cache_bytes {
+                            self.cache.insert_aligned_protecting(
+                                *key,
+                                buf,
+                                *payload_len,
+                                &active_keys,
+                            )
+                        } else {
+                            Some(buf)
+                        };
+                        if let Some(handed_back) = handed_back {
+                            uncached_fallback.push((*key, handed_back, *payload_len));
+                        }
+                    }
+                }
+
+                for (key, buf, payload_len, _, _) in staged {
+                    let handed_back = if payload_len <= self.cache_bytes {
+                        self.cache
+                            .insert_aligned_protecting(key, buf, payload_len, &active_keys)
+                    } else {
+                        Some(buf)
+                    };
+                    if let Some(handed_back) = handed_back {
+                        uncached_fallback.push((key, handed_back, payload_len));
+                    }
+                }
+            }
+
+            let comp_t0 = Instant::now();
+            let mut cpu_entries: Vec<ExpertInput> = Vec::with_capacity(active_keys.len());
+            let launched_gpu = {
+                let first_layer = self.oxf.header.first_layer;
+                let expert_count = self.oxf.header.expert_count as usize;
+                let expert_freq = &self.expert_freq;
+                let freq_of = |key: ExpertKey| -> u16 {
+                    key.layer
+                        .checked_sub(first_layer)
+                        .and_then(|rl| {
+                            expert_freq.get(rl as usize * expert_count + key.expert as usize)
+                        })
+                        .copied()
+                        .unwrap_or(1)
+                };
+                let vram = self.vram.as_mut().unwrap();
+                let mut gpu_slots: Vec<u32> = Vec::with_capacity(active_keys.len());
+                let mut gpu_weights: Vec<f32> = Vec::with_capacity(active_keys.len());
+                let mut gpu_precisions: Vec<SlotPrecision> = Vec::with_capacity(active_keys.len());
+
+                for (idx, &key) in active_keys.iter().enumerate() {
+                    let w = active_weights[idx];
+                    let freq = freq_of(key);
+                    let precision =
+                        cached_slot_precision(&self.oxf, &self.slot_precisions, key, &geom)?;
+                    if let Some(slot) = vram.get_slot(&key) {
+                        vram.set_hits(&key, freq);
+                        gpu_slots.push(slot);
+                        gpu_weights.push(w);
+                        gpu_precisions.push(precision);
+                    } else if let Some(slice) = self.cache.peek_slice(&key) {
+                        let promote =
+                            match vram.min_unprotected_hits_for(slice.len(), &active_keys) {
+                                None => true,
+                                Some(min_vram_hits) => freq > min_vram_hits.saturating_add(1),
+                            };
+                        if promote && slice.len() <= vram.slot_bytes() {
+                            let up_t0 = Instant::now();
+                            let slot = vram.upload_expert_with_precision(
+                                key,
+                                slice,
+                                precision,
+                                &active_keys,
+                                freq,
+                            )?;
+                            self.vram_upload_time += up_t0.elapsed();
+                            self.cache.remove_and_recycle(&key);
+                            gpu_slots.push(slot);
+                            gpu_weights.push(w);
+                            gpu_precisions.push(precision);
+                        } else {
+                            cpu_entries.push(ExpertInput {
+                                addr: slice.as_ptr() as usize,
+                                len: slice.len(),
+                                weight: w,
+                                precision,
+                            });
+                        }
+                    } else if let Some((_, buf, payload_len)) =
+                        uncached_fallback.iter().find(|(k, _, _)| *k == key)
+                    {
+                        cpu_entries.push(ExpertInput {
+                            addr: buf.as_slice().as_ptr() as usize,
+                            len: *payload_len,
+                            weight: w,
+                            precision,
+                        });
+                    }
+                }
+
+                let launched = !gpu_slots.is_empty();
+                if launched {
+                    let t0 = Instant::now();
+                    vram.launch_direct_mixed_async(
+                        stream,
+                        x_dev,
+                        dst_dev,
+                        false,
+                        &gpu_slots,
+                        &gpu_weights,
+                        &gpu_precisions,
+                        &geom,
+                    )?;
+                    self.gpu_launch_host_time += t0.elapsed();
+                }
+                launched
+            };
+
+            // Start next-layer lookahead prefetch immediately after GPU launch and before CPU pool.
+            self.record_last_layer_and_prefetch(layer, &active_keys, &active_weights, x_tok)?;
+
+            if !cpu_entries.is_empty() {
+                let ptr = self.vram.as_mut().unwrap().acquire_cpu_out(h)?;
+                let cpu_out = unsafe { std::slice::from_raw_parts_mut(ptr, h) };
+                cpu_out.fill(0.0);
+                let cpu_t0 = Instant::now();
+                self.pool.run(&cpu_entries, &geom, x_tok, cpu_out)?;
+                self.cpu_compute_time += cpu_t0.elapsed();
+                self.vram
+                    .as_mut()
+                    .unwrap()
+                    .commit_cpu_out(stream, dst_dev, h, launched_gpu)?;
+            } else if !launched_gpu {
+                crate::cuda_moe::cuda_zero_dev(stream, dst_dev, h)?;
+            }
+            self.compute_time += comp_t0.elapsed();
+        }
+
+        for (_, buf, _) in uncached_fallback {
+            self.cache.recycle(buf);
+        }
+
         Ok((nudge_changed, nudge_total))
     }
 }
@@ -5210,23 +6731,30 @@ mod m15_tests {
             Ok(out)
         };
 
-        // RowParallel path: 2 mixed experts on 4 threads (entries.len() < 4).
-        let mut pool = MoeThreadPool::new(4, hidden, inter);
-        let row_entries = entries_for(2);
-        let mut row_out = vec![0.0f32; hidden];
-        pool.run(&row_entries, &geom, &x, &mut row_out)?;
-        let row_expected = sequential(2)?;
-        let (row_diff, row_mag) = row_out
-            .iter()
-            .zip(row_expected.iter())
-            .fold((0.0f32, 0.0f32), |(md, mm), (a, b)| {
-                (md.max((a - b).abs()), mm.max(b.abs()))
-            });
-        let row_rel = row_diff / row_mag.max(1e-3);
-        assert!(
-            row_rel < 4e-2,
-            "row-parallel mixed precision mismatch: max_diff={row_diff:.6}, max_mag={row_mag:.6}, rel={row_rel:.6}"
-        );
+        // Fused RowParallel path: test k = 1, 2, 3 mixed experts on 6 threads,
+        // including an idle gap so workers park on Condvar and exercise the
+        // SeqCst sleep/wake handshake cleanly.
+        let mut pool = MoeThreadPool::new(6, hidden, inter);
+        for k in [1usize, 2, 3] {
+            if k == 3 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let row_entries = entries_for(k);
+            let mut row_out = vec![0.0f32; hidden];
+            pool.run(&row_entries, &geom, &x, &mut row_out)?;
+            let row_expected = sequential(k)?;
+            let (row_diff, row_mag) = row_out
+                .iter()
+                .zip(row_expected.iter())
+                .fold((0.0f32, 0.0f32), |(md, mm), (a, b)| {
+                    (md.max((a - b).abs()), mm.max(b.abs()))
+                });
+            let row_rel = row_diff / row_mag.max(1e-3);
+            assert!(
+                row_rel < 4e-2,
+                "row-parallel mixed precision mismatch (k={k}): max_diff={row_diff:.6}, max_mag={row_mag:.6}, rel={row_rel:.6}"
+            );
+        }
 
         // ExpertParallel path: 4 mixed experts on 4 threads.
         let expert_entries = entries_for(4);
@@ -5385,5 +6913,736 @@ mod m15_tests {
             evaluate_prefetch_outcome(&mut last_pf, 2, &[ExpertKey { layer: 2, expert: 0 }]);
         assert_eq!((useful2, wasted2), (0, 0));
         assert!(last_pf.is_none());
+    }
+
+    #[cfg(oxide_cuda)]
+    #[test]
+    fn batched_vram_overlap_matches_sequential_with_resident_ram_vram_and_misses() -> Result<()> {
+        use crate::gguf::{ExpertLayout, ModelInfo};
+        use crate::quant::TTYPE_Q8_0;
+
+        const LAYER: u32 = 0;
+        const N_EXPERT: usize = 4;
+        const N_USED: usize = 2;
+        const H: usize = 256;
+        const INTER: usize = 256;
+        const ROW_BYTES: usize = 34;
+        const BLOCKS_PER_ROW: usize = H / 32;
+        const PART_BLOCKS: usize = H * BLOCKS_PER_ROW;
+        const PART_LEN: usize = PART_BLOCKS * ROW_BYTES;
+        const PAYLOAD_LEN: usize = 3 * PART_LEN;
+        const PADDED_LEN: u32 = PAYLOAD_LEN as u32;
+        const DATA_OFFSET: u64 = 8192;
+
+        fn put_u32(buf: &mut [u8], off: usize, v: u32) {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        fn put_u64(buf: &mut [u8], off: usize, v: u64) {
+            buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        fn build_q8_blob(scale_bits: u16, q: i8) -> Vec<u8> {
+            let mut blk = [0u8; 34];
+            blk[0..2].copy_from_slice(&scale_bits.to_le_bytes());
+            for byte in &mut blk[2..] {
+                *byte = q as u8;
+            }
+            let mut blob = Vec::with_capacity(PAYLOAD_LEN);
+            for _ in 0..(3 * PART_BLOCKS) {
+                blob.extend_from_slice(&blk);
+            }
+            blob
+        }
+
+        let blobs = [
+            build_q8_blob(0x3400, 1),  // expert 0 (will be in VRAM)
+            build_q8_blob(0x3400, -1), // expert 1 (will be in RAM)
+            build_q8_blob(0x3800, 1),  // expert 2 (NVMe miss, shared across tokens)
+            build_q8_blob(0x3800, -1), // expert 3 (NVMe miss)
+        ];
+
+        let mut file_bytes = vec![0u8; DATA_OFFSET as usize + N_EXPERT * PAYLOAD_LEN];
+        file_bytes[0..4].copy_from_slice(b"OXF1");
+        put_u32(&mut file_bytes, 4, 1);
+        put_u32(&mut file_bytes, 8, 4096);
+        put_u32(&mut file_bytes, 12, LAYER);
+        put_u32(&mut file_bytes, 16, 1);
+        put_u32(&mut file_bytes, 20, N_EXPERT as u32);
+        put_u32(&mut file_bytes, 24, N_USED as u32);
+        put_u64(&mut file_bytes, 28, 4096);
+        put_u64(&mut file_bytes, 36, N_EXPERT as u64);
+        for e in 0..N_EXPERT {
+            let slot_off = 4096 + e * 28;
+            let data_off = DATA_OFFSET + (e * PAYLOAD_LEN) as u64;
+            put_u64(&mut file_bytes, slot_off, data_off);
+            put_u32(&mut file_bytes, slot_off + 8, PART_LEN as u32);
+            put_u32(&mut file_bytes, slot_off + 12, PART_LEN as u32);
+            put_u32(&mut file_bytes, slot_off + 16, PART_LEN as u32);
+            put_u32(&mut file_bytes, slot_off + 20, PADDED_LEN);
+            put_u32(&mut file_bytes, slot_off + 24, e as u32);
+            file_bytes[data_off as usize..data_off as usize + PAYLOAD_LEN]
+                .copy_from_slice(&blobs[e]);
+        }
+
+        let oxf_path = std::env::temp_dir().join(format!(
+            "oxide_batched_overlap_test_{}.oxf",
+            std::process::id()
+        ));
+        std::fs::write(&oxf_path, &file_bytes)?;
+
+        let result = (|| -> Result<()> {
+            let tensor_meta = |name: &str, dims: Vec<u64>| crate::gguf::TensorInfo {
+                name: name.to_string(),
+                dims,
+                ttype: TTYPE_Q8_0,
+                rel_offset: 0,
+                abs_offset: 0,
+                byte_size: (N_EXPERT * PART_LEN) as u64,
+                shard_index: 0,
+            };
+            let tensors = vec![
+                tensor_meta(
+                    &format!("blk.{LAYER}.ffn_gate_exps.weight"),
+                    vec![H as u64, INTER as u64],
+                ),
+                tensor_meta(
+                    &format!("blk.{LAYER}.ffn_up_exps.weight"),
+                    vec![H as u64, INTER as u64],
+                ),
+                tensor_meta(
+                    &format!("blk.{LAYER}.ffn_down_exps.weight"),
+                    vec![H as u64, INTER as u64],
+                ),
+            ];
+            let model = GgufModel {
+                info: ModelInfo {
+                    arch: "testmoe".to_string(),
+                    block_count: 1,
+                    embedding_length: H as u32,
+                    expert_count: N_EXPERT as u32,
+                    expert_used_count: N_USED as u32,
+                    ..Default::default()
+                },
+                tensors,
+                experts: ExpertLayout::default(),
+                metadata: HashMap::new(),
+                shard_paths: Vec::new(),
+            };
+
+            let mut backend = OxfLiveMoeBackend::open(&model, &oxf_path, 64, 4, 0.0, 4)?;
+
+            // Seed expert 0 into Tier-1 VRAM and expert 1 into Tier-2 RAM;
+            // leave experts 2 and 3 cold on disk to trigger overlapped Phase 1 + Phase 2.
+            let geom = *backend.geoms.get(&LAYER).unwrap();
+            let prec = SlotPrecision::from_oxf_slot(backend.oxf.slot(LAYER, 0).unwrap(), &geom)?;
+            backend.vram.as_mut().unwrap().upload_expert_with_precision(
+                ExpertKey { layer: LAYER, expert: 0 },
+                &blobs[0],
+                prec,
+                &[],
+                5,
+            )?;
+            let mut ram_buf = backend.cache.checkout_slot(PAYLOAD_LEN)?;
+            ram_buf.as_mut_slice()[..PAYLOAD_LEN].copy_from_slice(&blobs[1]);
+            assert!(backend
+                .cache
+                .insert_aligned_protecting(
+                    ExpertKey { layer: LAYER, expert: 1 },
+                    ram_buf,
+                    PAYLOAD_LEN,
+                    &[],
+                )
+                .is_none());
+
+            // 3-token batch:
+            //   tok 0: experts (0 VRAM, 2 miss)
+            //   tok 1: experts (1 RAM, 2 miss)  -> exercises duplicate miss + RAM hit
+            //   tok 2: experts (0 VRAM, 3 miss) -> exercises duplicate VRAM hit + 2nd miss
+            let n_tokens = 3usize;
+            let mut x = vec![0.0f32; n_tokens * H];
+            for t in 0..n_tokens {
+                for j in 0..H {
+                    x[t * H + j] = ((t + 1) as f32) * 0.25 * (((j % 7) as f32) - 3.0);
+                }
+            }
+            let topk_ids = [0i32, 2, 1, 2, 0, 3];
+            let probs = [
+                0.7f32, 0.0, 0.3, 0.0,
+                0.0, 0.6, 0.4, 0.0,
+                0.5, 0.0, 0.0, 0.5,
+            ];
+            let mut out = vec![0.0f32; n_tokens * H];
+            backend.forward_layer(
+                LAYER,
+                &x,
+                &topk_ids,
+                &probs,
+                &mut out,
+                N_USED,
+                N_EXPERT,
+                n_tokens,
+                0.0,
+            )?;
+
+            // Compare each token against exact single-expert CPU reference sum.
+            for t in 0..n_tokens {
+                let mut expected = vec![0.0f32; H];
+                let e0 = topk_ids[t * 2] as usize;
+                let e1 = topk_ids[t * 2 + 1] as usize;
+                let w0 = probs[t * N_EXPERT + e0];
+                let w1 = probs[t * N_EXPERT + e1];
+                let inv = 1.0 / (w0 + w1);
+                forward_expert(&blobs[e0], &geom, &x[t * H..(t + 1) * H], w0 * inv, &mut expected)?;
+                forward_expert(&blobs[e1], &geom, &x[t * H..(t + 1) * H], w1 * inv, &mut expected)?;
+                let (max_diff, max_mag) = out[t * H..(t + 1) * H]
+                    .iter()
+                    .zip(expected.iter())
+                    .fold((0.0f32, 0.0f32), |(md, mm), (a, b)| {
+                        (md.max((a - b).abs()), mm.max(b.abs()))
+                    });
+                let rel = max_diff / max_mag.max(1e-3);
+                assert!(
+                    rel < 5e-2,
+                    "batched overlapped token {t} mismatch: max_diff={max_diff:.6}, max_mag={max_mag:.6}, rel={rel:.6}"
+                );
+            }
+            assert_eq!(backend.sqes, 2, "expected exactly 2 deduplicated NVMe miss SQEs");
+            assert!(backend.io_service_time >= backend.io_time);
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_file(&oxf_path);
+        result
+    }
+
+    #[cfg(oxide_cuda)]
+    #[test]
+    fn prewarm_from_profile_fills_all_slab_classes_with_v2_stats() -> Result<()> {
+        use crate::gguf::{ExpertLayout, ModelInfo};
+        use crate::quant::{TTYPE_Q2_K, TTYPE_Q8_0};
+
+        // Build a mixed-precision OXF v2 file with 24 experts:
+        //   experts 0..14: large native Q8_0 (3 * 256 * 8 * 34 = 208,896 B, padded 208,896 B)
+        //   experts 14..24: small mixed Q2_K gate/up + Q8_0 down
+        //                   (2 * 256 * 84 + 256 * 8 * 34 = 112,640 B, padded 114,688 B)
+        // With 2 MiB VRAM budget (~12 slots split across small+large classes) and 1 MiB RAM (~5 native),
+        // native experts 0..14 completely fill the large VRAM class AND overflow Tier-2 RAM;
+        // prewarm MUST keep scanning past the remaining native experts to fill the small VRAM class
+        // with experts 14..24, and MUST rank using Profile v2 router mass (`S:` lines).
+        const LAYER: u32 = 0;
+        const N_EXPERT: usize = 24;
+        const N_NATIVE: usize = 14;
+        const H: usize = 256;
+        const INTER: usize = 256;
+        const Q8_PART: usize = H * (H / 32) * 34; // 69,632 B
+        const Q2_PART: usize = H * (H / 256) * 84; // 21,504 B
+        const NATIVE_PAYLOAD: usize = 3 * Q8_PART; // 208,896 B (exact multiple of 4096)
+        const NATIVE_PADDED: usize = (NATIVE_PAYLOAD + 4095) & !4095;
+        const MIXED_PAYLOAD: usize = 2 * Q2_PART + Q8_PART; // 112,640 B
+        const MIXED_PADDED: usize = (MIXED_PAYLOAD + 4095) & !4095; // 114,688 B
+        const DATA_OFFSET: u64 = 8192;
+
+        fn put_u32(buf: &mut [u8], off: usize, v: u32) {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        fn put_u64(buf: &mut [u8], off: usize, v: u64) {
+            buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        }
+
+        let total_data = N_NATIVE * NATIVE_PADDED + (N_EXPERT - N_NATIVE) * MIXED_PADDED;
+        let mut file_bytes = vec![0u8; DATA_OFFSET as usize + total_data];
+        file_bytes[0..4].copy_from_slice(b"OXF1");
+        put_u32(&mut file_bytes, 4, 2); // OXF v2
+        put_u32(&mut file_bytes, 8, 4096);
+        put_u32(&mut file_bytes, 12, LAYER);
+        put_u32(&mut file_bytes, 16, 1);
+        put_u32(&mut file_bytes, 20, N_EXPERT as u32);
+        put_u32(&mut file_bytes, 24, 2);
+        put_u64(&mut file_bytes, 28, 4096);
+        put_u64(&mut file_bytes, 36, N_EXPERT as u64);
+        put_u32(&mut file_bytes, 44, 0); // mixed precision
+
+        let mut cursor = DATA_OFFSET;
+        for e in 0..N_EXPERT {
+            let is_native = e < N_NATIVE;
+            let (g_len, u_len, d_len, pad, g_t, u_t, flags) = if is_native {
+                (
+                    Q8_PART as u32,
+                    Q8_PART as u32,
+                    Q8_PART as u32,
+                    NATIVE_PADDED as u32,
+                    TTYPE_Q8_0 as u8,
+                    TTYPE_Q8_0 as u8,
+                    0u8,
+                )
+            } else {
+                (
+                    Q2_PART as u32,
+                    Q2_PART as u32,
+                    Q8_PART as u32,
+                    MIXED_PADDED as u32,
+                    TTYPE_Q2_K as u8,
+                    TTYPE_Q2_K as u8,
+                    1u8,
+                )
+            };
+            let slot_off = 4096 + e * 32;
+            put_u64(&mut file_bytes, slot_off, cursor);
+            put_u32(&mut file_bytes, slot_off + 8, g_len);
+            put_u32(&mut file_bytes, slot_off + 12, u_len);
+            put_u32(&mut file_bytes, slot_off + 16, d_len);
+            put_u32(&mut file_bytes, slot_off + 20, pad);
+            put_u32(&mut file_bytes, slot_off + 24, e as u32);
+            file_bytes[slot_off + 28] = g_t;
+            file_bytes[slot_off + 29] = u_t;
+            file_bytes[slot_off + 30] = TTYPE_Q8_0 as u8;
+            file_bytes[slot_off + 31] = flags;
+            cursor += pad as u64;
+        }
+
+        let pid = std::process::id();
+        let oxf_path = std::env::temp_dir().join(format!("oxide_prewarm_v2_test_{pid}.oxf"));
+        let prof_path = std::env::temp_dir().join(format!("oxide_prewarm_v2_test_{pid}.prof"));
+        std::fs::write(&oxf_path, &file_bytes)?;
+
+        // Profile v2: native experts 0..14 have highest router mass (100..87);
+        // mixed Q2_K experts 14..24 have lower mass (50..41) except expert 23 has mass 60
+        // (higher than 14..22) to verify v2 router-mass ranking over trace order.
+        let mut prof = String::from(
+            "# oxide-flash profile v2\nfirst_layer 0\ntotal_layers 1\nexpert_count 24\nL:0",
+        );
+        for e in 0..N_EXPERT {
+            prof.push_str(&format!(" {e}"));
+        }
+        prof.push_str("\nS:0");
+        for e in 0..N_NATIVE {
+            let mass = 100.0 - (e as f64);
+            prof.push_str(&format!(" {e}:10:{mass:.3}"));
+        }
+        for e in N_NATIVE..N_EXPERT {
+            let mass = if e == 23 { 60.0 } else { 50.0 - ((e - N_NATIVE) as f64) };
+            prof.push_str(&format!(" {e}:5:{mass:.3}"));
+        }
+        // Intentionally conflicting single trace entry so v1 fallback would rank differently.
+        prof.push_str("\nT:0 14\n");
+        std::fs::write(&prof_path, &prof)?;
+
+        let result = (|| -> Result<()> {
+            let tensor_meta = |name: &str, dims: Vec<u64>| crate::gguf::TensorInfo {
+                name: name.to_string(),
+                dims,
+                ttype: TTYPE_Q8_0,
+                rel_offset: 0,
+                abs_offset: 0,
+                byte_size: (N_EXPERT * Q8_PART) as u64,
+                shard_index: 0,
+            };
+            let model = GgufModel {
+                info: ModelInfo {
+                    arch: "testmoe".to_string(),
+                    block_count: 1,
+                    embedding_length: H as u32,
+                    expert_count: N_EXPERT as u32,
+                    expert_used_count: 2,
+                    ..Default::default()
+                },
+                tensors: vec![
+                    tensor_meta("blk.0.ffn_gate_exps.weight", vec![H as u64, INTER as u64]),
+                    tensor_meta("blk.0.ffn_up_exps.weight", vec![H as u64, INTER as u64]),
+                    tensor_meta("blk.0.ffn_down_exps.weight", vec![H as u64, INTER as u64]),
+                ],
+                experts: ExpertLayout::default(),
+                metadata: HashMap::new(),
+                shard_paths: Vec::new(),
+            };
+
+            // 1 MiB RAM fits ~5 native experts; 2 MiB VRAM splits into both small and large classes.
+            let mut backend = OxfLiveMoeBackend::open(&model, &oxf_path, 1, 2, 0.0, 2)?;
+            let before_classes = backend.vram.as_ref().unwrap().free_slot_counts_by_class();
+            assert!(
+                before_classes.len() >= 2,
+                "expected multi-class VRAM slabs, got {before_classes:?}"
+            );
+            let small_cap = before_classes[0].0;
+            let small_free_before = before_classes[0].1;
+            let large_free_before = before_classes[1].1;
+            assert!(small_cap >= MIXED_PAYLOAD && small_cap < NATIVE_PAYLOAD);
+            assert!(small_free_before > 0 && large_free_before > 0);
+            assert!(
+                large_free_before + 5 < N_NATIVE,
+                "test setup must overflow both large VRAM ({large_free_before}) and 1 MiB RAM (~5)"
+            );
+
+            let (vram_loaded, ram_loaded, _ms) = backend.prewarm_from_profile(&prof_path)?;
+            let after_classes = backend.vram.as_ref().unwrap().free_slot_counts_by_class();
+
+            // Large class MUST be completely filled by hottest native experts (0..).
+            assert_eq!(after_classes[1].1, 0, "large VRAM class not filled: {after_classes:?}");
+            // Small class MUST also have been filled (did not break early when RAM filled!).
+            let expected_small_loaded = small_free_before.min(N_EXPERT - N_NATIVE);
+            assert_eq!(
+                small_free_before - after_classes[0].1,
+                expected_small_loaded,
+                "small VRAM class underfilled (early break bug): before={before_classes:?} after={after_classes:?}"
+            );
+            assert_eq!(vram_loaded, large_free_before + expected_small_loaded);
+            assert!(ram_loaded > 0, "expected spillover native experts in Tier-2 RAM");
+            // Expert 23 had higher v2 router mass than experts 14..22 -> must be in VRAM!
+            assert!(
+                backend
+                    .vram
+                    .as_ref()
+                    .unwrap()
+                    .contains(&ExpertKey { layer: 0, expert: 23 }),
+                "expected highest-mass small expert 23 to be prewarmed into VRAM"
+            );
+            assert_eq!(
+                backend.vram_upload_time,
+                Duration::ZERO,
+                "prewarm must reset vram_upload_time"
+            );
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_file(&oxf_path);
+        let _ = std::fs::remove_file(&prof_path);
+        result
+    }
+
+    #[cfg(oxide_cuda)]
+    #[test]
+    fn cuda_direct_forward_matches_host_forward_with_vram_ram_and_misses() -> Result<()> {
+        use crate::gguf::{ExpertLayout, ModelInfo};
+        use crate::quant::TTYPE_Q8_0;
+
+        extern "C" {
+            fn cudaMalloc(dev_ptr: *mut *mut std::ffi::c_void, size: usize) -> i32;
+            fn cudaFree(dev_ptr: *mut std::ffi::c_void) -> i32;
+            fn cudaStreamCreate(stream: *mut *mut std::ffi::c_void) -> i32;
+            fn cudaStreamDestroy(stream: *mut std::ffi::c_void) -> i32;
+            fn cudaStreamSynchronize(stream: *mut std::ffi::c_void) -> i32;
+        }
+
+        const LAYER: u32 = 0;
+        const N_EXPERT: usize = 4;
+        const N_USED: usize = 3;
+        const H: usize = 256;
+        const INTER: usize = 256;
+        const ROW_BYTES: usize = 34;
+        const BLOCKS_PER_ROW: usize = H / 32;
+        const PART_BLOCKS: usize = H * BLOCKS_PER_ROW;
+        const PART_LEN: usize = PART_BLOCKS * ROW_BYTES;
+        const PAYLOAD_LEN: usize = 3 * PART_LEN;
+        const PADDED_LEN: u32 = PAYLOAD_LEN as u32;
+        const DATA_OFFSET: u64 = 8192;
+
+        fn put_u32(buf: &mut [u8], off: usize, v: u32) {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        fn put_u64(buf: &mut [u8], off: usize, v: u64) {
+            buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        fn build_q8_blob(scale_bits: u16, q: i8) -> Vec<u8> {
+            let mut blk = [0u8; 34];
+            blk[0..2].copy_from_slice(&scale_bits.to_le_bytes());
+            for byte in &mut blk[2..] {
+                *byte = q as u8;
+            }
+            let mut blob = Vec::with_capacity(PAYLOAD_LEN);
+            for _ in 0..(3 * PART_BLOCKS) {
+                blob.extend_from_slice(&blk);
+            }
+            blob
+        }
+
+        let blobs = [
+            build_q8_blob(0x3400, 1),  // expert 0 (VRAM)
+            build_q8_blob(0x3400, -1), // expert 1 (RAM)
+            build_q8_blob(0x3800, 1),  // expert 2 (NVMe miss -> overlapped)
+            build_q8_blob(0x3800, -1), // expert 3 (NVMe miss -> non-overlap)
+        ];
+
+        let mut file_bytes = vec![0u8; DATA_OFFSET as usize + N_EXPERT * PAYLOAD_LEN];
+        file_bytes[0..4].copy_from_slice(b"OXF1");
+        put_u32(&mut file_bytes, 4, 1);
+        put_u32(&mut file_bytes, 8, 4096);
+        put_u32(&mut file_bytes, 12, LAYER);
+        put_u32(&mut file_bytes, 16, 1);
+        put_u32(&mut file_bytes, 20, N_EXPERT as u32);
+        put_u32(&mut file_bytes, 24, N_USED as u32);
+        put_u64(&mut file_bytes, 28, 4096);
+        put_u64(&mut file_bytes, 36, N_EXPERT as u64);
+        for e in 0..N_EXPERT {
+            let slot_off = 4096 + e * 28;
+            let data_off = DATA_OFFSET + (e * PAYLOAD_LEN) as u64;
+            put_u64(&mut file_bytes, slot_off, data_off);
+            put_u32(&mut file_bytes, slot_off + 8, PART_LEN as u32);
+            put_u32(&mut file_bytes, slot_off + 12, PART_LEN as u32);
+            put_u32(&mut file_bytes, slot_off + 16, PART_LEN as u32);
+            put_u32(&mut file_bytes, slot_off + 20, PADDED_LEN);
+            put_u32(&mut file_bytes, slot_off + 24, e as u32);
+            file_bytes[data_off as usize..data_off as usize + PAYLOAD_LEN]
+                .copy_from_slice(&blobs[e]);
+        }
+
+        let oxf_path = std::env::temp_dir().join(format!(
+            "oxide_cuda_direct_test_{}.oxf",
+            std::process::id()
+        ));
+        std::fs::write(&oxf_path, &file_bytes)?;
+
+        let result = (|| -> Result<()> {
+            let tensor_meta = |name: &str, dims: Vec<u64>| crate::gguf::TensorInfo {
+                name: name.to_string(),
+                dims,
+                ttype: TTYPE_Q8_0,
+                rel_offset: 0,
+                abs_offset: 0,
+                byte_size: (N_EXPERT * PART_LEN) as u64,
+                shard_index: 0,
+            };
+            let model = GgufModel {
+                info: ModelInfo {
+                    arch: "testmoe".to_string(),
+                    block_count: 1,
+                    embedding_length: H as u32,
+                    expert_count: N_EXPERT as u32,
+                    expert_used_count: N_USED as u32,
+                    ..Default::default()
+                },
+                tensors: vec![
+                    tensor_meta("blk.0.ffn_gate_exps.weight", vec![H as u64, INTER as u64]),
+                    tensor_meta("blk.0.ffn_up_exps.weight", vec![H as u64, INTER as u64]),
+                    tensor_meta("blk.0.ffn_down_exps.weight", vec![H as u64, INTER as u64]),
+                ],
+                experts: ExpertLayout::default(),
+                metadata: HashMap::new(),
+                shard_paths: Vec::new(),
+            };
+
+            let mut backend = OxfLiveMoeBackend::open(&model, &oxf_path, 64, 4, 0.0, 4)?;
+            let geom = *backend.geoms.get(&LAYER).unwrap();
+            let prec = SlotPrecision::from_oxf_slot(backend.oxf.slot(LAYER, 0).unwrap(), &geom)?;
+
+            // Seed expert 0 in VRAM and expert 1 in RAM.
+            backend.vram.as_mut().unwrap().upload_expert_with_precision(
+                ExpertKey { layer: LAYER, expert: 0 },
+                &blobs[0],
+                prec,
+                &[],
+                5,
+            )?;
+            let mut ram_buf = backend.cache.checkout_slot(PAYLOAD_LEN)?;
+            ram_buf.as_mut_slice()[..PAYLOAD_LEN].copy_from_slice(&blobs[1]);
+            assert!(backend
+                .cache
+                .insert_aligned_protecting(
+                    ExpertKey { layer: LAYER, expert: 1 },
+                    ram_buf,
+                    PAYLOAD_LEN,
+                    &[],
+                )
+                .is_none());
+
+            let x: Vec<f32> = (0..H)
+                .map(|j| 0.25 * (((j % 9) as f32) - 4.0))
+                .collect();
+
+            let mut stream: *mut std::ffi::c_void = std::ptr::null_mut();
+            let mut d_x: *mut std::ffi::c_void = std::ptr::null_mut();
+            let mut d_ids: *mut std::ffi::c_void = std::ptr::null_mut();
+            let mut d_probs: *mut std::ffi::c_void = std::ptr::null_mut();
+            let mut d_dst: *mut std::ffi::c_void = std::ptr::null_mut();
+            unsafe {
+                assert_eq!(cudaStreamCreate(&mut stream), 0);
+                assert_eq!(cudaMalloc(&mut d_x, H * std::mem::size_of::<f32>()), 0);
+                assert_eq!(cudaMalloc(&mut d_ids, N_USED * std::mem::size_of::<i32>()), 0);
+                assert_eq!(cudaMalloc(&mut d_probs, N_EXPERT * std::mem::size_of::<f32>()), 0);
+                assert_eq!(cudaMalloc(&mut d_dst, H * std::mem::size_of::<f32>()), 0);
+            }
+
+            let run_case = |backend: &mut OxfLiveMoeBackend,
+                            ids: &[i32],
+                            probs: &[f32]|
+             -> Result<Vec<f32>> {
+                crate::cuda_moe::cuda_h2d_sync(stream, &x, d_x as *mut f32)?;
+                crate::cuda_moe::cuda_h2d_sync(stream, ids, d_ids as *mut i32)?;
+                crate::cuda_moe::cuda_h2d_sync(stream, probs, d_probs as *mut f32)?;
+                backend.forward_layer_cuda_direct(
+                    LAYER,
+                    d_x as *const f32,
+                    d_ids as *const i32,
+                    d_probs as *const f32,
+                    d_dst as *mut f32,
+                    stream,
+                    ids.len(),
+                    N_EXPERT,
+                    1,
+                    0.0,
+                )?;
+                let mut got = vec![0.0f32; H];
+                crate::cuda_moe::cuda_d2h_sync(stream, d_dst as *const f32, &mut got)?;
+                Ok(got)
+            };
+
+            let check_vs_cpu = |label: &str, got: &[f32], ids: &[i32], probs: &[f32]| -> Result<()> {
+                let mut expected = vec![0.0f32; H];
+                let w_sum: f32 = ids.iter().map(|&e| probs[e as usize]).sum();
+                for &e in ids {
+                    let w = probs[e as usize] / w_sum;
+                    forward_expert(&blobs[e as usize], &geom, &x, w, &mut expected)?;
+                }
+                let (max_diff, max_mag) = got.iter().zip(expected.iter()).fold(
+                    (0.0f32, 0.0f32),
+                    |(md, mm), (a, b)| (md.max((a - b).abs()), mm.max(b.abs())),
+                );
+                let rel = max_diff / max_mag.max(1e-3);
+                assert!(
+                    rel < 5e-2,
+                    "{label}: max_diff={max_diff:.6}, max_mag={max_mag:.6}, rel={rel:.6}"
+                );
+                Ok(())
+            };
+
+            let test_res = (|| -> Result<()> {
+                // Case 1: Overlap path (VRAM hit 0 + RAM hit 1 + NVMe miss 2).
+                let ids1 = [0i32, 1, 2];
+                let probs1 = [0.5f32, 0.3, 0.2, 0.0];
+                let out1 = run_case(&mut backend, &ids1, &probs1)?;
+                check_vs_cpu("overlap (VRAM+RAM+miss)", &out1, &ids1, &probs1)?;
+
+                // Case 2: Non-overlap all-resident hybrid path (0 VRAM + 1 RAM + 2 now cached).
+                let ids2 = [0i32, 1, 2];
+                let probs2 = [0.4f32, 0.4, 0.2, 0.0];
+                let out2 = run_case(&mut backend, &ids2, &probs2)?;
+                check_vs_cpu("all-resident hybrid", &out2, &ids2, &probs2)?;
+
+                // Case 3: Pure VRAM path (expert 0 only, k=1).
+                let ids3 = [0i32];
+                let probs3 = [1.0f32, 0.0, 0.0, 0.0];
+                let out3 = run_case(&mut backend, &ids3, &probs3)?;
+                check_vs_cpu("pure VRAM", &out3, &ids3, &probs3)?;
+
+                // Case 4: Non-overlap all-miss path (expert 3 only, k=1).
+                let ids4 = [3i32];
+                let probs4 = [0.0f32, 0.0, 0.0, 1.0];
+                let out4 = run_case(&mut backend, &ids4, &probs4)?;
+                check_vs_cpu("all-miss", &out4, &ids4, &probs4)?;
+
+                assert!(backend.calls >= 4);
+                Ok(())
+            })();
+
+            unsafe {
+                let _ = cudaStreamSynchronize(stream);
+                let _ = cudaFree(d_x);
+                let _ = cudaFree(d_ids);
+                let _ = cudaFree(d_probs);
+                let _ = cudaFree(d_dst);
+                let _ = cudaStreamDestroy(stream);
+            }
+            test_res
+        })();
+
+        let _ = std::fs::remove_file(&oxf_path);
+        result
+    }
+
+    #[test]
+    fn predict_router_q8_4row_avx2_matches_scalar_reference() {
+        for &(n_expert, hidden_dim, top_k) in &[
+            (1usize, 31usize, 1usize),
+            (3, 64, 2),
+            (7, 128, 4),
+            (17, 256, 6),
+            (256, 2048, 6),
+        ] {
+            let mut weights = vec![0.0f32; n_expert * hidden_dim];
+            for (i, w) in weights.iter_mut().enumerate() {
+                *w = (((i * 37 + 13) % 251) as f32 - 125.0) * 0.01;
+            }
+            let mut x = vec![0.0f32; hidden_dim];
+            for (i, v) in x.iter_mut().enumerate() {
+                *v = (((i * 53 + 7) % 199) as f32 - 99.0) * 0.02;
+            }
+            let router = QuantizedRouterWeights::from_f32(n_expert, hidden_dim, &weights);
+            let mut got = Vec::new();
+            predict_next_layer_experts_q8_into(&router, &x, top_k, &mut got);
+
+            // Compute exact scalar reference over the same quantized x_q.
+            let mut x_q = vec![0i8; hidden_dim];
+            assert!(quantize_f32_to_i8_symmetric(&x, &mut x_q));
+            let mut scores = vec![0.0f32; n_expert];
+            for e in 0..n_expert {
+                let row = &router.qs[e * hidden_dim..(e + 1) * hidden_dim];
+                scores[e] = (dot_i8_scalar(row, &x_q) as f32) * router.scales[e];
+            }
+            let mut expected = Vec::new();
+            select_top_k_into(&scores, top_k.min(n_expert), &mut expected);
+            let expected: Vec<u32> = expected.into_iter().map(|id| id as u32).collect();
+            assert_eq!(
+                got, expected,
+                "4-row AVX2 mismatch for n_expert={n_expert} hidden_dim={hidden_dim}"
+            );
+        }
+    }
+
+    #[test]
+    fn lockfree_moe_thread_pool_handles_spin_and_sleep_wakeups() -> Result<()> {
+        let geom = MoeGeometry {
+            hidden_dim: QK_K,
+            inter_dim: QK_K,
+            gate_ttype: TTYPE_Q2_K,
+            up_ttype: TTYPE_Q2_K,
+            down_ttype: TTYPE_Q2_K,
+        };
+        let precision = SlotPrecision::from_uniform(&geom)?;
+        let blob_len = precision.payload_len();
+        let mut blobs: Vec<Vec<u8>> = Vec::new();
+        for e in 0..4usize {
+            let mut blob = vec![0u8; blob_len];
+            for (blk_idx, blk) in blob.chunks_exact_mut(84).enumerate() {
+                for (i, b) in blk[..80].iter_mut().enumerate() {
+                    *b = ((i * 19 + blk_idx * 11 + e * 7 + 3) % 251) as u8;
+                }
+                // Valid small finite FP16 scales d = 0.0625 (0x2C00), dmin = 0.03125 (0x2800).
+                blk[80..82].copy_from_slice(&0x2C00u16.to_le_bytes());
+                blk[82..84].copy_from_slice(&0x2800u16.to_le_bytes());
+            }
+            blobs.push(blob);
+        }
+        let entries: Vec<ExpertInput> = blobs
+            .iter()
+            .enumerate()
+            .map(|(i, b)| ExpertInput {
+                addr: b.as_ptr() as usize,
+                len: b.len(),
+                weight: 0.25 + 0.05 * i as f32,
+                precision,
+            })
+            .collect();
+        let x: Vec<f32> = (0..QK_K).map(|i| ((i as f32) - 128.0) * 0.01).collect();
+
+        let mut ref_pool = MoeThreadPool::new(1, QK_K, QK_K);
+        let mut ref_row = vec![0.0f32; QK_K];
+        ref_pool.run(&entries[..2], &geom, &x, &mut ref_row)?;
+        let mut ref_exp = vec![0.0f32; QK_K];
+        ref_pool.run(&entries[..4], &geom, &x, &mut ref_exp)?;
+
+        let mut pool = MoeThreadPool::new(4, QK_K, QK_K);
+        // Rapid consecutive runs (spin-wake path) + pause (sleep-wake Dekker path).
+        for iter in 0..6 {
+            if iter == 3 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let mut out_row = vec![0.0f32; QK_K];
+            pool.run(&entries[..2], &geom, &x, &mut out_row)?;
+            let mut out_exp = vec![0.0f32; QK_K];
+            pool.run(&entries[..4], &geom, &x, &mut out_exp)?;
+            for i in 0..QK_K {
+                assert!((out_row[i] - ref_row[i]).abs() < 1e-4, "row mismatch at {i}");
+                assert!((out_exp[i] - ref_exp[i]).abs() < 1e-4, "exp mismatch at {i}");
+            }
+        }
+        Ok(())
     }
 }

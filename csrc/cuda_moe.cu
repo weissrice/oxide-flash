@@ -1922,6 +1922,17 @@ __global__ void moe_gate_up_silu_kernel(
     }
 }
 
+__global__ void vec_add_f32_kernel(
+    float* __restrict__ dst,
+    const float* __restrict__ src,
+    int n
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        dst[idx] += src[idx];
+    }
+}
+
 // Kernel 2: Fused Down projection + weighted reduction using smem Q8_1 + Ada __dp4a.
 // Grid: (ceil(hidden_dim / 8), 1)
 __global__ void moe_down_reduce_kernel(
@@ -1931,7 +1942,8 @@ __global__ void moe_down_reduce_kernel(
     int k,
     int hidden_dim,
     int inter_dim,
-    uint32_t smem_flags
+    uint32_t smem_flags,
+    bool accumulate
 ) {
     __shared__ uint32_t s_grid[512];
     __shared__ int8_t s_iq4nl[16];
@@ -1969,7 +1981,11 @@ __global__ void moe_down_reduce_kernel(
     }
 
     if (lane == 0) {
-        out[row] = acc;
+        if (accumulate) {
+            out[row] += acc;
+        } else {
+            out[row] = acc;
+        }
     }
 }
 
@@ -2177,6 +2193,29 @@ struct OxideCudaMoeCtx {
     bool stage_armed[2] = {false, false};
     bool stage_in_use[2] = {false, false};
     bool upload_pending = false;
+
+    // GPU-direct external_moe_cuda resources:
+    // - compute_done fences copy_stream against overwriting any d_slab slot read by
+    //   an in-flight MoE kernel on ik_llama's CUDA stream.
+    // - d2h_done synchronizes the tiny async D2H copy of routing inputs (x, ids, probs).
+    // - h_cpu_out[2] + cpu_out_done[2] + d_cpu_tmp stream hybrid CPU partials back onto
+    //   ik_llama's stream with zero post-MoE host synchronization.
+    cudaEvent_t compute_done = nullptr;
+    bool compute_done_armed = false;
+    cudaStream_t compute_done_stream = nullptr;
+    cudaEvent_t d2h_done = nullptr;
+    bool d2h_done_armed = false;
+    cudaStream_t d2h_stream = nullptr;
+    float* d_cpu_tmp = nullptr;
+    float* h_cpu_out[2] = {nullptr, nullptr};
+    cudaEvent_t cpu_out_done[2] = {nullptr, nullptr};
+    bool cpu_out_armed[2] = {false, false};
+    cudaStream_t cpu_out_stream[2] = {nullptr, nullptr};
+    int cpu_out_idx = 0;
+    int32_t* h_ids = nullptr;
+    size_t h_ids_cap = 0;
+    float* h_probs = nullptr;
+    size_t h_probs_cap = 0;
 };
 
 static size_t align_up(size_t n, size_t a) {
@@ -2284,6 +2323,15 @@ OxideCudaMoeCtx* oxide_cuda_moe_create(
     memcpy(ctx->slot_caps, slot_caps, num_slots * sizeof(size_t));
 
     auto cleanup = [ctx]() {
+        if (ctx->compute_done) cudaEventDestroy(ctx->compute_done);
+        if (ctx->d2h_done) cudaEventDestroy(ctx->d2h_done);
+        for (int i = 0; i < 2; ++i) {
+            if (ctx->cpu_out_done[i]) cudaEventDestroy(ctx->cpu_out_done[i]);
+            if (ctx->h_cpu_out[i]) cudaFreeHost(ctx->h_cpu_out[i]);
+        }
+        if (ctx->d_cpu_tmp) cudaFree(ctx->d_cpu_tmp);
+        if (ctx->h_ids) cudaFreeHost(ctx->h_ids);
+        if (ctx->h_probs) cudaFreeHost(ctx->h_probs);
         if (ctx->upload_done) cudaEventDestroy(ctx->upload_done);
         for (int i = 0; i < 2; ++i) {
             if (ctx->stage_done[i]) cudaEventDestroy(ctx->stage_done[i]);
@@ -2354,6 +2402,17 @@ OxideCudaMoeCtx* oxide_cuda_moe_create(
     ok = ok && (cudaEventCreateWithFlags(&ctx->stage_done[0], cudaEventDisableTiming) == cudaSuccess);
     ok = ok && (cudaEventCreateWithFlags(&ctx->stage_done[1], cudaEventDisableTiming) == cudaSuccess);
     ok = ok && (cudaEventCreateWithFlags(&ctx->upload_done, cudaEventDisableTiming) == cudaSuccess);
+    ok = ok && (cudaEventCreateWithFlags(&ctx->compute_done, cudaEventDisableTiming) == cudaSuccess);
+    ok = ok && (cudaEventCreateWithFlags(&ctx->d2h_done, cudaEventDisableTiming) == cudaSuccess);
+    ok = ok && (cudaEventCreateWithFlags(&ctx->cpu_out_done[0], cudaEventDisableTiming) == cudaSuccess);
+    ok = ok && (cudaEventCreateWithFlags(&ctx->cpu_out_done[1], cudaEventDisableTiming) == cudaSuccess);
+    ok = ok && (cudaMalloc(&ctx->d_cpu_tmp, max_hidden * sizeof(float)) == cudaSuccess);
+    ok = ok && (cudaHostAlloc(&ctx->h_cpu_out[0], max_hidden * sizeof(float), cudaHostAllocDefault) == cudaSuccess);
+    ok = ok && (cudaHostAlloc(&ctx->h_cpu_out[1], max_hidden * sizeof(float), cudaHostAllocDefault) == cudaSuccess);
+    ctx->h_ids_cap = 64;
+    ctx->h_probs_cap = 1024;
+    ok = ok && (cudaHostAlloc(&ctx->h_ids, ctx->h_ids_cap * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess);
+    ok = ok && (cudaHostAlloc(&ctx->h_probs, ctx->h_probs_cap * sizeof(float), cudaHostAllocDefault) == cudaSuccess);
 
     if (ok) {
         // Batched kernels hold 4 tokens of Q8_1 activations in shared memory; opt in
@@ -2377,10 +2436,23 @@ OxideCudaMoeCtx* oxide_cuda_moe_create(
 
 void oxide_cuda_moe_destroy(OxideCudaMoeCtx* ctx) {
     if (!ctx) return;
-    // Synchronize both streams before releasing pinned staging memory that an
-    // in-flight H2D copy may still be reading.
+    // Synchronize all streams and cross-stream events before releasing pinned/device memory.
     if (ctx->stream) cudaStreamSynchronize(ctx->stream);
     if (ctx->copy_stream) cudaStreamSynchronize(ctx->copy_stream);
+    if (ctx->compute_done_armed && ctx->compute_done) cudaEventSynchronize(ctx->compute_done);
+    if (ctx->d2h_done_armed && ctx->d2h_done) cudaEventSynchronize(ctx->d2h_done);
+    for (int i = 0; i < 2; ++i) {
+        if (ctx->cpu_out_armed[i] && ctx->cpu_out_done[i]) {
+            cudaEventSynchronize(ctx->cpu_out_done[i]);
+        }
+        if (ctx->cpu_out_done[i]) cudaEventDestroy(ctx->cpu_out_done[i]);
+        if (ctx->h_cpu_out[i]) cudaFreeHost(ctx->h_cpu_out[i]);
+    }
+    if (ctx->compute_done) cudaEventDestroy(ctx->compute_done);
+    if (ctx->d2h_done) cudaEventDestroy(ctx->d2h_done);
+    if (ctx->d_cpu_tmp) cudaFree(ctx->d_cpu_tmp);
+    if (ctx->h_ids) cudaFreeHost(ctx->h_ids);
+    if (ctx->h_probs) cudaFreeHost(ctx->h_probs);
     if (ctx->upload_done) cudaEventDestroy(ctx->upload_done);
     for (int i = 0; i < 2; ++i) {
         if (ctx->stage_done[i]) cudaEventDestroy(ctx->stage_done[i]);
@@ -2428,8 +2500,18 @@ bool oxide_cuda_moe_upload_slot(
     }
     // Do not overwrite a staging buffer while the copy stream is still reading it.
     // stage_done is only recorded (and armed) after the first use of a slot.
-    if (ctx->stage_armed[idx] && cudaEventSynchronize(ctx->stage_done[idx]) != cudaSuccess) {
-        return false;
+    if (ctx->stage_armed[idx]) {
+        if (cudaEventSynchronize(ctx->stage_done[idx]) != cudaSuccess) {
+            return false;
+        }
+        ctx->stage_armed[idx] = false;
+    }
+    // Ensure copy_stream never overwrites a d_slab slot while an earlier GPU-direct
+    // MoE kernel on ik_llama's stream is still reading d_slab.
+    if (ctx->compute_done_armed) {
+        if (cudaStreamWaitEvent(ctx->copy_stream, ctx->compute_done, 0) != cudaSuccess) {
+            return false;
+        }
     }
     memcpy(ctx->h_stage[idx], host_data, bytes);
     if (cudaMemcpyAsync(dst, ctx->h_stage[idx], bytes, cudaMemcpyHostToDevice,
@@ -2476,8 +2558,11 @@ bool oxide_cuda_moe_acquire_stage(
     } else {
         return false;
     }
-    if (ctx->stage_armed[cand] && cudaEventSynchronize(ctx->stage_done[cand]) != cudaSuccess) {
-        return false;
+    if (ctx->stage_armed[cand]) {
+        if (cudaEventSynchronize(ctx->stage_done[cand]) != cudaSuccess) {
+            return false;
+        }
+        ctx->stage_armed[cand] = false;
     }
     if (!ctx->h_stage[cand]) return false;
     ctx->stage_in_use[cand] = true;
@@ -2503,6 +2588,12 @@ bool oxide_cuda_moe_commit_stage_upload(
     if (!ctx->h_stage[stage_idx]) return false;
     if (!ctx->stage_in_use[stage_idx]) return false;
     uint8_t* dst = ctx->d_slab + ctx->slot_offsets[slot_idx];
+    if (ctx->compute_done_armed) {
+        if (cudaStreamWaitEvent(ctx->copy_stream, ctx->compute_done, 0) != cudaSuccess) {
+            ctx->stage_in_use[stage_idx] = false;
+            return false;
+        }
+    }
     if (cudaMemcpyAsync(dst, ctx->h_stage[stage_idx], bytes, cudaMemcpyHostToDevice,
                         ctx->copy_stream) != cudaSuccess) {
         ctx->stage_in_use[stage_idx] = false;
@@ -2578,8 +2669,11 @@ bool oxide_cuda_moe_launch_mixed_async(
     memcpy(ctx->h_x, x_host, (size_t)hidden_dim * sizeof(float));
     if (cudaMemcpyAsync(ctx->d_x, ctx->h_x, (size_t)hidden_dim * sizeof(float), cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) return false;
 
-    // The compute stream must not read expert weights until the copy stream
-    // has finished the pending H2D uploads they depend on.
+    // The compute stream must not read expert weights until both any prior
+    // GPU-direct launch on ik_stream and any pending H2D uploads have completed.
+    if (ctx->compute_done_armed) {
+        if (cudaStreamWaitEvent(ctx->stream, ctx->compute_done, 0) != cudaSuccess) return false;
+    }
     if (ctx->upload_pending) {
         if (cudaStreamWaitEvent(ctx->stream, ctx->upload_done, 0) != cudaSuccess) return false;
         ctx->upload_pending = false;
@@ -2604,12 +2698,245 @@ bool oxide_cuda_moe_launch_mixed_async(
         k,
         hidden_dim,
         inter_dim,
-        down_smem_flags
+        down_smem_flags,
+        false
     );
     if (cudaGetLastError() != cudaSuccess) return false;
 
     if (cudaMemcpyAsync(ctx->h_out, ctx->d_out, (size_t)hidden_dim * sizeof(float), cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess) return false;
     return true;
+}
+
+// -----------------------------------------------------------------------------
+// GPU-Direct external_moe_cuda execution directly on ik_llama's CUDA stream.
+// -----------------------------------------------------------------------------
+
+bool oxide_cuda_moe_begin_d2h(
+    OxideCudaMoeCtx* ctx,
+    void* stream_ptr,
+    const float* x_dev,
+    const int32_t* ids_dev,
+    const float* probs_dev,
+    int hidden_dim,
+    int n_used,
+    int n_expert,
+    const float** out_h_x,
+    const int32_t** out_h_ids,
+    const float** out_h_probs
+) {
+    if (!ctx || !x_dev || !ids_dev || !probs_dev || !out_h_x || !out_h_ids || !out_h_probs ||
+        hidden_dim <= 0 || (size_t)hidden_dim > ctx->max_hidden || n_used <= 0 || n_expert <= 0) {
+        return false;
+    }
+    if ((size_t)n_used > ctx->h_ids_cap) {
+        if (ctx->h_ids) cudaFreeHost(ctx->h_ids);
+        ctx->h_ids = nullptr;
+        ctx->h_ids_cap = 0;
+        if (cudaHostAlloc(&ctx->h_ids, (size_t)n_used * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+            return false;
+        }
+        ctx->h_ids_cap = (size_t)n_used;
+    }
+    if ((size_t)n_expert > ctx->h_probs_cap) {
+        if (ctx->h_probs) cudaFreeHost(ctx->h_probs);
+        ctx->h_probs = nullptr;
+        ctx->h_probs_cap = 0;
+        if (cudaHostAlloc(&ctx->h_probs, (size_t)n_expert * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+            return false;
+        }
+        ctx->h_probs_cap = (size_t)n_expert;
+    }
+    cudaStream_t ik_stream = static_cast<cudaStream_t>(stream_ptr);
+    if (cudaMemcpyAsync(ctx->h_x, x_dev, (size_t)hidden_dim * sizeof(float), cudaMemcpyDeviceToHost, ik_stream) != cudaSuccess) return false;
+    if (cudaMemcpyAsync(ctx->h_ids, ids_dev, (size_t)n_used * sizeof(int32_t), cudaMemcpyDeviceToHost, ik_stream) != cudaSuccess) return false;
+    if (cudaMemcpyAsync(ctx->h_probs, probs_dev, (size_t)n_expert * sizeof(float), cudaMemcpyDeviceToHost, ik_stream) != cudaSuccess) return false;
+    if (cudaEventRecord(ctx->d2h_done, ik_stream) != cudaSuccess) return false;
+    ctx->d2h_done_armed = true;
+    ctx->d2h_stream = ik_stream;
+    *out_h_x = ctx->h_x;
+    *out_h_ids = ctx->h_ids;
+    *out_h_probs = ctx->h_probs;
+    return true;
+}
+
+bool oxide_cuda_moe_wait_d2h(OxideCudaMoeCtx* ctx) {
+    if (!ctx || !ctx->d2h_done) return false;
+    const bool ok = cudaEventSynchronize(ctx->d2h_done) == cudaSuccess;
+    if (ok) {
+        ctx->d2h_done_armed = false;
+        // Single-stream FIFO ordering guarantees every earlier event recorded
+        // on the same stream has already completed once d2h_done synchronizes.
+        if (ctx->compute_done_armed && ctx->compute_done_stream == ctx->d2h_stream) {
+            ctx->compute_done_armed = false;
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (ctx->cpu_out_armed[i] && ctx->cpu_out_stream[i] == ctx->d2h_stream) {
+                ctx->cpu_out_armed[i] = false;
+            }
+        }
+    }
+    return ok;
+}
+
+bool oxide_cuda_moe_launch_direct_mixed_async(
+    OxideCudaMoeCtx* ctx,
+    void* stream_ptr,
+    const float* x_dev,
+    float* dst_dev,
+    bool accumulate,
+    const uint32_t* slot_indices,
+    const float* weights,
+    int k,
+    int hidden_dim,
+    int inter_dim,
+    const uint32_t* gate_ttypes,
+    const uint32_t* up_ttypes,
+    const uint32_t* down_ttypes,
+    const size_t* gate_lens,
+    const size_t* up_lens
+) {
+    if (!ctx || !x_dev || !dst_dev || !slot_indices || !weights ||
+        !gate_ttypes || !up_ttypes || !down_ttypes || !gate_lens || !up_lens ||
+        k <= 0 || k > MAX_EXPERTS_K || hidden_dim <= 0 || inter_dim <= 0 ||
+        (size_t)hidden_dim > ctx->max_hidden || (size_t)inter_dim > ctx->max_inter) {
+        return false;
+    }
+    OxideExpertArgs args{};
+    uint32_t down_smem_flags = 0;
+    for (int e = 0; e < k; ++e) {
+        if (slot_indices[e] >= ctx->num_slots) return false;
+        const uint32_t gt = gate_ttypes[e];
+        const uint32_t ut = up_ttypes[e];
+        const uint32_t dt = down_ttypes[e];
+        if (!is_supported_cuda_ttype(gt) ||
+            !is_supported_cuda_ttype(ut) ||
+            !is_supported_cuda_ttype(dt)) {
+            return false;
+        }
+        const size_t gl = gate_lens[e];
+        const size_t ul = up_lens[e];
+        const size_t down_offset = gl + ul;
+        if (gl > 0xFFFFFFFFu || ul > 0xFFFFFFFFu || down_offset > 0xFFFFFFFFu) return false;
+        const size_t grb = row_bytes_for_ttype(gt, hidden_dim);
+        const size_t urb = row_bytes_for_ttype(ut, hidden_dim);
+        const size_t drb = row_bytes_for_ttype(dt, inter_dim);
+        if (grb > 0xFFFFFFFFu || urb > 0xFFFFFFFFu || drb > 0xFFFFFFFFu) return false;
+        const size_t slot_cap = ctx->slot_caps[slot_indices[e]];
+        const size_t down_bytes = (size_t)hidden_dim * drb;
+        if (down_offset > slot_cap || down_bytes > slot_cap - down_offset) return false;
+        args.ptrs[e] = ctx->d_slab + ctx->slot_offsets[slot_indices[e]];
+        args.weights[e] = weights[e];
+        args.gate_ttype[e] = gt;
+        args.up_ttype[e] = ut;
+        args.down_ttype[e] = dt;
+        args.gate_row_bytes[e] = (uint32_t)grb;
+        args.up_row_bytes[e] = (uint32_t)urb;
+        args.down_row_bytes[e] = (uint32_t)drb;
+        args.up_offset[e] = (uint32_t)gl;
+        args.down_offset[e] = (uint32_t)down_offset;
+        if (dt == TTYPE_IQ3_S) down_smem_flags |= SMEM_FLAG_IQ3S;
+        if (dt == TTYPE_IQ4_XS || dt == TTYPE_IQ4_NL) down_smem_flags |= SMEM_FLAG_IQ4NL;
+    }
+
+    cudaStream_t ik_stream = static_cast<cudaStream_t>(stream_ptr);
+    if (ctx->upload_pending) {
+        if (cudaStreamWaitEvent(ik_stream, ctx->upload_done, 0) != cudaSuccess) return false;
+        ctx->upload_pending = false;
+    }
+
+    dim3 grid1((inter_dim + 7) / 8, k, 1);
+    const size_t smem1 = (size_t)(hidden_dim / 32) * sizeof(BlockQ8_1);
+    moe_gate_up_silu_kernel<<<grid1, 256, smem1, ik_stream>>>(
+        args,
+        x_dev,
+        ctx->d_act,
+        hidden_dim,
+        inter_dim
+    );
+
+    dim3 grid2((hidden_dim + 7) / 8, 1, 1);
+    const size_t smem2 = (size_t)k * (size_t)(inter_dim / 32) * sizeof(BlockQ8_1);
+    moe_down_reduce_kernel<<<grid2, 256, smem2, ik_stream>>>(
+        args,
+        ctx->d_act,
+        dst_dev,
+        k,
+        hidden_dim,
+        inter_dim,
+        down_smem_flags,
+        accumulate
+    );
+    if (cudaGetLastError() != cudaSuccess) return false;
+    if (cudaEventRecord(ctx->compute_done, ik_stream) != cudaSuccess) return false;
+    ctx->compute_done_armed = true;
+    ctx->compute_done_stream = ik_stream;
+    return true;
+}
+
+float* oxide_cuda_moe_acquire_cpu_out(OxideCudaMoeCtx* ctx, int hidden_dim) {
+    if (!ctx || hidden_dim <= 0 || (size_t)hidden_dim > ctx->max_hidden) return nullptr;
+    const int idx = ctx->cpu_out_idx;
+    if (ctx->cpu_out_armed[idx]) {
+        if (cudaEventSynchronize(ctx->cpu_out_done[idx]) != cudaSuccess) {
+            return nullptr;
+        }
+        ctx->cpu_out_armed[idx] = false;
+    }
+    return ctx->h_cpu_out[idx];
+}
+
+bool oxide_cuda_moe_commit_cpu_out(
+    OxideCudaMoeCtx* ctx,
+    void* stream_ptr,
+    float* dst_dev,
+    int hidden_dim,
+    bool accumulate
+) {
+    if (!ctx || !dst_dev || hidden_dim <= 0 || (size_t)hidden_dim > ctx->max_hidden) return false;
+    const int idx = ctx->cpu_out_idx;
+    const size_t bytes = (size_t)hidden_dim * sizeof(float);
+    cudaStream_t ik_stream = static_cast<cudaStream_t>(stream_ptr);
+    if (accumulate) {
+        if (cudaMemcpyAsync(ctx->d_cpu_tmp, ctx->h_cpu_out[idx], bytes, cudaMemcpyHostToDevice, ik_stream) != cudaSuccess) {
+            return false;
+        }
+        const int blocks = (hidden_dim + 255) / 256;
+        vec_add_f32_kernel<<<blocks, 256, 0, ik_stream>>>(dst_dev, ctx->d_cpu_tmp, hidden_dim);
+        if (cudaGetLastError() != cudaSuccess) return false;
+        // Record after vec_add so both h_cpu_out[idx] and d_cpu_tmp are finished on sync.
+        if (cudaEventRecord(ctx->cpu_out_done[idx], ik_stream) != cudaSuccess) return false;
+    } else {
+        if (cudaMemcpyAsync(dst_dev, ctx->h_cpu_out[idx], bytes, cudaMemcpyHostToDevice, ik_stream) != cudaSuccess) {
+            return false;
+        }
+        if (cudaEventRecord(ctx->cpu_out_done[idx], ik_stream) != cudaSuccess) return false;
+    }
+    ctx->cpu_out_armed[idx] = true;
+    ctx->cpu_out_stream[idx] = ik_stream;
+    ctx->cpu_out_idx = idx ^ 1;
+    return true;
+}
+
+bool oxide_cuda_moe_zero_dev(void* stream_ptr, float* dst_dev, int n_floats) {
+    if (!dst_dev || n_floats <= 0) return false;
+    cudaStream_t ik_stream = static_cast<cudaStream_t>(stream_ptr);
+    return cudaMemsetAsync(dst_dev, 0, (size_t)n_floats * sizeof(float), ik_stream) == cudaSuccess;
+}
+
+bool oxide_cuda_moe_d2h_sync(void* stream_ptr, const void* dev_src, void* host_dst, size_t bytes) {
+    if (!dev_src || !host_dst) return false;
+    if (bytes == 0) return true;
+    cudaStream_t ik_stream = static_cast<cudaStream_t>(stream_ptr);
+    if (cudaMemcpyAsync(host_dst, dev_src, bytes, cudaMemcpyDeviceToHost, ik_stream) != cudaSuccess) return false;
+    return cudaStreamSynchronize(ik_stream) == cudaSuccess;
+}
+
+bool oxide_cuda_moe_h2d_sync(void* stream_ptr, const void* host_src, void* dev_dst, size_t bytes) {
+    if (!host_src || !dev_dst) return false;
+    if (bytes == 0) return true;
+    cudaStream_t ik_stream = static_cast<cudaStream_t>(stream_ptr);
+    if (cudaMemcpyAsync(dev_dst, host_src, bytes, cudaMemcpyHostToDevice, ik_stream) != cudaSuccess) return false;
+    return cudaStreamSynchronize(ik_stream) == cudaSuccess;
 }
 
 bool oxide_cuda_moe_launch_async(
@@ -2788,6 +3115,9 @@ bool oxide_cuda_moe_launch_batched_mixed_async(
     if (cudaMemcpyAsync(ctx->d_x, ctx->h_x, x_bytes, cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) return false;
 
     // Order expert weight uploads on copy_stream before the first compute kernel.
+    if (ctx->compute_done_armed) {
+        if (cudaStreamWaitEvent(ctx->stream, ctx->compute_done, 0) != cudaSuccess) return false;
+    }
     if (ctx->upload_pending) {
         if (cudaStreamWaitEvent(ctx->stream, ctx->upload_done, 0) != cudaSuccess) return false;
         ctx->upload_pending = false;

@@ -9,6 +9,63 @@ pub struct ExpertKey {
     pub expert: u32,
 }
 
+/// Compact per-layer residency bitset (`layers[layer][expert / 64]`) enabling
+/// O(1) membership queries and fast bit-scan router nudging without touching
+/// `HashMap` on the hot path.
+#[derive(Debug, Default, Clone)]
+pub struct LayerBitset {
+    layers: Vec<Vec<u64>>,
+}
+
+impl LayerBitset {
+    pub fn new() -> Self {
+        Self { layers: Vec::new() }
+    }
+
+    #[inline]
+    pub fn set(&mut self, key: ExpertKey) {
+        let l = key.layer as usize;
+        let word = (key.expert as usize) >> 6;
+        let bit = (key.expert as usize) & 63;
+        if self.layers.len() <= l {
+            self.layers.resize_with(l + 1, Vec::new);
+        }
+        let row = &mut self.layers[l];
+        if row.len() <= word {
+            row.resize(word + 1, 0);
+        }
+        row[word] |= 1u64 << bit;
+    }
+
+    #[inline]
+    pub fn clear(&mut self, key: ExpertKey) {
+        let l = key.layer as usize;
+        let word = (key.expert as usize) >> 6;
+        let bit = (key.expert as usize) & 63;
+        if let Some(row) = self.layers.get_mut(l) {
+            if let Some(w) = row.get_mut(word) {
+                *w &= !(1u64 << bit);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn contains(&self, key: ExpertKey) -> bool {
+        let l = key.layer as usize;
+        let word = (key.expert as usize) >> 6;
+        let bit = (key.expert as usize) & 63;
+        self.layers
+            .get(l)
+            .and_then(|row| row.get(word))
+            .is_some_and(|&w| (w & (1u64 << bit)) != 0)
+    }
+
+    #[inline]
+    pub fn layer_words(&self, layer: u32) -> &[u64] {
+        self.layers.get(layer as usize).map_or(&[], Vec::as_slice)
+    }
+}
+
 struct CacheEntry {
     data: Vec<u8>,
     size: usize,
@@ -191,6 +248,7 @@ pub struct AlignedExpertCache {
     used_bytes: usize,
     tick: u64,
     entries: HashMap<ExpertKey, AlignedCacheEntry>,
+    resident: LayerBitset,
     free_pool: Vec<AlignedBuf>,
     pub hits: u64,
     pub misses: u64,
@@ -208,6 +266,7 @@ impl AlignedExpertCache {
             used_bytes: 0,
             tick: 0,
             entries: HashMap::new(),
+            resident: LayerBitset::new(),
             free_pool: Vec::new(),
             hits: 0,
             misses: 0,
@@ -229,8 +288,16 @@ impl AlignedExpertCache {
         self.free_pool.len()
     }
 
+    #[inline]
     pub fn contains(&self, key: &ExpertKey) -> bool {
-        self.entries.contains_key(key)
+        let hit = self.resident.contains(*key);
+        debug_assert_eq!(hit, self.entries.contains_key(key));
+        hit
+    }
+
+    #[inline]
+    pub fn resident_layer_words(&self, layer: u32) -> &[u64] {
+        self.resident.layer_words(layer)
     }
 
     #[allow(dead_code)]
@@ -243,6 +310,7 @@ impl AlignedExpertCache {
     /// 2-tier cache with zero duplicate storage).
     pub fn remove_and_recycle(&mut self, key: &ExpertKey) -> bool {
         if let Some(removed) = self.entries.remove(key) {
+            self.resident.clear(*key);
             self.used_bytes -= removed.payload_len;
             self.push_free(removed.buf);
             true
@@ -349,6 +417,7 @@ impl AlignedExpertCache {
         }
 
         if let Some(existing) = self.entries.remove(&key) {
+            self.resident.clear(key);
             self.used_bytes -= existing.payload_len;
             self.push_free(existing.buf);
         }
@@ -366,6 +435,7 @@ impl AlignedExpertCache {
             match victim {
                 Some(victim_key) => {
                     if let Some(evicted) = self.entries.remove(&victim_key) {
+                        self.resident.clear(victim_key);
                         self.used_bytes -= evicted.payload_len;
                         self.evictions += 1;
                         self.push_free(evicted.buf);
@@ -386,6 +456,7 @@ impl AlignedExpertCache {
                 hits: 0,
             },
         );
+        self.resident.set(key);
         self.used_bytes += charged;
         None
     }
@@ -411,8 +482,38 @@ pub fn nudge_router_logits(
     nudged
 }
 
-pub fn select_top_k(logits: &[f32], k: usize) -> Vec<usize> {
+/// Single-pass zero-allocation top-k selector matching descending-value,
+/// ascending-index tie-breaking.
+pub fn select_top_k_into(logits: &[f32], k: usize, out: &mut Vec<usize>) {
+    out.clear();
     let k = k.min(logits.len());
+    if k == 0 {
+        return;
+    }
+    if k <= 32 {
+        let mut top = [(f32::NEG_INFINITY, 0usize); 32];
+        let mut len = 0usize;
+        for (idx, &val) in logits.iter().enumerate() {
+            if len == k && !(val > top[k - 1].0) {
+                continue;
+            }
+            let mut pos = len;
+            while pos > 0 && val > top[pos - 1].0 {
+                if pos < k {
+                    top[pos] = top[pos - 1];
+                }
+                pos -= 1;
+            }
+            if pos < k {
+                top[pos] = (val, idx);
+                if len < k {
+                    len += 1;
+                }
+            }
+        }
+        out.extend(top[..len].iter().map(|&(_, idx)| idx));
+        return;
+    }
     let mut indices: Vec<usize> = (0..logits.len()).collect();
     indices.sort_by(|&a, &b| {
         logits[b]
@@ -421,7 +522,13 @@ pub fn select_top_k(logits: &[f32], k: usize) -> Vec<usize> {
             .then_with(|| a.cmp(&b))
     });
     indices.truncate(k);
-    indices
+    out.extend_from_slice(&indices);
+}
+
+pub fn select_top_k(logits: &[f32], k: usize) -> Vec<usize> {
+    let mut out = Vec::with_capacity(k.min(logits.len()));
+    select_top_k_into(logits, k, &mut out);
+    out
 }
 
 #[cfg(test)]
@@ -641,5 +748,55 @@ mod tests {
         assert_eq!(select_top_k(&logits, 3), vec![1, 3, 2]);
         assert_eq!(select_top_k(&logits, 0), Vec::<usize>::new());
         assert_eq!(select_top_k(&logits, 99).len(), 5);
+    }
+
+    #[test]
+    fn select_top_k_into_matches_full_sort_with_ties_and_negatives() {
+        let mut logits = vec![0.0f32; 256];
+        for (i, v) in logits.iter_mut().enumerate() {
+            // Repeating buckets to stress tie-breaking + negative values.
+            *v = ((i * 37) % 19) as f32 - 5.0;
+        }
+        let mut expected: Vec<usize> = (0..logits.len()).collect();
+        expected.sort_by(|&a, &b| {
+            logits[b]
+                .partial_cmp(&logits[a])
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| a.cmp(&b))
+        });
+        let mut out = Vec::new();
+        for &k in &[0usize, 1, 2, 4, 8, 16, 32, 40] {
+            select_top_k_into(&logits, k, &mut out);
+            assert_eq!(out, expected[..k], "mismatch for k={k}");
+        }
+    }
+
+    #[test]
+    fn layer_bitset_tracks_aligned_cache_insert_evict_remove() {
+        let mut cache = AlignedExpertCache::new(8192);
+        let k0 = ExpertKey { layer: 2, expert: 0 };
+        let k1 = ExpertKey { layer: 2, expert: 65 };
+        let k2 = ExpertKey { layer: 2, expert: 255 };
+        let b0 = cache.checkout_slot(4096).unwrap();
+        let b1 = cache.checkout_slot(4096).unwrap();
+        let b2 = cache.checkout_slot(4096).unwrap();
+        assert!(cache.insert_aligned_protecting(k0, b0, 4096, &[]).is_none());
+        assert!(cache.insert_aligned_protecting(k1, b1, 4096, &[]).is_none());
+        assert!(cache.contains(&k0));
+        assert!(cache.contains(&k1));
+        assert!(!cache.contains(&k2));
+        // Inserting k2 evicts k0 (oldest with hits=0).
+        assert!(cache.insert_aligned_protecting(k2, b2, 4096, &[]).is_none());
+        assert!(!cache.contains(&k0));
+        assert!(cache.contains(&k1));
+        assert!(cache.contains(&k2));
+        assert!(cache.remove_and_recycle(&k1));
+        assert!(!cache.contains(&k1));
+        // Only bit 255 should remain set in layer 2.
+        let words = cache.resident_layer_words(2);
+        assert_eq!(words[0], 0);
+        assert_eq!(words[1], 0);
+        assert_eq!(words[2], 0);
+        assert_eq!(words[3], 1u64 << 63);
     }
 }

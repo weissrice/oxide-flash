@@ -132,6 +132,7 @@ pub struct DirectUringReader {
     pending_lens: Vec<Option<usize>>,
     pending: usize,
     pub direct_io: bool,
+    fixed_file_registered: bool,
     fixed_buffers_registered: bool,
     fixed_buf_lens: Vec<usize>,
     read_fixed_sqes: u64,
@@ -165,7 +166,15 @@ impl DirectUringReader {
             return Err(err).with_context(|| format!("failed to stat {}", path.display()));
         }
 
-        let ring = IoUring::new(RING_DEPTH).context("failed to create io_uring")?;
+        let ring = {
+            let mut builder = IoUring::builder();
+            builder.setup_no_sqarray();
+            builder
+                .build(RING_DEPTH)
+                .or_else(|_| IoUring::new(RING_DEPTH))
+                .context("failed to create io_uring")?
+        };
+        let fixed_file_registered = ring.submitter().register_files(&[fd]).is_ok();
 
         Ok(Self {
             fd,
@@ -174,6 +183,7 @@ impl DirectUringReader {
             pending_lens: Vec::with_capacity(RING_DEPTH as usize),
             pending: 0,
             direct_io,
+            fixed_file_registered,
             fixed_buffers_registered: false,
             fixed_buf_lens: Vec::new(),
             read_fixed_sqes: 0,
@@ -260,10 +270,17 @@ impl DirectUringReader {
             && len <= self.fixed_buf_lens[buf_index as usize];
 
         if use_fixed {
-            let sqe = opcode::ReadFixed::new(types::Fd(self.fd), dst, len as u32, buf_index)
-                .offset(offset)
-                .build()
-                .user_data(0xFFFF_FFFF_FFFF_FF00u64 | buf_index as u64);
+            let sqe = if self.fixed_file_registered {
+                opcode::ReadFixed::new(types::Fixed(0), dst, len as u32, buf_index)
+                    .offset(offset)
+                    .build()
+                    .user_data(0xFFFF_FFFF_FFFF_FF00u64 | buf_index as u64)
+            } else {
+                opcode::ReadFixed::new(types::Fd(self.fd), dst, len as u32, buf_index)
+                    .offset(offset)
+                    .build()
+                    .user_data(0xFFFF_FFFF_FFFF_FF00u64 | buf_index as u64)
+            };
             unsafe {
                 self.ring
                     .submission()
@@ -272,10 +289,17 @@ impl DirectUringReader {
             }
             self.read_fixed_sqes += 1;
         } else {
-            let sqe = opcode::Read::new(types::Fd(self.fd), dst, len as u32)
-                .offset(offset)
-                .build()
-                .user_data(0xFFFF_FFFF_FFFF_FE00u64);
+            let sqe = if self.fixed_file_registered {
+                opcode::Read::new(types::Fixed(0), dst, len as u32)
+                    .offset(offset)
+                    .build()
+                    .user_data(0xFFFF_FFFF_FFFF_FE00u64)
+            } else {
+                opcode::Read::new(types::Fd(self.fd), dst, len as u32)
+                    .offset(offset)
+                    .build()
+                    .user_data(0xFFFF_FFFF_FFFF_FE00u64)
+            };
             unsafe {
                 self.ring
                     .submission()
@@ -362,15 +386,27 @@ impl DirectUringReader {
 
             if use_fixed {
                 let buf_idx = target.fixed_buf_index.expect("checked above");
-                let sqe = opcode::ReadFixed::new(
-                    types::Fd(self.fd),
-                    target.buf_ptr,
-                    target.read_len as u32,
-                    buf_idx,
-                )
-                .offset(target.file_offset)
-                .build()
-                .user_data(slot as u64);
+                let sqe = if self.fixed_file_registered {
+                    opcode::ReadFixed::new(
+                        types::Fixed(0),
+                        target.buf_ptr,
+                        target.read_len as u32,
+                        buf_idx,
+                    )
+                    .offset(target.file_offset)
+                    .build()
+                    .user_data(slot as u64)
+                } else {
+                    opcode::ReadFixed::new(
+                        types::Fd(self.fd),
+                        target.buf_ptr,
+                        target.read_len as u32,
+                        buf_idx,
+                    )
+                    .offset(target.file_offset)
+                    .build()
+                    .user_data(slot as u64)
+                };
                 unsafe {
                     self.ring
                         .submission()
@@ -379,14 +415,25 @@ impl DirectUringReader {
                 }
                 fixed_pushed += 1;
             } else {
-                let sqe = opcode::Read::new(
-                    types::Fd(self.fd),
-                    target.buf_ptr,
-                    target.read_len as u32,
-                )
-                .offset(target.file_offset)
-                .build()
-                .user_data(slot as u64);
+                let sqe = if self.fixed_file_registered {
+                    opcode::Read::new(
+                        types::Fixed(0),
+                        target.buf_ptr,
+                        target.read_len as u32,
+                    )
+                    .offset(target.file_offset)
+                    .build()
+                    .user_data(slot as u64)
+                } else {
+                    opcode::Read::new(
+                        types::Fd(self.fd),
+                        target.buf_ptr,
+                        target.read_len as u32,
+                    )
+                    .offset(target.file_offset)
+                    .build()
+                    .user_data(slot as u64)
+                };
                 unsafe {
                     self.ring
                         .submission()
@@ -539,10 +586,17 @@ impl DirectUringReader {
 
             for (slot, &(aligned_start, read_len)) in reads.iter().enumerate() {
                 let buf_ptr = scratch[slot].as_mut_slice().as_mut_ptr();
-                let sqe = opcode::Read::new(types::Fd(self.fd), buf_ptr, read_len as u32)
-                    .offset(aligned_start)
-                    .build()
-                    .user_data(slot as u64);
+                let sqe = if self.fixed_file_registered {
+                    opcode::Read::new(types::Fixed(0), buf_ptr, read_len as u32)
+                        .offset(aligned_start)
+                        .build()
+                        .user_data(slot as u64)
+                } else {
+                    opcode::Read::new(types::Fd(self.fd), buf_ptr, read_len as u32)
+                        .offset(aligned_start)
+                        .build()
+                        .user_data(slot as u64)
+                };
                 unsafe {
                     self.ring
                         .submission()
@@ -602,6 +656,9 @@ impl DirectUringReader {
 #[cfg(target_os = "linux")]
 impl Drop for DirectUringReader {
     fn drop(&mut self) {
+        if self.fixed_file_registered {
+            let _ = self.ring.submitter().unregister_files();
+        }
         if self.fd >= 0 {
             unsafe {
                 libc::close(self.fd);
@@ -623,6 +680,7 @@ pub struct DirectUringReader {
     pending: Vec<(u64, usize, *mut u8)>,
     file_size: u64,
     pub direct_io: bool,
+    fixed_file_registered: bool,
     fixed_buffers_registered: bool,
     fixed_buf_lens: Vec<usize>,
     read_fixed_sqes: u64,
@@ -1213,6 +1271,45 @@ mod tests {
                 .submit_direct_reads(&[bad_target])
                 .expect_err("512B-aligned pointer must be rejected for direct reads");
             assert!(err.to_string().contains("4096-byte aligned"));
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_file(&path);
+        result
+    }
+
+    #[test]
+    fn reader_works_across_threads_with_registered_fd() -> Result<()> {
+        let data: Vec<u8> = (0..(2 * ALIGN)).map(|v| ((v * 7 + 3) % 251) as u8).collect();
+        let path = std::env::temp_dir().join(format!(
+            "oxide-flash-xthread-io-test-{}.bin",
+            std::process::id()
+        ));
+        {
+            let mut f = std::fs::File::create(&path)?;
+            f.write_all(&data)?;
+            f.sync_all()?;
+        }
+
+        let result = (|| -> Result<()> {
+            let reader = DirectUringReader::open(&path)?;
+            let handle = std::thread::spawn(move || -> Result<Vec<u8>> {
+                let mut reader = reader;
+                let mut buf = AlignedBuf::new(2 * ALIGN)?;
+                let target = DirectReadTarget {
+                    file_offset: 0,
+                    read_len: 2 * ALIGN,
+                    buf_ptr: buf.as_mut_ptr(),
+                    fixed_buf_index: None,
+                };
+                let submitted = reader.submit_direct_reads(&[target])?;
+                assert_eq!(submitted, 1);
+                let bytes = reader.wait_direct_reads(1)?;
+                assert_eq!(bytes as usize, 2 * ALIGN);
+                Ok(buf.as_slice().to_vec())
+            });
+            let got = handle.join().expect("io worker thread panicked")?;
+            assert_eq!(got, data);
             Ok(())
         })();
 

@@ -1,8 +1,103 @@
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index c8ed260..49fd0c0 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1818,6 +1818,7 @@ static void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct gg
+         split->i_start = 0;
+         split->n_inputs = 0;
+         int cur_backend_id = split->backend_id;
++        bool prev_was_isolated_custom = false;
+         std::vector<int> node_split(sched->hash_set.size, -1);
+         for (; i < graph->n_nodes; i++) {
+             struct ggml_tensor * node = graph->nodes[i];
+@@ -1832,16 +1833,27 @@ static void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct gg
+ 
+             // check if we should start a new split based on the sources of the current node
+             bool need_new_split = false;
++            const bool is_isolated_custom =
++                node->op == GGML_OP_MAP_CUSTOM3 &&
++                node->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] == 0xfe;
++            if (prev_was_isolated_custom) {
++                need_new_split = true;
++                prev_was_isolated_custom = false;
++            }
+             if (node->op == GGML_OP_REDUCE) {
+                 sched->has_reduce = true;
+             }
+             if ((node->op == GGML_OP_ADD && node->op_params[0] == 0xff) ||
+                  node->op == GGML_OP_REDUCE ||
+                  node->op == GGML_OP_FAKE_CPY ||
+-                 node->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] == 0xff) {
++                 node->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] == 0xff ||
++                 (is_isolated_custom && i > split->i_start)) {
+                 need_new_split = true;
+             }
+-            else if (node_backend_id == cur_backend_id && split->n_inputs > 0) {
++            if (is_isolated_custom) {
++                prev_was_isolated_custom = true;
++            }
++            else if (!need_new_split && node_backend_id == cur_backend_id && split->n_inputs > 0) {
+                 for (int j = 0; j < GGML_MAX_SRC; j++) {
+                     struct ggml_tensor * src = node->src[j];
+                     if (src == NULL) {
+diff --git a/ggml/src/ggml-cuda.cu b/ggml/src/ggml-cuda.cu
+index 424635f..89a007f 100644
+--- a/ggml/src/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda.cu
+@@ -5731,6 +5731,39 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
+     ggml_cuda_set_device(cuda_ctx->device);
+     cuda_ctx->f8_readers.clear();
+ 
++    // Fast path for 1-node GPU-direct external MoE splits: execute directly on
++    // cuda_ctx->stream() without entering CUDA Graph capture/update machinery.
++    if (cgraph->n_nodes >= 1 &&
++        cgraph->nodes[0]->op == GGML_OP_MAP_CUSTOM3 &&
++        cgraph->nodes[0]->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] == 0xfe) {
++        bool only_custom_and_noops = true;
++        for (int i = 1; i < cgraph->n_nodes; ++i) {
++            if (!ggml_is_noop(cgraph->nodes[i])) {
++                only_custom_and_noops = false;
++                break;
++            }
++        }
++        if (only_custom_and_noops) {
++            typedef int (*ggml_custom3_cuda_op_t)(struct ggml_tensor *, const struct ggml_tensor *, const struct ggml_tensor *, const struct ggml_tensor *, void *, void *);
++            ggml_custom3_cuda_op_t cuda_fun = nullptr;
++            void * cuda_userdata = nullptr;
++            memcpy(&cuda_fun,      (const char *)cgraph->nodes[0]->op_params + 32, sizeof(cuda_fun));
++            memcpy(&cuda_userdata, (const char *)cgraph->nodes[0]->op_params + 40, sizeof(cuda_userdata));
++            if (!cuda_fun) {
++                return GGML_STATUS_FAILED;
++            }
++            const int rc = cuda_fun(
++                cgraph->nodes[0],
++                cgraph->nodes[0]->src[0],
++                cgraph->nodes[0]->src[1],
++                cgraph->nodes[0]->src[2],
++                (void *)cuda_ctx->stream(),
++                cuda_userdata
++            );
++            return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
++        }
++    }
++
+ #ifdef USE_CUDA_GRAPH
+     cuda_ctx->cur_graph = nullptr;
+ 
+@@ -6071,6 +6104,8 @@ GGML_CALL static bool ggml_backend_cuda_supports_op(ggml_backend_t backend, cons
+         case GGML_OP_FAKE_CPY:
+         case GGML_OP_ARGMAX:
+             return true;
++        case GGML_OP_MAP_CUSTOM3:
++            return op->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] == 0xfe;
+         case GGML_OP_HADAMARD: {
+             if (!(op->op_params[0] == 64 || op->op_params[0] == 128 || op->op_params[0] == 256 || op->op_params[0] == 512 ||
+                   op->op_params[0] == 1024 || op->op_params[0] == 2048 || op->op_params[0] == 4096)) return false;
 diff --git a/include/llama.h b/include/llama.h
-index 11e8e82..d4d9ca7 100644
+index 11e8e82..8096b53 100644
 --- a/include/llama.h
 +++ b/include/llama.h
-@@ -483,8 +483,20 @@ extern "C" {
+@@ -483,8 +483,33 @@ extern "C" {
          bool defer_experts;    // defer expert mmap residency to speed up model loading (Linux only)
          bool defer_ple;        // keep sparse tables (PLE, engram) on the file instead of resident in memory (Linux and Windows only)
          bool swa_compress;     // must match llama_context_params::swa_compress; the fit also assumes that context's n_ubatch
@@ -20,32 +115,48 @@ index 11e8e82..d4d9ca7 100644
 +            int32_t n_tokens,
 +            void * user_data);
 +
++    typedef int (*llama_external_moe_cuda_fn)(
++            int32_t layer,
++            const float * x_dev,
++            const int32_t * topk_ids_dev,
++            const float * probs_dev,
++            float * out_dev,
++            void * cuda_stream,
++            int32_t n_embd,
++            int32_t n_used,
++            int32_t n_expert,
++            int32_t n_tokens,
++            void * user_data);
++
      enum llama_moe_cache_policy {
          LLAMA_MOE_CACHE_POLICY_LRU = 0,
          LLAMA_MOE_CACHE_POLICY_CLASSLRU = 1,
-@@ -583,6 +595,9 @@ extern "C" {
+@@ -583,6 +608,10 @@ extern "C" {
          // pinned to cpu_affinity[t % n_cpu_affinity], NULL = no pinning
          const int32_t * cpu_affinity;
          int32_t         n_cpu_affinity;
 +
-+        llama_external_moe_fn external_moe_fn;
-+        void *                external_moe_user_data;
++        llama_external_moe_fn      external_moe_fn;
++        llama_external_moe_cuda_fn external_moe_cuda_fn;
++        void *                     external_moe_user_data;
      };
  
      // model quantization parameters
 diff --git a/src/llama-build-context.cpp b/src/llama-build-context.cpp
-index 17755a1..f426774 100644
+index 17755a1..f542839 100644
 --- a/src/llama-build-context.cpp
 +++ b/src/llama-build-context.cpp
-@@ -1958,6 +1958,50 @@ llm_expert_gating_func_type   gating_op,
+@@ -1958,6 +1958,81 @@ llm_expert_gating_func_type   gating_op,
  
      cb(selected_experts, "ffn_moe_topk", il);
      n_expert_used = selected_experts->ne[0];
 +
-+    if (up_exps == nullptr && up_gate_exps == nullptr && lctx.cparams.external_moe_fn != nullptr) {
++    if (up_exps == nullptr && up_gate_exps == nullptr &&
++            (lctx.cparams.external_moe_fn != nullptr || lctx.cparams.external_moe_cuda_fn != nullptr)) {
 +        GGML_ASSERT(il >= 0 && il < 256);
 +        auto & arg = lctx.external_moe_args[il];
 +        arg.fn = lctx.cparams.external_moe_fn;
++        arg.cuda_fn = lctx.cparams.external_moe_cuda_fn;
 +        arg.user_data = lctx.cparams.external_moe_user_data;
 +        arg.layer = il;
 +
@@ -66,6 +177,9 @@ index 17755a1..f426774 100644
 +                }
 +                (void)nth;
 +                const auto * arg_p = static_cast<const llama_context::llama_external_moe_arg *>(userdata);
++                if (!arg_p->fn) {
++                    return;
++                }
 +                arg_p->fn(
 +                    arg_p->layer,
 +                    static_cast<const float *>(a->data),
@@ -81,6 +195,32 @@ index 17755a1..f426774 100644
 +            1,
 +            &arg
 +        );
++        if (arg.cuda_fn != nullptr) {
++            typedef int (*ggml_custom3_cuda_op_t)(struct ggml_tensor *, const struct ggml_tensor *, const struct ggml_tensor *, const struct ggml_tensor *, void *, void *);
++            ggml_custom3_cuda_op_t cuda_trampoline = [](struct ggml_tensor * dst_t, const struct ggml_tensor * a, const struct ggml_tensor * b, const struct ggml_tensor * c, void * cuda_stream, void * userdata) -> int {
++                const auto * arg_p = static_cast<const llama_context::llama_external_moe_arg *>(userdata);
++                if (!arg_p || !arg_p->cuda_fn) {
++                    return -1;
++                }
++                return arg_p->cuda_fn(
++                    arg_p->layer,
++                    static_cast<const float *>(a->data),
++                    static_cast<const int32_t *>(b->data),
++                    static_cast<const float *>(c->data),
++                    static_cast<float *>(dst_t->data),
++                    cuda_stream,
++                    static_cast<int32_t>(a->ne[0]),
++                    static_cast<int32_t>(b->ne[0]),
++                    static_cast<int32_t>(c->ne[0]),
++                    static_cast<int32_t>(a->ne[1]),
++                    arg_p->user_data
++                );
++            };
++            void * ud = &arg;
++            memcpy((char *)dst->op_params + 32, &cuda_trampoline, sizeof(cuda_trampoline));
++            memcpy((char *)dst->op_params + 40, &ud, sizeof(ud));
++            dst->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = 0xfe;
++        }
 +        cb(dst, "ffn_moe_out", il);
 +        return dst;
 +    }
@@ -88,7 +228,7 @@ index 17755a1..f426774 100644
      ggml_tensor * weights = ggml_get_rows(ctx,
              ggml_reshape_3d(ctx, probs, 1, n_expert, n_tokens), selected_experts); // [1, n_expert_used, n_tokens]
      cb(weights, "ffn_moe_weights", il);
-@@ -2617,7 +2661,7 @@ llm_expert_gating_func_type   gating_op,
+@@ -2617,7 +2692,7 @@ llm_expert_gating_func_type   gating_op,
  
      auto split_up_exps    = up_exps ? (ggml_split_tensor_t *)up_exps->extra : nullptr;
      auto split_gate_exps  = gate_exps ? (ggml_split_tensor_t *)gate_exps->extra : nullptr;
@@ -98,16 +238,17 @@ index 17755a1..f426774 100644
      auto split_gate_shexp = gate_shexp ? (ggml_split_tensor_t *)gate_shexp->extra : nullptr;
      auto split_down_shexp = down_shexp ? (ggml_split_tensor_t *)down_shexp->extra : nullptr;
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 904f320..96dca66 100644
+index 904f320..26ec0cf 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -410,6 +410,13 @@ struct llama_context {
+@@ -410,6 +410,14 @@ struct llama_context {
      struct llama_sampling       sampling;
      struct llama_kv_cache       kv_self;
      struct llama_context      * mtp_target_ctx   = nullptr;
 +
 +    struct llama_external_moe_arg {
-+        llama_external_moe_fn fn = nullptr;
++        llama_external_moe_fn      fn = nullptr;
++        llama_external_moe_cuda_fn cuda_fn = nullptr;
 +        void * user_data = nullptr;
 +        int32_t layer = 0;
 +    };
@@ -116,15 +257,16 @@ index 904f320..96dca66 100644
  
      std::vector<float> scale_data;
 diff --git a/src/llama-cparams.h b/src/llama-cparams.h
-index 935891e..8d0747c 100644
+index 935891e..0556b6f 100644
 --- a/src/llama-cparams.h
 +++ b/src/llama-cparams.h
-@@ -62,6 +62,8 @@ struct llama_cparams {
+@@ -62,6 +62,9 @@ struct llama_cparams {
      bool mtp;
      int  worst_graph_tokens;
      int  dflash_query_capacity = 0; // internal DFlash query capacity override
-+    llama_external_moe_fn external_moe_fn = nullptr;
-+    void *                external_moe_user_data = nullptr;
++    llama_external_moe_fn      external_moe_fn = nullptr;
++    llama_external_moe_cuda_fn external_moe_cuda_fn = nullptr;
++    void *                     external_moe_user_data = nullptr;
  
      enum ggml_type reduce_type;
      enum ggml_type graph_attn_precision;
@@ -189,7 +331,7 @@ index 9accd37..b4105e7 100644
      bool defer_copy_dense = false;
      std::vector<ggml_backend_buffer_type_t> integrated_bufts;
 diff --git a/src/llama.cpp b/src/llama.cpp
-index 665b456..8acb7ac 100644
+index 665b456..041ea4d 100644
 --- a/src/llama.cpp
 +++ b/src/llama.cpp
 @@ -5958,6 +5958,7 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
@@ -208,20 +350,22 @@ index 665b456..8acb7ac 100644
      };
  
  #ifdef GGML_USE_METAL
-@@ -9519,6 +9521,8 @@ struct llama_context_params llama_context_default_params() {
+@@ -9519,6 +9521,9 @@ struct llama_context_params llama_context_default_params() {
          /*.dflash_query_capacity       =*/ 0,
          /*.cpu_affinity                =*/ nullptr,
          /*.n_cpu_affinity              =*/ 0,
 +        /*.external_moe_fn             =*/ nullptr,
++        /*.external_moe_cuda_fn        =*/ nullptr,
 +        /*.external_moe_user_data      =*/ nullptr,
      };
  
      return result;
-@@ -10098,6 +10102,8 @@ struct llama_context * llama_init_from_model(
+@@ -10098,6 +10103,9 @@ struct llama_context * llama_init_from_model(
      cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
      cparams.worst_graph_tokens = params.worst_case_tokens;
      cparams.dflash_query_capacity = params.dflash_query_capacity;
-+    cparams.external_moe_fn       = params.external_moe_fn;
++    cparams.external_moe_fn        = params.external_moe_fn;
++    cparams.external_moe_cuda_fn   = params.external_moe_cuda_fn;
 +    cparams.external_moe_user_data = params.external_moe_user_data;
  
      cparams.reduce_type      = params.type_reduce;
